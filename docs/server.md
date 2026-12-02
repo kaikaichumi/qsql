@@ -1,0 +1,197 @@
+# server 模式
+
+<!-- needs: qsql-server -->
+
+`qsql-server` 把同一個引擎放在 HTTP 後面。檔案格式和嵌入式完全相同：同一個檔案可以先用 Python 直接開，之後交給 server（反過來也可以），只是不能同時。
+
+什麼時候用它：
+
+- 多個行程或多台機器要共用一個資料庫（一個檔案同時只能被一個行程開啟）。
+- 用 Python 以外的語言存取。
+- 需要唯讀的副本。
+
+## 啟動
+
+執行檔附在 GitHub 的 [Releases](https://github.com/kaikaichumi/qsql/releases) 頁面，每個版本有 Windows、Linux 與 macOS 的壓縮檔。也可以從原始碼建置：在 `engine/` 目錄下執行 `cargo build --release -p qsql-server`。
+
+```powershell
+qsql-server --data-dir data --port 7433
+```
+
+| 參數 | 預設 | 說明 |
+|---|---|---|
+| `--data-dir 目錄` | `qsql-data` | 資料庫 `NAME` 就是這個目錄下的 `NAME.qsql` |
+| `--host 位址` | `127.0.0.1` | 監聽的位址 |
+| `--port 埠號` | `7433` | |
+| `--memory-budget 位元組` | 不限 | 每個資料庫的記憶體預算 |
+| `--checkpoint-bytes 位元組` | 64 MiB | 日誌累積多少就自動 checkpoint |
+| `--log-retain 位元組` | 0 | checkpoint 之後替副本保留多少日誌；有副本時一定要設 |
+| `--embedder 名稱,維度,網址` | | 註冊一個 HTTP embedding 端點，可以重複。`名稱=模型` 表示索引用「名稱」、送給端點的模型名稱是「模型」 |
+
+和 embedding 端點有關的環境變數：`QSQL_EMBEDDER_KEY`（以 Bearer 送出的金鑰）、`QSQL_EMBEDDER_CA`（`system`、`bundled` 或 PEM 檔的路徑）、`HTTPS_PROXY`／`NO_PROXY`。意思和 [embedding 模型](embedding.md)相同。
+
+**server 沒有驗證，也沒有 TLS。** 預設只監聽本機。要讓別台機器連，請放在會做驗證與 TLS 的反向代理後面，不要直接對外。
+
+## HTTP 介面
+
+所有請求與回應都是 JSON。下面的範例用 Python 的標準程式庫；任何能送 HTTP 的工具都可以。
+
+```python
+import json
+import urllib.error
+import urllib.request
+
+SERVER = "http://127.0.0.1:7433"
+
+def call(method, path, body=None, session=None):
+    headers = {"Content-Type": "application/json"}
+    if session:
+        headers["X-Qsql-Session"] = session
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(SERVER + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+```
+
+| 請求 | 作用 |
+|---|---|
+| `GET /health` | server 是否活著，以及已開啟的資料庫 |
+| `GET /db` | 資料目錄裡有哪些資料庫 |
+| `POST /db/NAME` | 建立資料庫 `NAME`（名稱是英數、底線、連字號，最長 64 個字） |
+| `POST /db/NAME/sql` | 執行 SQL |
+| `GET /db/NAME/status` | 資料庫的狀態 |
+| `GET /db/NAME/log?after=CSN` | 給副本用：這個提交序號之後的日誌 |
+
+建立資料庫。只用資料表與檢索索引時，`dim` 給 0：
+
+```python
+print(call("POST", "/db/kb", {"dim": 0}))
+```
+
+```output
+(201, {'database': 'kb', 'format': 'qsql-e11/1', 'ok': True})
+```
+
+執行 SQL。`sql` 可以有多個敘述，`params` 是參數的清單；回應的 `results` 每個敘述一項：
+
+```python
+status, answer = call("POST", "/db/kb/sql", {"sql": """
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, dept TEXT NOT NULL, body TEXT);
+    CREATE RETRIEVAL INDEX notes_ri ON notes (body) FILTER (dept);
+    INSERT INTO notes VALUES (1, '人事', '颱風來襲時停班停課的標準'), (2, '財務', '營業稅申報期限')
+"""})
+print(status, [r["columns"] for r in answer["results"]])
+
+status, answer = call("POST", "/db/kb/sql", {
+    "sql": "SELECT id, body FROM retrieve(notes_ri, text => ?) WHERE dept = ? LIMIT 5",
+    "params": ["停班停課", "人事"],
+})
+print(status, answer["results"][0]["rows"], answer["results"][0]["eligible"])
+```
+
+```output
+200 [['ok'], ['ok'], ['rows_affected']]
+200 [[1, '颱風來襲時停班停課的標準']] 1
+```
+
+參數與結果的值：
+
+| JSON | SQL |
+|---|---|
+| `null`、布林、數字、字串 | `NULL`、`BOOLEAN`、`INTEGER` 或 `REAL`、`TEXT` |
+| 數字的陣列 | `VECTOR` |
+| `{"$blob": "base64"}` | `BLOB` |
+| 其他的陣列或物件 | `JSON` |
+
+錯誤的回應是 `{"error": "訊息"}`，狀態碼：
+
+| 狀態碼 | 意思 |
+|---|---|
+| 400 | 敘述或輸入有問題 |
+| 404 | 沒有這個資料庫或路徑 |
+| 409 | 另一個 session 佔著寫入交易，或資料庫已存在 |
+| 500 | 檔案讀寫失敗 |
+
+```python
+print(call("POST", "/db/kb/sql", {"sql": "SELECT * FROM missing"}))
+```
+
+```output
+(400, {'error': 'invalid input: sql: no such table: missing'})
+```
+
+一個請求裡的敘述依序執行，遇到錯誤就停；錯誤之前已經各自提交的敘述不會取消。要一起成功或一起取消，請包在 `BEGIN ... COMMIT` 裡。
+
+## session 與交易
+
+交易跨多個請求時，每個請求帶同一個 `X-Qsql-Session` 標頭，值由您自己決定（例如一個隨機字串）：
+
+```python
+print(call("POST", "/db/kb/sql", {"sql": "BEGIN; INSERT INTO notes VALUES (3, '資訊', '遠距辦公的資安規範')"}, session="s1")[0])
+
+# 別的 session：讀到的是已提交的資料；寫入會得到 409
+print(call("POST", "/db/kb/sql", {"sql": "SELECT count(*) FROM notes"}, session="s2")[1]["results"][0]["rows"])
+print(call("POST", "/db/kb/sql", {"sql": "INSERT INTO notes VALUES (4, '資訊', 'x')"}, session="s2"))
+
+print(call("POST", "/db/kb/sql", {"sql": "COMMIT"}, session="s1")[0])
+print(call("POST", "/db/kb/sql", {"sql": "SELECT count(*) FROM notes"}, session="s2")[1]["results"][0]["rows"])
+```
+
+```output
+200
+[[2]]
+(409, {'error': 'another session holds the write transaction'})
+200
+[[3]]
+```
+
+- 不帶標頭時，`BEGIN ... COMMIT` 必須在同一個請求裡。
+- 開了交易的 session 如果沒有 `COMMIT` 或 `ROLLBACK` 就消失，交易會一直佔著；server 不會自己逾時。請確保用戶端在錯誤時送出 `ROLLBACK`。
+- 每個資料庫一次處理一個請求；不同的資料庫可以同時處理。
+
+## embedding 模型
+
+server 上的模型只能是 HTTP 端點，啟動時用 `--embedder` 指定：
+
+```powershell
+$env:QSQL_EMBEDDER_KEY = "sk-..."
+qsql-server --data-dir data --embedder bge-m3,1024,http://127.0.0.1:11434/v1/embeddings --embedder docs=text-embedding-3-small,1536,https://api.example.com/v1/embeddings
+```
+
+之後索引就可以宣告 `EMBED WITH 'bge-m3'` 或 `EMBED WITH 'docs'`。（這份文件的範例執行時，server 註冊了一個八維的模型 `local`。）
+
+```python
+status, answer = call("POST", "/db/kb/sql", {"sql": """
+    ALTER RETRIEVAL INDEX notes_ri REBUILD EMBED WITH 'local' ASYNC;
+    SELECT embed_pending();
+    ALTER RETRIEVAL INDEX notes_ri SWITCH;
+    SELECT retrieval_indexes()
+"""})
+last = answer["results"][-1]
+print(status, [dict(zip(last["columns"], row))["role"] for row in last["rows"]])
+```
+
+```output
+200 ['serving', 'previous']
+```
+
+## 副本
+
+副本是另一個 `qsql-server` 行程，持續從主要的 server 拉日誌並套用。副本只能讀。
+
+```powershell
+# 主要的 server：保留 256 MB 的日誌給副本
+qsql-server --data-dir data --port 7433 --log-retain 268435456
+
+# 副本：先把主要 server 的檔案複製一份當起點，再啟動
+Copy-Item data\kb.qsql replica\kb.qsql
+qsql-server --data-dir replica --port 7434 --replica-of http://127.0.0.1:7433 --db kb
+```
+
+- 副本不需要 embedding 模型：向量隨日誌一起過來。
+- 副本落後太多、主要 server 已經不保留那段日誌時，副本會結束並要求重新複製檔案。主要 server 重新啟動之後也是如此（保留的日誌只在執行期間有效）。
+- 副本與主要 server 之間是純 http。
+- 沒有自動的故障轉移。

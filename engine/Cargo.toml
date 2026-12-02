@@ -1,0 +1,12 @@
+﻿[workspace]
+resolver = "2"
+members = ["crates/qsql-core", "crates/qsql-py", "crates/qsql-server"]
+
+[workspace.package]
+version = "0.13.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/kaikaichumi/qsql"
+
+[profile.release]
+debug = 1

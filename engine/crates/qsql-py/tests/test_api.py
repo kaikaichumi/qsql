@@ -1,0 +1,233 @@
+"""The Python interface people use (milestone E13): qsql.connect, results as rows, transactions
+that belong to their thread, the exceptions, one opener per file.
+
+    pytest engine/crates/qsql-py/tests        # with the wheel installed
+"""
+
+import json
+import subprocess
+import sys
+import threading
+
+import pytest
+
+import qsql
+
+
+def toy_model(texts, is_query):
+    """Eight numbers from a text's characters: texts that share characters are close."""
+    out = []
+    for t in texts:
+        v = [0.0] * 8
+        for ch in t:
+            v[ord(ch) % 8] += 1.0
+        norm = sum(x * x for x in v) ** 0.5 or 1.0
+        out.append([x / norm for x in v])
+    return out
+
+
+@pytest.fixture
+def db(tmp_path):
+    with qsql.connect(tmp_path / "t.qsql") as connection:
+        yield connection
+
+
+def test_quick_start(db):
+    db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, dept TEXT NOT NULL, body TEXT)")
+    db.execute("CREATE RETRIEVAL INDEX notes_ri ON notes (body) FILTER (dept)")
+    changed = db.executemany(
+        "INSERT INTO notes VALUES (?, ?, ?)",
+        [(1, "人事", "颱風來襲時停班停課的標準"), (2, "財務", "營業稅申報期限與延期的條件"), (3, "人事", "請假規則與停班補班")],
+    )
+    assert changed == 3
+    found = db.execute("SELECT id, score FROM retrieve(notes_ri, text => ?) LIMIT 5", ("停班停課",))
+    assert found.columns == ["id", "score"]
+    assert [row[0] for row in found] == [1, 3]
+    assert found.strategy and found.eligible == 3 and isinstance(found.plan, dict)
+    # a condition on the table applies before the top k
+    only = db.execute("SELECT id FROM retrieve(notes_ri, text => ?) WHERE dept = ? LIMIT 5", ("申報 停班", "財務"))
+    assert only.rows == [(2,)] and only.eligible == 1
+
+
+def test_values_come_back_as_python_values(db):
+    db.execute("CREATE TABLE v (id INTEGER PRIMARY KEY, flag BOOLEAN, n INTEGER, x REAL, s TEXT, b BLOB, e VECTOR(3), j JSON)")
+    row = (1, True, 2**62, 1.5, "繁體中文 ✓", b"\x00\xff\x10", [0.5, -1.0, 2.0], json.dumps({"k": [1, "二", None]}, ensure_ascii=False))
+    assert db.execute("INSERT INTO v VALUES (?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount == 1
+    db.execute("INSERT INTO v (id) VALUES (2)")
+    got = db.execute("SELECT * FROM v ORDER BY id")
+    assert got.columns == ["id", "flag", "n", "x", "s", "b", "e", "j"]
+    assert got[0] == (1, True, 2**62, 1.5, "繁體中文 ✓", b"\x00\xff\x10", [0.5, -1.0, 2.0], {"k": [1, "二", None]})
+    assert [type(v) for v in got[0]] == [int, bool, int, float, str, bytes, list, dict]
+    assert got[1] == (2, None, None, None, None, None, None, None)
+    # the same through the parameters the engine has always taken
+    assert db.execute("SELECT s FROM v WHERE id = $1", [1]).scalar() == "繁體中文 ✓"
+    assert db.execute("SELECT count(*) FROM v").scalar() == 2
+    assert db.execute("SELECT id FROM v WHERE id > ?", (9,)).first() is None
+    assert got.dicts()[1]["s"] is None and len(got) == 2
+    # a text of several statements: the last one's result, or every one's
+    assert db.execute("SELECT 1; SELECT 2, 3").rows == [(2, 3)]
+    assert [r.rows for r in db.execute_all("SELECT 1; SELECT 2, 3")] == [[(1,)], [(2, 3)]]
+
+
+def test_a_model_written_in_python(db):
+    db.register_embedder("toy", 8, toy_model)
+    db.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+    db.execute("CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy'")
+    db.executemany("INSERT INTO docs VALUES (?, ?)", [(i, f"第 {i} 份文件談{'颱風' if i % 2 else '稅務'}") for i in range(20)])
+    status = db.retrieval_indexes()[0]
+    assert (status["name"], status["chunks"], status["current"], status["pending"]) == ("docs_ri", 20, 20, 0)
+    hybrid = db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 5", ("颱風",))
+    assert len(hybrid) == 5 and all(i % 2 == 1 for (i,) in hybrid)
+    by_vector = db.execute("SELECT id FROM retrieve(docs_ri, vector => ?, model => 'toy') LIMIT 3", (toy_model(["颱風"], True)[0],))
+    assert len(by_vector) == 3
+    assert db.embed_pending() == {"filled": 0, "embedded": 0, "failed": 0, "waiting": 0, "outage": False}
+    db.check()
+
+
+def test_transactions(db):
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
+    with db.transaction():
+        db.execute("INSERT INTO t VALUES (1, 'kept')")
+        assert db.in_transaction
+    assert not db.in_transaction
+    with pytest.raises(ZeroDivisionError):
+        with db.transaction():
+            db.execute("INSERT INTO t VALUES (2, 'taken back')")
+            1 / 0
+    assert db.execute("SELECT id FROM t").rows == [(1,)]
+    # an executemany is one transaction: a row that cannot go in takes the others with it
+    with pytest.raises(qsql.InvalidError):
+        db.executemany("INSERT INTO t VALUES (?, ?)", [(3, "a"), (1, "the key is taken"), (4, "b")])
+    assert db.execute("SELECT count(*) FROM t").scalar() == 1
+    db.begin()
+    with pytest.raises(qsql.TransactionError):
+        db.begin()
+    db.execute("INSERT INTO t VALUES (5, 'x')")
+    db.rollback()
+    db.commit()  # nothing open: nothing to do
+    db.rollback()
+    assert db.execute("SELECT count(*) FROM t").scalar() == 1
+
+
+def test_errors_are_the_packages_and_the_builtin_ones(db):
+    with pytest.raises(qsql.InvalidError) as e:
+        db.execute("SELEKT 1")
+    assert isinstance(e.value, (qsql.Error, ValueError)) and "expected a statement" in str(e.value)
+    with pytest.raises(ValueError):
+        db.execute("SELECT * FROM nowhere")
+    with pytest.raises(qsql.InvalidError):
+        db.execute("SELECT ?, ?", (1,))
+    with pytest.raises(qsql.InvalidError):
+        db.register_http_embedder("m", 8, "ftp://example.com/v1/embeddings")
+    with pytest.raises(qsql.InvalidError):
+        db.register_http_embedder("m", 8, "https://example.com/v1/embeddings", ca="no-such-file.pem")
+    # nothing is contacted until a text is embedded
+    db.register_http_embedder("hosted", 8, "https://example.com/v1/embeddings", model="some-model", api_key="k", headers={"X-Team": "search"}, ca="bundled", timeout=5)
+    assert issubclass(qsql.CorruptError, qsql.StorageError) and issubclass(qsql.StorageError, RuntimeError)
+
+
+def test_threads_share_a_connection_and_a_file(tmp_path):
+    path = tmp_path / "shared.qsql"
+    main = qsql.connect(path)
+    main.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT)")
+    errors = []
+
+    def worker(w, connection):
+        try:
+            mine = connection or qsql.connect(path)  # a connection of its own to the same open file
+            for i in range(100):
+                mine.execute("INSERT INTO t VALUES (?, ?)", (w * 1000 + i, f"w{w}"))
+            if connection is None:
+                mine.close()
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(w, main if w % 2 else None)) for w in range(1, 7)]
+    for t in threads:
+        t.start()
+    # meanwhile: transactions here, every other one taken back
+    kept = 0
+    for round_ in range(30):
+        main.begin()
+        main.execute("INSERT INTO t VALUES (?, 'main')", (round_,))
+        if round_ % 2:
+            main.rollback()
+        else:
+            main.commit()
+            kept += 1
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    assert main.execute("SELECT count(*) FROM t WHERE who <> 'main'").scalar() == 600
+    assert main.execute("SELECT count(*) FROM t WHERE who = 'main'").scalar() == kept
+    main.close()
+
+
+def test_a_statement_waits_for_another_threads_transaction_and_gives_up(tmp_path):
+    db = qsql.connect(tmp_path / "busy.qsql", busy_timeout=0.3)
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    db.begin()
+    db.execute("INSERT INTO t VALUES (1)")
+    seen = {}
+
+    def other():
+        seen["reads"] = db.execute("SELECT count(*) FROM t").scalar()  # the committed state, at once
+        try:
+            db.execute("INSERT INTO t VALUES (2)")
+        except qsql.BusyError as e:
+            seen["error"] = str(e)
+
+    t = threading.Thread(target=other)
+    t.start()
+    t.join()
+    assert seen["reads"] == 0 and seen["error"].startswith("the database is busy")
+    db.commit()
+    assert db.execute("SELECT id FROM t").rows == [(1,)]
+    db.close()
+
+
+def test_one_opener_per_file(tmp_path):
+    path = tmp_path / "one.qsql"
+    a = qsql.connect(path)
+    a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    # in this process: another connection to the same open database, however the path is written
+    b = qsql.connect(str(path).upper() if sys.platform == "win32" else tmp_path / "." / "one.qsql")
+    b.execute("INSERT INTO t VALUES (1)")
+    assert a.execute("SELECT count(*) FROM t").scalar() == 1
+    assert a.raw is b.raw
+    with pytest.raises(qsql.InvalidError):
+        qsql.connect(path, memory_budget=64 << 20)
+    # the low-level class opens files itself: a second opener is refused
+    with pytest.raises(qsql.BusyError):
+        qsql.Database.open(str(path))
+    # another process is refused too
+    child = subprocess.run([sys.executable, "-c", "import sys, qsql\nqsql.connect(sys.argv[1])", str(path)], capture_output=True, text=True)
+    assert child.returncode != 0 and "BusyError" in child.stderr and "already open" in child.stderr, child.stderr
+    a.close()
+    with pytest.raises(qsql.InvalidError):
+        a.execute("SELECT 1")
+    assert b.execute("SELECT count(*) FROM t").scalar() == 1, "the file stays open for the other connection"
+    b.close()
+    # closed by its last connection: anyone may open it now
+    child = subprocess.run([sys.executable, "-c", "import sys, qsql\nprint(qsql.connect(sys.argv[1]).execute('SELECT count(*) FROM t').scalar())", str(path)], capture_output=True, text=True)
+    assert child.stdout.strip() == "1", child.stderr
+    with pytest.raises(qsql.InvalidError):
+        qsql.connect(tmp_path / "missing.qsql", create=False)
+
+
+def test_a_cursor_for_code_that_wants_one(db):
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
+    cur = db.cursor()
+    assert cur.executemany("INSERT INTO t VALUES (?, ?)", [(i, str(i)) for i in range(5)]).rowcount == 5
+    cur.execute("SELECT id, s FROM t ORDER BY id")
+    assert [d[0] for d in cur.description] == ["id", "s"]
+    assert cur.fetchone() == (0, "0") and cur.fetchmany(2) == [(1, "1"), (2, "2")] and cur.fetchall() == [(3, "3"), (4, "4")]
+    assert cur.fetchone() is None
+    assert (qsql.apilevel, qsql.paramstyle) == ("2.0", "qmark")
+
+
+def test_the_low_level_class_is_still_there(tmp_path):
+    db = qsql.Database.create(str(tmp_path / "low.qsql"), 0, [], "zh_tw", "tenant")
+    assert json.loads(db.sql("SELECT 1 + 1"))[-1]["rows"] == [[2]]
+    assert qsql.analyze("zh_tw", "停班停課")[:1] and "zh_tw" in qsql.analyzers()
+    assert qsql.FORMAT.startswith("qsql-") and qsql.__version__.count(".") == 2

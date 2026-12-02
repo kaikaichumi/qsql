@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+# `qsql` on PyPI belongs to another project; the package you import is still `qsql`
+name = "qsql-db"
+version = "0.13.0"
+description = "Qsql: an embedded database for AI retrieval. Tables, full text (BM25) and vectors in one file and one transaction"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD-PARTY.md"]
+keywords = ["database", "embedded", "vector", "bm25", "hybrid search", "rag", "sql"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/kaikaichumi/qsql"
+Documentation = "https://github.com/kaikaichumi/qsql/tree/main/docs"
+Issues = "https://github.com/kaikaichumi/qsql/issues"
+
+[tool.maturin]
+# the package is python/qsql; the engine is its module qsql._native
+python-source = "python"
+module-name = "qsql._native"
+# the workspace builds with debug information for profiling; a wheel carries none
+strip = true

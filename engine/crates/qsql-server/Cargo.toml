@@ -1,0 +1,15 @@
+[package]
+name = "qsql-server"
+description = "Qsql server mode: the engine behind HTTP/JSON, several databases per process, log shipping to replicas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "qsql-server"
+path = "src/main.rs"
+
+[dependencies]
+qsql-core = { path = "../qsql-core" }
+serde_json = "1.0.154"

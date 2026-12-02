@@ -1,0 +1,106 @@
+{
+  "version": "0.1-draft",
+  "per_source": {
+    "drcd": {
+      "documents": 2108,
+      "passages": 10013,
+      "queries": 33953,
+      "qrels": 33953,
+      "passage_chars": {
+        "n": 10013,
+        "p50": 405.0,
+        "p95": 719.0,
+        "max": 1765,
+        "mean": 436.7
+      },
+      "document_chars": {
+        "n": 2108,
+        "p50": 909.5,
+        "p95": 7965.1,
+        "max": 37749,
+        "mean": 2081.9
+      },
+      "queries_per_split": {
+        "train": 26936,
+        "dev": 3524,
+        "test": 3493
+      }
+    },
+    "law": {
+      "documents": 7379,
+      "passages": 138840,
+      "queries": 0,
+      "qrels": 0,
+      "passage_chars": {
+        "n": 138840,
+        "p50": 100.0,
+        "p95": 436.0,
+        "max": 24303,
+        "mean": 154.5
+      },
+      "document_chars": {
+        "n": 7379,
+        "p50": 1590.0,
+        "p95": 10453.5,
+        "max": 250215,
+        "mean": 3027.0
+      },
+      "queries_per_split": {}
+    },
+    "faq": {
+      "documents": 19950,
+      "passages": 20135,
+      "queries": 20201,
+      "qrels": 20386,
+      "passage_chars": {
+        "n": 20135,
+        "p50": 150.0,
+        "p95": 654.3,
+        "max": 1500,
+        "mean": 222.3
+      },
+      "document_chars": {
+        "n": 19950,
+        "p50": 149.0,
+        "p95": 628.5,
+        "max": 8669,
+        "mean": 224.3
+      },
+      "queries_per_split": {
+        "test": 10080,
+        "dev": 10121
+      }
+    }
+  },
+  "total": {
+    "documents": 29437,
+    "passages": 168988,
+    "queries": 54154,
+    "qrels": 54339,
+    "passage_chars": {
+      "n": 168988,
+      "p50": 114.0,
+      "p95": 517.0,
+      "max": 24303,
+      "mean": 179.3
+    },
+    "queries_per_split": {
+      "train": 26936,
+      "dev": 13645,
+      "test": 13573
+    },
+    "queries_per_bucket": {
+      "B2": 33953,
+      "B1": 20201
+    },
+    "overlap_buckets": {
+      "low<0.3": 10436,
+      "mid": 25130,
+      "high>=0.6": 18773
+    },
+    "documents_script": {
+      "trad": 29396,
+      "mixed": 41
+    }
+  }
+}

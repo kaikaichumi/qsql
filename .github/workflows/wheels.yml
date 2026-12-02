@@ -1,0 +1,169 @@
+# Tests on every platform, wheels for every platform, and the release.
+#
+# Every push and pull request: the engine's tests, then a wheel per platform, installed and
+# tested (the Python interface and every example of the documentation).
+# A tag v*: the same, and when all of it has passed the files go to PyPI (as the project
+# qsql-db, by trusted publishing: no token is stored anywhere) and to a GitHub release.
+
+name: wheels
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  engine:
+    name: engine tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: cargo test
+        working-directory: engine
+        run: cargo test --release -p qsql-core
+      - name: build without TLS
+        working-directory: engine
+        run: cargo build --release -p qsql-core --no-default-features
+
+  wheels:
+    name: wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64, test: true, old: "3.9" }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64, test: true, old: "3.9" }
+          - { name: windows-x64, os: windows-latest, target: x64, test: true, old: "3.9" }
+          - { name: macos-arm64, os: macos-latest, target: aarch64, test: true, old: "3.9" }
+          # built on the arm64 runner; there is no Intel runner to run it on
+          - { name: macos-x86_64, os: macos-latest, target: x86_64, test: false, old: "3.9" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2014"
+          command: build
+          args: --release --out dist -m engine/crates/qsql-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+      # the wheel as a user gets it: installed into a clean environment, on the oldest Python
+      # it claims and on a current one; the documentation's examples talk to a real qsql-server
+      - if: matrix.test
+        uses: dtolnay/rust-toolchain@stable
+      - if: matrix.test
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          key: server
+      - if: matrix.test
+        name: build qsql-server
+        working-directory: engine
+        run: cargo build --release -p qsql-server
+      - if: matrix.test
+        uses: astral-sh/setup-uv@v5
+      - if: matrix.test
+        name: test the wheel
+        shell: bash
+        run: |
+          wheel=$(ls dist/*.whl)
+          for py in "${{ matrix.old }}" "3.13"; do
+            echo "::group::Python $py"
+            uv run --isolated --no-project --python "$py" --with "$wheel" --with pytest python -m pytest -q engine/crates/qsql-py/tests
+            echo "::endgroup::"
+          done
+      - if: matrix.test
+        name: pack qsql-server
+        shell: bash
+        run: |
+          mkdir -p server/qsql-server-${{ matrix.name }}
+          cp engine/target/release/qsql-server* server/qsql-server-${{ matrix.name }}/ 2>/dev/null || true
+          rm -f server/qsql-server-${{ matrix.name }}/*.d server/qsql-server-${{ matrix.name }}/*.pdb
+          cp LICENSE NOTICE engine/THIRD-PARTY.md server/qsql-server-${{ matrix.name }}/
+          cd server && tar czf qsql-server-${{ matrix.name }}.tar.gz qsql-server-${{ matrix.name }}
+      - if: matrix.test
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ matrix.name }}
+          path: server/*.tar.gz
+          if-no-files-found: error
+
+  sdist:
+    name: source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist -m engine/crates/qsql-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [engine, wheels, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/qsql-db/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - run: ls -la dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "Qsql ${GITHUB_REF_NAME#v}" --generate-notes

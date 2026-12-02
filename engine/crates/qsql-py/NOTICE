@@ -1,0 +1,12 @@
+Qsql
+Copyright 2026 kaikaichumi
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes data from OpenCC (https://github.com/BYVoid/OpenCC),
+licensed under the Apache License, Version 2.0: the conversion dictionaries in
+engine/crates/qsql-core/data/opencc, with their license beside them.
+
+The binary distributions (the Python wheels and qsql-server) are built with
+third-party Rust crates. Their licenses and notices are reproduced in
+THIRD-PARTY.md (engine/THIRD-PARTY.md in the source tree).

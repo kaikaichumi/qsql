@@ -1,0 +1,2 @@
+# the fixtures of the upgrade tests are database files
+*.qsql binary

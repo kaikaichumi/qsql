@@ -1,0 +1,29 @@
+# build outputs
+target/
+target-avx2/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# the acceptance harness: its private PostgreSQL and the outputs of its runs
+harness/.tools/
+harness/runs/
+
+# evaluation data: built from third-party corpora by eval/tools (see eval/README.md), tens of GB
+eval/raw/
+eval/build/
+eval/vectors/
+eval/.uv-cache/
+eval/qsql-zhtw-eval/corpus/
+eval/qsql-zhtw-eval/queries/
+eval/qsql-zhtw-eval/qrels/
+
+# working notes kept out of the repository
+research_notes/
+
+# databases made by examples and by hand; the fixtures of the upgrade tests are kept
+*.qsql
+!engine/crates/qsql-core/tests/data/*.qsql

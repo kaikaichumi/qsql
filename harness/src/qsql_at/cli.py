@@ -1,0 +1,195 @@
+"""Command line: qsql-at run | compare | pg | systems."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+from .acceptance import TESTS
+from .adapter import SYSTEMS
+from .context import SUITES, RunContext, suite_with
+from .report import STATUS_ZH, build_report, headline, render_comparison, render_summary
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def cmd_run(args) -> int:
+    overrides = dict(kv.split("=", 1) for kv in args.set)
+    if args.corpus:
+        from .realdata import load_manifest
+
+        overrides["corpus"] = str(Path(args.corpus).resolve())
+        overrides.setdefault("dim", str(load_manifest(args.corpus)["dim"]))
+    suite = suite_with(args.suite, overrides)
+    tests = list(TESTS) if args.tests == "all" else [t.strip().upper() for t in args.tests.split(",")]
+    unknown = [t for t in tests if t not in TESTS]
+    if unknown:
+        print(f"未知的測試：{', '.join(unknown)}", file=sys.stderr)
+        return 2
+    run_dir = Path(args.out) / f"{datetime.now():%Y%m%d-%H%M%S}-{args.system}-{suite.name}"
+    run_dir.mkdir(parents=True)
+    ctx = RunContext(args.system, suite, args.seed, run_dir)
+    print(f"執行 {args.system}，套件 {suite.name}，輸出到 {run_dir}", flush=True)
+    results, started = {}, _now()
+    for tid in tests:
+        print(f"[{tid}] 執行中…", flush=True)
+        t0 = time.perf_counter()
+        try:
+            results[tid] = TESTS[tid](ctx)
+        except Exception as e:  # a harness failure is reported, the remaining tests still run
+            results[tid] = {"status": "error", "error": f"{type(e).__name__}: {e}".splitlines()[0], "traceback": traceback.format_exc()}
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+        results[tid]["seconds"] = round(time.perf_counter() - t0, 1)
+        print(f"[{tid}] {STATUS_ZH.get(results[tid]['status'])}（{results[tid]['seconds']} 秒）：{headline(tid, results[tid])}", flush=True)
+    ctx.close()
+    report = build_report(ctx, results, started, _now())
+    (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (run_dir / "summary.md").write_text(render_summary(report), encoding="utf-8")
+    if not args.keep_work:
+        shutil.rmtree(run_dir / "work", ignore_errors=True)
+    print(f"報告：{run_dir / 'report.json'}\n摘要：{run_dir / 'summary.md'}")
+    return 1 if any(r["status"] == "error" for r in results.values()) else 0
+
+
+def cmd_compare(args) -> int:
+    reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports]
+    text = render_comparison(reports)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"比較表：{args.out}")
+    else:
+        print(text)
+    return 0
+
+
+def cmd_pg(args) -> int:
+    from .pgcluster import PgCluster
+
+    c = PgCluster()
+    if args.action == "init":
+        c.initdb()
+        c.start()
+    elif args.action == "start":
+        c.start()
+    elif args.action == "stop":
+        c.stop()
+    elif args.action == "restart":
+        c.stop()
+        c.start()
+    print(f"{'執行中' if c.running() else '已停止'}：{c.dsn}（資料目錄 {c.datadir}）")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except AttributeError:
+            pass
+    ap = argparse.ArgumentParser(prog="qsql-at", description="Qsql 驗收測試工具（specs/acceptance-tests.md）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run", help="對一個系統執行驗收測試")
+    run.add_argument("--system", required=True, choices=sorted(SYSTEMS))
+    run.add_argument("--suite", default="smoke", choices=list(SUITES))
+    run.add_argument("--tests", default="all", help="例如 AT-1,AT-8；預設全部")
+    run.add_argument("--seed", type=int, default=42)
+    run.add_argument("--out", default="runs")
+    run.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="覆寫套件參數，例如 n_flat=20000")
+    run.add_argument("--corpus", help="真實語料的資料集描述檔（JSON，見 realdata.py）；AT-2 與 AT-8 改用真實段落與問題的向量")
+    run.add_argument("--keep-work", action="store_true", help="保留受測資料庫檔案")
+    cmp_ = sub.add_parser("compare", help="把多份 report.json 合成比較表")
+    cmp_.add_argument("reports", nargs="+")
+    cmp_.add_argument("--out")
+    pg = sub.add_parser("pg", help="管理專案內的私有 PostgreSQL 叢集")
+    pg.add_argument("action", choices=["init", "start", "stop", "restart", "status"])
+    ev = sub.add_parser("eval", help="在真實評測集上量 BM25、dense 與 RRF 的檢索品質")
+    ev.add_argument("--corpus", required=True, help="資料集描述檔（JSON，見 realdata.py）")
+    ev.add_argument("--system", default="qsql", choices=sorted(SYSTEMS))
+    ev.add_argument("--split", default="dev", choices=["dev", "test", "train", "all"])
+    ev.add_argument("--max-docs", type=int)
+    ev.add_argument("--max-queries", type=int)
+    ev.add_argument("--seed", type=int, default=42)
+    ev.add_argument("--out", default="runs")
+    ev.add_argument("--profile", help="融合設定檔（JSON）；安裝後以 calibrated 通道一起評測")
+    ev.add_argument("--fit", action="store_true", help="在這個分割上擬合融合設定檔（AT-5 E5），寫到執行目錄的 fusion_profile.json")
+    ec = sub.add_parser("eval-compare", help="比較兩次 eval 的兩個通道：逐查詢差異、成對 bootstrap 信賴區間與符號翻轉檢定（AT-5 E4）")
+    ec.add_argument("run_a")
+    ec.add_argument("run_b")
+    ec.add_argument("--a-channel", default="rrf")
+    ec.add_argument("--b-channel", default="rrf")
+    ec.add_argument("--out", help="寫入 markdown 與 JSON（同名 .json）的路徑")
+    ec.add_argument("--seed", type=int, default=42)
+    p1 = sub.add_parser("at7-p1", help="AT-7 P1：比較同一個套件在兩種模式（例如 qsql 與 qsql-http）的 report.json，逐項檢查必須一致")
+    p1.add_argument("report_a")
+    p1.add_argument("report_b")
+    p1.add_argument("--out", help="寫入 JSON 的路徑")
+    fz = sub.add_parser("sqlfuzz", help="關聯式 SQL 的對照測試：同樣的隨機寫入與查詢同時送進 Qsql 與 SQLite，結果必須一致")
+    fz.add_argument("--seeds", type=int, default=20)
+    fz.add_argument("--statements", type=int, default=400, help="每個種子的查詢與寫入數")
+    fz.add_argument("--first-seed", type=int, default=1)
+    fz.add_argument("--out", help="寫入 JSON 報告的路徑")
+    sub.add_parser("systems", help="列出可測的系統")
+    args = ap.parse_args(argv)
+    if args.cmd == "run":
+        return cmd_run(args)
+    if args.cmd == "sqlfuzz":
+        from dataclasses import asdict
+
+        from .sqlfuzz import run as run_fuzz
+
+        r = run_fuzz(args.seeds, args.statements, args.first_seed)
+        print(
+            f"sqlfuzz：{r.seeds} 個種子、{r.statements} 個敘述（查詢 {r.queries}、寫入 {r.writes}），整表比對 {r.table_checks} 次，"
+            f"checkpoint／重開 {r.reopens} 次，兩邊都拒絕 {r.both_failed} 個，不一致 {len(r.mismatches)} 個，{r.seconds:.1f} 秒"
+        )
+        for m in r.mismatches[:20]:
+            print("  -", m)
+        if args.out:
+            Path(args.out).write_text(json.dumps(asdict(r), ensure_ascii=False, indent=1), encoding="utf-8")
+        return 0 if not r.mismatches else 1
+    if args.cmd == "eval":
+        from .evalset import run_eval
+
+        run_dir = run_eval(args.corpus, args.system, args.split, args.max_docs, args.max_queries, args.out, args.seed, profile=args.profile, fit=args.fit)
+        print(f"報告：{run_dir / 'report.json'}\n摘要：{run_dir / 'summary.md'}")
+        return 0
+    if args.cmd == "at7-p1":
+        from .acceptance.at7 import compare_modes
+
+        a = json.loads(Path(args.report_a).read_text(encoding="utf-8"))
+        b = json.loads(Path(args.report_b).read_text(encoding="utf-8"))
+        r = compare_modes(a, b)
+        text = json.dumps(r, ensure_ascii=False, indent=1)
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+        print(f"AT-7 P1：{'通過' if r['status'] == 'pass' else '失敗'}；比較 {r['checks_compared']} 項檢查，差異 {len(r['differences'])} 項")
+        for d in r["differences"]:
+            print("  -", d)
+        return 0 if r["status"] == "pass" else 1
+    if args.cmd == "eval-compare":
+        from .evalset import compare_runs, render_comparison as render_eval_comparison
+
+        cmp = compare_runs(args.run_a, args.run_b, args.a_channel, args.b_channel, seed=args.seed)
+        text = render_eval_comparison(cmp)
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+            Path(args.out).with_suffix(".json").write_text(json.dumps(cmp, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"比較：{args.out}")
+        else:
+            print(text)
+        return 0
+    if args.cmd == "compare":
+        return cmd_compare(args)
+    if args.cmd == "pg":
+        return cmd_pg(args)
+    for name, (_, _, preset) in SYSTEMS.items():
+        print(f"{name}\t{preset or ''}")
+    return 0

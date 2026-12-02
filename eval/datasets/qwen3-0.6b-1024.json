@@ -1,0 +1,8 @@
+{
+  "root": "F:/coding/AI/Qsql/eval/qsql-zhtw-eval",
+  "passages": ["corpus/passages.ref.jsonl", "corpus/wiki-zh.passages.jsonl"],
+  "passage_vectors": "F:/coding/AI/Qsql/eval/vectors/qwen3-0.6b.passages.npy",
+  "query_vectors": "F:/coding/AI/Qsql/eval/vectors/qwen3-0.6b.queries.npy",
+  "model": "Qwen/Qwen3-Embedding-0.6B",
+  "dim": 1024
+}

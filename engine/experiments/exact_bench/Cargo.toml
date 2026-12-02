@@ -1,0 +1,13 @@
+[package]
+name = "exact_bench"
+version = "0.1.0"
+edition = "2021"
+description = "Experiment: exact top-k over an int8 copy with deterministic error bounds, and partial-distance pruning"
+
+[dependencies]
+
+# a standalone experiment, not a member of the engine workspace
+[workspace]
+
+[profile.release]
+debug = 1
