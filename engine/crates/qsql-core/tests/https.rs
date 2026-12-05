@@ -101,7 +101,7 @@ fn an_https_endpoint_is_believed_only_on_a_certificate_it_can_show() {
         .unwrap();
     let (port, seen) = serve(Arc::new(config));
     let by_name = format!("https://localhost:{port}/v1/embeddings");
-    let options = |trust: Trust| HttpOptions { api_key: Some("secret".into()), headers: vec![("X-Team".into(), "search".into())], trust, timeout: Some(Duration::from_secs(20)) };
+    let options = |trust: Trust| HttpOptions { api_key: Some("secret".into()), headers: vec![("X-Team".into(), "search".into())], trust, timeout: Some(Duration::from_secs(20)), query_timeout: None };
 
     // told to trust that certificate: the model answers, call after call on one connection
     let trusted = HttpEmbedder::with_options(&by_name, "m", 2, options(Trust::File(ca.clone()))).unwrap();
@@ -117,12 +117,12 @@ fn an_https_endpoint_is_believed_only_on_a_certificate_it_can_show() {
     for (name, trust) in [("system", Trust::System), ("bundled", Trust::Bundled)] {
         let e = HttpEmbedder::with_options(&by_name, "m", 2, options(trust)).unwrap();
         let error = e.embed(&texts(), false).unwrap_err();
-        assert!(!error.contains("HTTP "), "{name}: {error}");
+        assert!(error.unavailable && !error.message.contains("HTTP "), "{name}: {error}");
     }
     // the right certificate under another name than the one called
     let by_address = HttpEmbedder::with_options(&format!("https://127.0.0.1:{port}/v1/embeddings"), "m", 2, options(Trust::File(ca.clone()))).unwrap();
     let error = by_address.embed(&texts(), false).unwrap_err();
-    assert!(!error.contains("HTTP "), "{error}");
+    assert!(error.unavailable && !error.message.contains("HTTP "), "{error}");
     // plain http to a port that speaks TLS is an error, not a wait
     let plain = HttpEmbedder::with_options(&format!("http://127.0.0.1:{port}/v1/embeddings"), "m", 2, options(Trust::System)).unwrap();
     assert!(plain.embed(&texts(), false).is_err());

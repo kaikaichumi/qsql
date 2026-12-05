@@ -22,14 +22,56 @@ pub trait Embedder: Send + Sync {
     fn dim(&self) -> usize;
     /// One vector per text. `query` tells models that embed questions and passages
     /// differently which of the two the texts are.
-    fn embed(&self, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, String>;
+    fn embed(&self, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError>;
+}
+
+/// Why a model did not embed what it was given. A message alone (`"...".into()`) is a
+/// failure of which nothing more is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedError {
+    pub message: String,
+    /// The model gave no answer at all, whatever the texts were: it was not reached, it took
+    /// too long, it is overloaded or it limits the rate. Texts that failed this way keep
+    /// waiting and are never marked as failed, the texts after them are not tried, and a
+    /// query does not ask the model again for a moment (see `Core::embed_query`).
+    pub unavailable: bool,
+}
+
+impl EmbedError {
+    /// The model gave no answer at all (see `unavailable`).
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        EmbedError { message: message.into(), unavailable: true }
+    }
+}
+
+impl From<String> for EmbedError {
+    fn from(message: String) -> Self {
+        EmbedError { message, unavailable: false }
+    }
+}
+
+impl From<&str> for EmbedError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// Call the model and check what it returned.
-pub fn embed_checked(e: &dyn Embedder, dim: usize, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
-    let out = e.embed(texts, query)?;
-    if out.len() != texts.len() {
-        return Err(format!("returned {} vectors for {} texts", out.len(), texts.len()));
+pub fn embed_checked(e: &dyn Embedder, dim: usize, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+    Ok(check_vectors(e.embed(texts, query)?, texts.len(), dim)?)
+}
+
+/// What a model returned for `n` texts, if it can be used: one vector of `dim` finite
+/// numbers per text. A model that answers otherwise is set up wrongly, which no retry mends.
+pub fn check_vectors(out: Vec<Vec<f32>>, n: usize, dim: usize) -> std::result::Result<Vec<Vec<f32>>, String> {
+    if out.len() != n {
+        return Err(format!("returned {} vectors for {n} texts", out.len()));
     }
     for v in &out {
         if v.len() != dim {
@@ -80,6 +122,17 @@ pub struct HttpOptions {
     pub trust: Trust,
     /// For one call, the connection included (default 120 seconds).
     pub timeout: Option<Duration>,
+    /// For the call that embeds a query's text (default 10 seconds, or `timeout` when that
+    /// is shorter): someone waits for a query, and one answered late is answered from the
+    /// text alone (see `Core::embed_query`), while a batch of 64 passages may take its time.
+    pub query_timeout: Option<Duration>,
+}
+
+/// An answer that says the model cannot answer now, whatever it was sent: too slow (408),
+/// rate limited (429), or a gateway without the model behind it (502, 503, 504). Not 500:
+/// some model servers answer that to a text they cannot take (one longer than the context).
+fn unavailable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 502 | 503 | 504)
 }
 
 /// An embedding model behind an HTTP endpoint that answers like the OpenAI embeddings API:
@@ -100,6 +153,8 @@ pub struct HttpEmbedder {
     dim: usize,
     headers: Vec<(String, String)>,
     agent: ureq::Agent,
+    timeout: Duration,
+    query_timeout: Duration,
 }
 
 /// More than any answer holds: 64 texts of 4,096 dimensions are about 3 MB of JSON.
@@ -139,10 +194,12 @@ impl HttpEmbedder {
         // a model server on this machine is not behind the proxy that leads out of it
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let local = bare.eq_ignore_ascii_case("localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let timeout = options.timeout.unwrap_or(Duration::from_secs(120));
+        let query_timeout = options.query_timeout.unwrap_or(Duration::from_secs(10).min(timeout));
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(options.timeout.unwrap_or(Duration::from_secs(120))))
+            .timeout_global(Some(timeout))
             .user_agent(concat!("qsql/", env!("CARGO_PKG_VERSION")))
             .proxy(if local { None } else { ureq::Proxy::try_from_env() });
         #[cfg(feature = "tls")]
@@ -171,34 +228,36 @@ impl HttpEmbedder {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
         };
-        Ok(HttpEmbedder { url: url.to_string(), at, model: model.to_string(), dim, headers, agent: config.build().new_agent() })
+        Ok(HttpEmbedder { url: url.to_string(), at, model: model.to_string(), dim, headers, agent: config.build().new_agent(), timeout, query_timeout })
     }
 
-    fn post(&self, body: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    /// No answer (nothing listening, no route, a certificate not believed, the time used up)
+    /// and the answers of `unavailable_status` say nothing about the texts that were sent.
+    fn post(&self, body: &[u8], within: Duration) -> std::result::Result<Vec<u8>, EmbedError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         let mut closed = String::new();
         // a kept connection that the server has closed since fails at its first use: the
         // request is sent once more, on a new one (embedding a text twice does no harm)
         for attempt in 0..2 {
-            let mut request = self.agent.post(&self.url).header("Content-Type", "application/json").header("Accept", "application/json");
+            let mut request = self.agent.post(&self.url).config().timeout_global(Some(within)).build().header("Content-Type", "application/json").header("Accept", "application/json");
             for (k, v) in &self.headers {
                 request = request.header(k.as_str(), v.as_str());
             }
             match request.send(body) {
                 Ok(mut response) => {
                     let status = response.status().as_u16();
-                    let answer = response.body_mut().with_config().limit(MAX_ANSWER).read_to_vec().map_err(|e| format!("{}: {e}", self.at))?;
+                    let answer = response.body_mut().with_config().limit(MAX_ANSWER).read_to_vec().map_err(|e| EmbedError::unavailable(format!("{}: {e}", self.at)))?;
                     if status != 200 {
                         let text: String = String::from_utf8_lossy(&answer).chars().take(200).collect();
-                        return Err(format!("{}: HTTP {status}: {text}", self.at));
+                        return Err(EmbedError { message: format!("{}: HTTP {status}: {text}", self.at), unavailable: unavailable_status(status) });
                     }
                     return Ok(answer);
                 }
                 Err(ureq::Error::Io(e)) if attempt == 0 && matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof) => closed = e.to_string(),
-                Err(e) => return Err(format!("{}: {e}", self.at)),
+                Err(e) => return Err(EmbedError::unavailable(format!("{}: {e}", self.at))),
             }
         }
-        Err(format!("{}: {closed}", self.at))
+        Err(EmbedError::unavailable(format!("{}: {closed}", self.at)))
     }
 }
 
@@ -207,9 +266,9 @@ impl Embedder for HttpEmbedder {
         self.dim
     }
 
-    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         let body = serde_json::json!({ "model": self.model, "input": texts }).to_string();
-        let answer = self.post(body.as_bytes())?;
+        let answer = self.post(body.as_bytes(), if query { self.query_timeout } else { self.timeout })?;
         let v: serde_json::Value = serde_json::from_slice(&answer).map_err(|e| format!("the response is not JSON: {e}"))?;
         let vector = |x: &serde_json::Value| -> Option<Vec<f32>> { x.as_array()?.iter().map(|n| n.as_f64().map(|f| f as f32)).collect() };
         let out: Option<Vec<Vec<f32>>> = if let Some(data) = v.get("data").and_then(|d| d.as_array()) {
@@ -221,7 +280,7 @@ impl Embedder for HttpEmbedder {
         } else {
             v.get("embeddings").and_then(|e| e.as_array()).and_then(|e| e.iter().map(vector).collect())
         };
-        out.ok_or_else(|| "the response has neither data[].embedding nor embeddings[]".to_string())
+        out.ok_or_else(|| "the response has neither data[].embedding nor embeddings[]".into())
     }
 }
 
@@ -470,9 +529,10 @@ mod tests {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        // answers three requests: plain, chunked with the items out of order, and an error
+        // five requests: answered plainly, in chunks with the items out of order, with "not
+        // now", with "not this", and not at all
         let server = std::thread::spawn(move || {
-            for n in 0..3 {
+            for n in 0..5 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut r = BufReader::new(stream);
                 let (mut length, mut auth) = (0usize, false);
@@ -506,19 +566,33 @@ mod tests {
                         let (a, b) = json.split_at(json.len() / 2);
                         write!(out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x};ext=1\r\n{b}\r\n0\r\n\r\n", a.len(), b.len()).unwrap();
                     }
-                    _ => write!(out, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\n\r\nloading").unwrap(),
+                    2 => write!(out, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\n\r\nloading").unwrap(),
+                    3 => write!(out, "HTTP/1.1 400 Bad Request\r\nContent-Length: 8\r\n\r\ntoo long").unwrap(),
+                    _ => std::thread::sleep(Duration::from_millis(1500)),
                 }
             }
         });
-        let e = HttpEmbedder::new(&format!("http://127.0.0.1:{port}/v1/embeddings"), "m1", 2, Some("secret".into())).unwrap();
+        let url = format!("http://127.0.0.1:{port}/v1/embeddings");
+        let e = HttpEmbedder::new(&url, "m1", 2, Some("secret".into())).unwrap();
         let texts = vec!["颱風".to_string(), "所得稅申報".to_string()];
         for _ in 0..2 {
             assert_eq!(embed_checked(&e, 2, &texts, false).unwrap(), vec![vec![0.0, 2.0], vec![1.0, 5.0]]);
         }
+        // an answer that says nothing about the texts (the model is loading) ...
         let err = embed_checked(&e, 2, &texts, false).unwrap_err();
-        assert!(err.contains("HTTP 503") && err.contains("loading"), "{err}");
+        assert!(err.unavailable && err.message.contains("HTTP 503") && err.message.contains("loading"), "{err:?}");
+        // ... and one that is about them
+        let err = embed_checked(&e, 2, &texts, false).unwrap_err();
+        assert!(!err.unavailable && err.message.contains("HTTP 400") && err.message.contains("too long"), "{err:?}");
+        // a query's text is not waited for as long as a batch of passages
+        let quick = HttpOptions { api_key: Some("secret".into()), query_timeout: Some(Duration::from_millis(300)), ..HttpOptions::default() };
+        let quick = HttpEmbedder::with_options(&url, "m1", 2, quick).unwrap();
+        let asked = std::time::Instant::now();
+        let err = quick.embed(&texts[..1], true).unwrap_err();
+        assert!(err.unavailable && asked.elapsed() < Duration::from_millis(1400), "{err:?} after {:?}", asked.elapsed());
         server.join().unwrap();
-        assert!(embed_checked(&e, 2, &texts, false).is_err(), "nobody listens any more");
+        let err = embed_checked(&e, 2, &texts, false).unwrap_err();
+        assert!(err.unavailable, "nobody listens any more: {err:?}");
         // https is taken where the build has TLS; nothing is contacted until the first text
         assert_eq!(HttpEmbedder::new("https://api.example.com/v1/embeddings", "m", 8, None).is_ok(), cfg!(feature = "tls"));
         for (url, dim) in [("ftp://example.com/x", 8), ("example.com/v1/embeddings", 8), ("http:///v1", 8), ("http://example.com/v1", 0)] {

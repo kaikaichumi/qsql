@@ -8,7 +8,7 @@ per-file row counts is written next to the files.
 
 Usage:
   uv run --python 3.13 --with huggingface_hub --with pyarrow python -I wiki_download.py \
-      --out-dir F:/coding/AI/Qsql/eval/raw/cohere-wiki-zh --config zh --target-rows 200000
+      --out-dir eval/raw/cohere-wiki-zh --config zh --target-rows 200000
 """
 import argparse
 import datetime as dt

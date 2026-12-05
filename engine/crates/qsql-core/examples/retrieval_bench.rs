@@ -139,7 +139,7 @@ impl Embedder for Model {
         self.dim
     }
 
-    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         self.calls.fetch_add(1, SeqCst);
         std::thread::sleep(self.delay);
         Ok(texts

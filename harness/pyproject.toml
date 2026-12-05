@@ -13,6 +13,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# the comparison with common systems (qsql-at bench); the versions measured in reports/
+compare = ["duckdb>=2.0.1", "lancedb>=0.42.1", "chromadb>=1.5.9", "jieba>=0.42.1", "pyarrow>=26"]
 
 [project.scripts]
 qsql-at = "qsql_at.cli:main"

@@ -88,6 +88,45 @@ def cmd_pg(args) -> int:
     return 0
 
 
+def cmd_bench(args) -> int:
+    from .compare import NotReady
+
+    try:
+        return _bench(args)
+    except NotReady as e:
+        # what was asked for cannot be done as asked: say what to do, without a traceback
+        print(f"qsql-at bench {args.bench_cmd}: {e}", file=sys.stderr)
+        return 2
+
+
+def _bench(args) -> int:
+    from .compare import NotReady
+
+    if args.bench_cmd == "prepare":
+        from .compare.data import prepare
+
+        prepare(args.corpus, args.out, args.queries, args.filter_queries, args.seed)
+        return 0
+    if args.bench_cmd == "run":
+        from .compare.runner import ALL, run as run_bench
+
+        specs = ALL if args.systems == "all" else [s.strip() for s in args.systems.split(",") if s.strip()]
+        done = run_bench(args.data, args.out, specs, [p.strip() for p in args.phases.split(",") if p.strip()], keep=args.keep)
+        return 0 if all(d["rc"] == 0 for d in done) else 1
+    if args.bench_cmd == "relational":
+        from .compare.relational import run as run_relational
+
+        if args.rows < 1000:
+            raise NotReady(f"--rows 至少是 1000（給的是 {args.rows}）：列數太少時量到的只是雜訊")
+        run_relational(args.rows, args.out)
+        return 0
+    from .compare.render import write_report
+
+    path = write_report(args.out, args.report)
+    print(f"報告：{path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -137,9 +176,31 @@ def main(argv: list[str] | None = None) -> int:
     fz.add_argument("--first-seed", type=int, default=1)
     fz.add_argument("--out", help="寫入 JSON 報告的路徑")
     sub.add_parser("systems", help="列出可測的系統")
+    bp = sub.add_parser("bench", help="和常見方案比較（SQLite、DuckDB、LanceDB、Chroma）：載入、大小、記憶體、檢索品質與速度、過濾、寫入後立即查詢")
+    bsub = bp.add_subparsers(dest="bench_cmd", required=True)
+    bprep = bsub.add_parser("prepare", help="準備所有系統共用的資料：語料、問題抽樣、精確答案、jieba 斷詞")
+    bprep.add_argument("--corpus", required=True, help="資料集描述檔（JSON，見 realdata.py）")
+    bprep.add_argument("--out", default="runs/bench/data")
+    bprep.add_argument("--queries", type=int, default=2000)
+    bprep.add_argument("--filter-queries", type=int, default=200)
+    bprep.add_argument("--seed", type=int, default=42)
+    brun = bsub.add_parser("run", help="依序執行各系統（每個系統、每個階段一個行程）")
+    brun.add_argument("--data", default="runs/bench/data")
+    brun.add_argument("--out", default="runs/bench")
+    brun.add_argument("--systems", default="all", help="例如 qsql:default,sqlite:jieba；預設全部")
+    brun.add_argument("--phases", default="load,query,fresh")
+    brun.add_argument("--keep", action="store_true", help="保留各系統建出來的資料庫")
+    brel = bsub.add_parser("relational", help="關聯式 SQL：同樣的敘述在 Qsql 與 SQLite 上量速度與檔案大小")
+    brel.add_argument("--rows", type=int, default=200_000)
+    brel.add_argument("--out", default="runs/bench")
+    brep = bsub.add_parser("report", help="把結果整理成 markdown 報告")
+    brep.add_argument("--out", default="runs/bench")
+    brep.add_argument("--report", help="報告的路徑；預設寫到 --out 下的 report.md")
     args = ap.parse_args(argv)
     if args.cmd == "run":
         return cmd_run(args)
+    if args.cmd == "bench":
+        return cmd_bench(args)
     if args.cmd == "sqlfuzz":
         from dataclasses import asdict
 
@@ -193,3 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, (_, _, preset) in SYSTEMS.items():
         print(f"{name}\t{preset or ''}")
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

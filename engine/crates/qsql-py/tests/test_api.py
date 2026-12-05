@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -84,6 +85,139 @@ def test_a_model_written_in_python(db):
     db.check()
 
 
+class Flaky:
+    """toy_model, which fails while `down` is set, and for texts holding `poison`. `error` is
+    what it raises while down: ConnectionError is Python's word for "no answer"."""
+
+    def __init__(self, error=ConnectionError, poison=None):
+        self.down = False
+        self.calls = 0
+        self.error = error
+        self.poison = poison
+
+    def __call__(self, texts, is_query):
+        self.calls += 1
+        if self.down:
+            raise self.error("the model is down")
+        if self.poison and any(self.poison in t for t in texts):
+            raise ValueError(f"cannot embed a text holding {self.poison}")
+        return toy_model(texts, is_query)
+
+
+def test_a_query_is_answered_from_the_text_alone_while_the_model_fails(db):
+    model = Flaky()
+    db.register_embedder("toy", 8, model)
+    db.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+    db.execute("CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy'")
+    db.executemany("INSERT INTO docs VALUES (?, ?)", [(1, "颱風假的規定"), (2, "營業稅申報期限"), (3, "停班停課標準")])
+    full = db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("停班",))
+    assert full.fallback is None and full.plan["method"] == "hybrid"
+
+    model.down = True
+    asked = model.calls
+    found = db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("停課",))
+    assert found.rows == [(3,)] and found.plan["method"] == "bm25"
+    assert found.fallback.startswith("answered from the text alone") and "the model is down" in found.fallback
+    assert found.strategy.startswith(found.fallback)
+    # the model gave no answer: the queries right after it are answered without calling it
+    # (every query once called it, and waited for it when it was slow to fail)
+    after = db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("颱風假",))
+    assert after.rows == [(1,)] and "not asked again yet" in after.fallback and "the model is down" in after.fallback
+    # asking for a channel by name is not answered by another one
+    with pytest.raises(qsql.InvalidError, match="mode => 'hybrid'"):
+        db.execute("SELECT id FROM retrieve(docs_ri, text => ?, mode => 'hybrid') LIMIT 3", ("停課",))
+    assert db.execute("SELECT id FROM retrieve(docs_ri, text => ?, mode => 'lexical') LIMIT 3", ("停課",)).fallback is None
+    assert db.execute("SELECT 1").fallback is None
+    assert model.calls == asked + 1
+
+    # it answers again, and is used once the pause (a second) is over
+    model.down = False
+    time.sleep(1.1)
+    again = db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("停課",))
+    assert again.fallback is None and again.plan["method"] == "hybrid" and model.calls == asked + 2
+
+    # any other exception may be about the text it was given, and says nothing about the next
+    refusing = Flaky(error=RuntimeError)
+    db.register_embedder("toy", 8, refusing)
+    refusing.down = True
+    for text in ("申報", "期限"):
+        assert "failed on the query text" in db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", (text,)).fallback
+    assert refusing.calls == 2
+
+
+def test_texts_a_model_rejects_and_a_model_that_gives_no_answer(tmp_path):
+    """What waits for a vector when the model fails: rejected texts are marked as failed
+    however many they are (nearly all of a batch once looked like a model that is down, and
+    waited); a model that gives no answer is asked once, and nothing is marked."""
+    model = Flaky(poison="壞")
+    with qsql.connect(tmp_path / "t.qsql", background=False) as db:
+        db.register_embedder("toy", 8, model)
+        db.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+        db.execute("CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' ASYNC")
+        db.executemany("INSERT INTO docs VALUES (?, ?)", [(i, "颱風動態" if i in (20, 50) else f"壞掉的第{i}份") for i in range(64)])
+        assert db.embed_pending() == {"filled": 0, "embedded": 2, "failed": 62, "waiting": 0, "outage": False}
+        status = db.retrieval_indexes()[0]
+        assert (status["current"], status["pending"], status["failed"]) == (2, 0, 62) and "壞" in status["last_error"]
+
+        db.executemany("INSERT INTO docs VALUES (?, ?)", [(100 + i, f"第{i}份地震速報") for i in range(40)])
+        model.down = True                      # ConnectionError: no answer
+        asked = model.calls
+        assert db.embed_pending() == {"filled": 0, "embedded": 0, "failed": 0, "waiting": 40, "outage": True}
+        assert model.calls == asked + 1
+        model.error = RuntimeError             # fails whatever it is sent, the canary too
+        asked = model.calls
+        assert db.embed_pending()["outage"] and model.calls == asked + 5
+        assert db.retrieval_indexes()[0]["failed"] == 62
+        model.down = False
+        assert db.embed_pending() == {"filled": 0, "embedded": 40, "failed": 0, "waiting": 0, "outage": False}
+        db.check()
+
+
+def test_a_commit_that_a_model_fails_leaves_nothing_open_that_the_caller_did_not_open(db):
+    model = Flaky()
+    db.register_embedder("toy", 8, model)
+    db.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+    db.execute("CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy'")
+    model.down = True
+
+    # a statement by itself: nothing written, no transaction, and the message says so
+    with pytest.raises(qsql.InvalidError) as e:
+        db.execute("INSERT INTO docs VALUES (1, '颱風假的規定')")
+    assert str(e.value).endswith("the statement was not applied") and "still open" not in str(e.value)
+    assert not db.in_transaction
+
+    # executemany and `with` open their own transaction: they take it back (executemany once
+    # left it open, and the statements after it ran inside it without being committed)
+    with pytest.raises(qsql.InvalidError) as e:
+        db.executemany("INSERT INTO docs VALUES (?, ?)", [(2, "營業稅申報期限"), (3, "停班停課標準")])
+    assert str(e.value).endswith("the transaction was rolled back") and "still open" not in str(e.value)
+    assert not db.in_transaction
+    with pytest.raises(qsql.InvalidError) as e:
+        db.cursor().executemany("INSERT INTO docs VALUES (?, ?)", [(2, "營業稅申報期限")])
+    assert str(e.value).endswith("the transaction was rolled back") and not db.in_transaction
+    with pytest.raises(qsql.InvalidError) as e:
+        with db.transaction():
+            db.execute("INSERT INTO docs VALUES (4, '請假規則')")
+    assert str(e.value).endswith("the transaction was rolled back") and not db.in_transaction
+
+    # executemany inside the caller's transaction leaves it to the caller
+    db.begin()
+    db.executemany("INSERT INTO docs VALUES (?, ?)", [(5, "補班補課安排")])
+    assert db.in_transaction
+    # a transaction the caller opened stays open at a failed COMMIT: commit again later
+    with pytest.raises(qsql.InvalidError, match="still open"):
+        db.commit()
+    assert db.in_transaction and db.execute("SELECT count(*) FROM docs").scalar() == 1
+    model.down = False
+    db.commit()
+    assert not db.in_transaction
+    assert db.execute("SELECT id FROM docs").rows == [(5,)]
+    # after the failures, a statement by itself commits by itself again
+    db.execute("INSERT INTO docs VALUES (6, '遠距辦公')")
+    assert not db.in_transaction and db.execute("SELECT count(*) FROM docs").scalar() == 2
+    db.check()
+
+
 def test_transactions(db):
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
     with db.transaction():
@@ -122,7 +256,10 @@ def test_errors_are_the_packages_and_the_builtin_ones(db):
     with pytest.raises(qsql.InvalidError):
         db.register_http_embedder("m", 8, "https://example.com/v1/embeddings", ca="no-such-file.pem")
     # nothing is contacted until a text is embedded
-    db.register_http_embedder("hosted", 8, "https://example.com/v1/embeddings", model="some-model", api_key="k", headers={"X-Team": "search"}, ca="bundled", timeout=5)
+    db.register_http_embedder("hosted", 8, "https://example.com/v1/embeddings", model="some-model", api_key="k", headers={"X-Team": "search"}, ca="bundled", timeout=5, query_timeout=2)
+    for bad in ({"timeout": 0}, {"query_timeout": 0}, {"query_timeout": -1}):
+        with pytest.raises(ValueError, match="positive"):
+            db.register_http_embedder("hosted", 8, "https://example.com/v1/embeddings", **bad)
     assert issubclass(qsql.CorruptError, qsql.StorageError) and issubclass(qsql.StorageError, RuntimeError)
 
 

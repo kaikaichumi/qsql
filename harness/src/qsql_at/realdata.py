@@ -3,13 +3,15 @@ embeddings produced by eval/tools/embed.py, in the shape of `corpus.FlatCorpus`.
 
 A dataset manifest (JSON) names the pieces:
 
-    {"root": "F:/coding/AI/Qsql/eval/qsql-zhtw-eval",
+    {"root": "../qsql-zhtw-eval",
      "passages": ["corpus/passages.ref.jsonl", "corpus/wiki-zh.passages.jsonl"],
-     "passage_vectors": "F:/coding/AI/Qsql/eval/vectors/qwen3-0.6b.passages.npy",
-     "query_vectors": "F:/coding/AI/Qsql/eval/vectors/qwen3-0.6b.queries.npy",
+     "passage_vectors": "../vectors/qwen3-0.6b.passages.npy",
+     "query_vectors": "../vectors/qwen3-0.6b.queries.npy",
      "model": "Qwen/Qwen3-Embedding-0.6B", "dim": 1024}
 
-Each .npy has a sidecar .ids.txt with one id per row. The synthetic corpus's attributes and
+`root` and the two vector files may be absolute, or relative to the directory of the manifest
+(as in eval/datasets), so that a manifest works wherever the repository is checked out and
+from whatever directory the command is run. Each .npy has a sidecar .ids.txt with one id per row. The synthetic corpus's attributes and
 filter modes are reproduced on the real vectors: "correlated" filters keep the documents
 closest to the focus queries, "anti" the farthest, so AT-2 and AT-8 run unchanged. Every chunk
 text ends with its canary so the lexical probes still find exactly one chunk.
@@ -75,10 +77,30 @@ def _load_vectors(path: Path) -> tuple[np.ndarray, list[str]]:
     return vectors, ids
 
 
+MANIFEST_PATHS = ("root", "passage_vectors", "query_vectors")
+
+
 def load_manifest(path: str | Path) -> dict:
-    m = json.loads(Path(path).read_text(encoding="utf-8"))
-    m["_dir"] = Path(path).parent
+    """The manifest, with `root` and the vector files as absolute paths: one written relative
+    is taken from the manifest's own directory (the manifests once held the absolute paths of
+    the machine they were written on, and worked nowhere else)."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"no dataset manifest at {path} (a JSON file; see eval/datasets and harness/README.md)")
+    m = json.loads(path.read_text(encoding="utf-8"))
+    m["_dir"] = path.parent
+    for key in MANIFEST_PATHS:
+        if key in m and not Path(m[key]).is_absolute():
+            m[key] = str((path.parent / m[key]).resolve())
     return m
+
+
+def missing_data(m: dict) -> list[str]:
+    """The files and directories a loaded manifest names that are not there (the corpora and
+    their vectors are not in the repository: they are built, see eval/README.md)."""
+    root = Path(m["root"])
+    wanted = [root] + [root / rel for rel in m.get("passages", ["corpus/passages.ref.jsonl"])] + [Path(m["passage_vectors"]), Path(m["query_vectors"])]
+    return [str(p) for p in wanted if not p.exists()]
 
 
 def build_real_corpus(manifest_path: str | Path, seed: int, n_docs: int, *, n_queries: int = 200, n_focus: int = 4, n_tenants: int = 10, **_ignored) -> FlatCorpus:

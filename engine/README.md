@@ -295,6 +295,29 @@ E13 的目標是讓別人裝得起來、用得起來。第一次在 Linux 上跑
 - **一個 wheel 適用 Python 3.9 以上**（abi3）。Windows x64 與 Linux x64 的 wheel 都實際安裝並跑過測試；Linux 的 wheel 只用到 glibc 2.17 的符號。
 - **Linux**：引擎測試、Python 測試、文件範例、測試工具（三個受測系統的 smoke 與 SQLite 對照）都在 Ubuntu 24.04（WSL2）上跑過，和 Windows 的 smoke 報告逐項比對相同。
 - **背景執行緒與 `embed_pending()` 不再重複呼叫模型**。發佈前的驗證發現：背景執行緒正在算的時候呼叫 `embed_pending()`（README 就是這樣寫的），兩邊會讀到同一批等待中的 chunk、各自送給模型，每個 chunk 被算兩次（server 上的 `SELECT embed_pending()` 也一樣）。算出來的結果是對的，所以之前的測試沒有抓到，但付費的 API 會收兩次錢。現在同一個索引同時只有一個執行緒在算，後到的等前一批提交之後再取剩下的。`tests/generations.rs` 用一個會計數的模型檢查：拿掉這個保護時，1,225 個 chunk 被送了 3,675 次（背景執行緒加兩個呼叫者，各送一次）。
+- **模型故障時不再一段一段地問**。一批文字整批失敗時，引擎會逐段重試，找出模型處理不了的文字。但模型本身掛掉、被限流（HTTP 429／503）或拒絕金鑰時，這樣做等於每段文字送一次請求：一次 `embed_pending()` 送了 260 個請求，背景每次重試又是一輪。現在先試這批裡分散的三段，三段都失敗就當成模型的問題，其餘的留著等下一輪；只要有一段成功，才繼續逐段找出壞掉的文字。`tests/retrieval.rs` 的 `a_model_that_answers_nothing_is_not_asked_once_per_text`：拿掉這個判斷時同樣的情況送 130 個請求，當時是 8 個（現在 5 個，見下面「試探文字」）；壞掉的文字排在最前面時仍然找得出來。
+  - 試的三段**每一輪換位置，每次開檔的起點也是隨機的**。第一版固定試第一段、中間、最後一段，第三次驗證發現：模型拒絕的文字剛好落在這三個位置、又沒有別的文字在等時，引擎每一輪都誤判成模型故障，同一批模型算得出來的文字永遠不會算（四段「壞、壞、好、壞」裡好的那段；64 段裡三段被拒絕時，其餘 61 段）。第四次驗證發現只在同一次開檔內換位置還不夠：開檔、呼叫一次 `embed_pending()`、關檔的排程程式，每次開檔都從同一個位置試起，連跑五次都還在等。`tests/retrieval.rs` 的 `rejected_texts_where_the_probes_look_do_not_keep_the_others_waiting` 涵蓋這兩種情況（同一次開檔連續幾輪、每輪重新開檔），在這兩個版本上都失敗（等了 10 輪仍然沒有算），現在這幾種排列通常一到兩輪就算完。
+  - 這個做法留下一個缺口：一批裡幾乎每段都被拒絕時（例如 64 段裡 62 段），三段都試到被拒絕的機會很高，看起來和模型故障一樣，這批會先等待；背景執行緒的重試間隔會加倍、最長 30 秒，實測 240 秒後仍在等。被拒絕的文字佔滿佇列最前面時，後面的文字永遠輪不到；只有一段文字在等、而它被拒絕時，也永遠不會標成失敗。下一項補上。
+- **用一段試探文字分辨「模型壞了」和「文字被拒絕」**（`Core::embed_batch` 的 `CANARY`）。單獨試的三段都失敗時，引擎請模型算一個單字 `hello`：算得出來，表示模型正常、是這些文字的問題，這一批就逐段試完，算不出來的標成失敗（整批都是也一樣），佇列繼續往下；算不出來，表示問題在模型，什麼都不標記。64 段裡 62 段被拒絕現在一輪就分完；`tests/retrieval.rs` 的 `texts_the_model_rejects_do_not_keep_the_others_waiting_however_many_they_are` 另外涵蓋「130 段被拒絕的排在最前面、後面 70 段正常」與「只有一段、而且被拒絕」。模型對什麼都失敗時，一輪是 5 個請求（整批、三段、試探文字），原本是兩批共 8 個。
+- **「沒有回應」是另一種失敗**（`EmbedError::unavailable`）。`Embedder::embed` 的錯誤從字串改成 `EmbedError`，多一個旗標表示模型根本沒有回答：HTTP 端點連不上、逾時、憑證不被信任，或回應 408、429、502、503、504；Python 函式丟出 `ConnectionError` 或 `TimeoutError`。500 不算，因為有些模型伺服器用它回覆太長的文字。這種失敗和文字無關，所以：
+  - 整批得到這種失敗時，這一輪不再多問（1 個請求），全部等待。
+  - 逐段試的途中得到這種失敗時，這一輪到此為止，那一段和後面的段落繼續等待。原本只要同一輪有別的文字成功，它們就被標成失敗：被限流（429）的大量匯入會留下一堆其實算得出來的失敗段落，要手動 `REFRESH RETRIEVAL INDEX` 才會重算。測試是 `texts_that_got_no_answer_wait_and_are_not_marked_as_failed`。
+- **模型沒有回應時，查詢改用全文回答**。只給文字、沒有寫 `mode` 的查詢原本在模型連不上時直接失敗，所以雲端模型一掛，全文檢索也跟著不能用。現在改用全文回答，結果的 `fallback`（Python 的 `Result.fallback`、server 回應裡的 `fallback`）說明原因，`strategy` 也以它開頭；模型恢復後自動回到混合檢索。明寫 `mode => 'hybrid'` 或 `'dense'` 的查詢照舊失敗。模型回傳的向量維度不對是設定錯誤，不會改用全文，否則之後每個查詢都會悄悄變成只用全文。模型拒絕某個問句時，下一個查詢照常問。
+- **模型沒有回應之後，查詢暫時不去問它**（`Core::embed_query`）。原本故障期間每個查詢都先問模型一次，端點不回應時每個查詢都要等到逾時（預設 120 秒），server 上同一個資料庫的請求又是一個接一個處理的。現在：
+  - 查詢的問句另有逾時 `HttpOptions.query_timeout`（預設 10 秒；Python 的 `query_timeout=`、server 的 `QSQL_EMBEDDER_QUERY_TIMEOUT`）。
+  - 模型沒有回應（上一項的 `unavailable`）之後 1 秒內的查詢不問模型，直接用全文回答（或在明寫 `mode` 時失敗）；時間到了由一個查詢再問一次，仍然沒有回應就加倍，最長 30 秒；一有回應就清除。重新註冊模型也會清除。
+  - 同一時刻一起問、一起沒得到回應的查詢算一次故障，只停 1 秒。第一版每個失敗都把暫停加倍，發佈前的驗證發現六個執行緒同時查詢時，暫停一下子就到上限 30 秒。只有暫停結束後再去問的那個查詢失敗，才會加倍。
+  - 測試是 `a_model_that_gives_no_answer_is_left_alone_by_queries_for_a_moment` 與 `queries_that_got_no_answer_together_are_one_outage`。
+  - 還沒改的部分：查詢是在持有資料庫的讀取鎖時去問模型的，所以它等模型的期間，其他執行緒的寫入、以及之後才開始的查詢也會等。這一點原本就是這樣（原本每個查詢最長等 120 秒），現在上限是 `query_timeout`，而且故障期間只有少數查詢會去問。要根治得改成先算好問句的向量再開始查詢。
+  - 沒有改的部分：同步索引的寫入照舊等模型到 `timeout` 為止（「提交等模型算完」就是它的定義），server 上這段時間同一個資料庫的請求都在排隊。寫入不看查詢留下的故障記憶，否則模型一次短暫的失敗會讓接下來一秒內的寫入全部失敗。
+- **失敗段落的原因不再被之後成功的批次清掉**（`Space::set_vectors`）。`last_error` 原本在下一批成功時清除，索引會顯示「130 段失敗」卻沒有原因；有了試探文字之後，「先失敗、後成功」成了常態。現在只要還有失敗的段落就保留，`REFRESH RETRIEVAL INDEX` 重新排隊時才清除。反過來，模型故障的訊息在沒有段落等待之後不再顯示（原本等待中的列被刪掉之後，訊息還留著）。
+- **提交失敗後，錯誤訊息說的和實際狀態一致**。同步索引的模型在提交時失敗，訊息原本一律寫「交易仍然開著，請再 COMMIT 或 ROLLBACK」，但有四種情況並不是這樣：
+  - 沒有開交易的單一敘述：其實已經取消。現在寫「the statement was not applied」。
+  - Python 的 `with db.transaction()`：其實已經取消。現在寫「the transaction was rolled back」。
+  - Python 的 `executemany()`（含 cursor 的）：交易真的被留著，而呼叫的人並沒有開交易，之後的敘述都跑在這筆沒提交的交易裡。現在會取消，訊息同上。
+  - server 上不帶 `X-Qsql-Session` 的請求：`BEGIN ... COMMIT` 寫在同一個請求裡，只要中途有敘述失敗或 `COMMIT` 失敗，交易就留在一個沒有人能結束的 session 上，之後所有 session 的寫入都得到 409，連 `ROLLBACK` 也是，只能重啟 server。現在這種請求結束時還開著的交易會被取消，並回報錯誤。
+  - 自己用 `BEGIN`／`db.begin()` 開的交易維持原樣：留著，可以等模型恢復再 `COMMIT`。
+  - 測試：`tests/retrieval.rs`（訊息、`commit_or_rollback`、查詢改用全文與不改用的三種情況）、Python 的 `test_a_commit_that_a_model_fails_leaves_nothing_open_that_the_caller_did_not_open` 與 `test_a_query_is_answered_from_the_text_alone_while_the_model_fails`、`docs/server.md` 與 `docs/embedding.md` 裡實際執行的範例。
 - **使用者文件**（`../README.md`、`../docs/`）：五分鐘上手、檢索、embedding 模型、SQL 語法參考、Python 介面、server 模式、維運。每個範例都由 `docs/check_examples.py` 實際執行，印出來的內容和文件裡的逐行比對。這個檢查第一次跑就抓到 E11 文件裡一個不能執行的寫法（`SELECT * FROM retrieval_indexes()`）。
 
 ### Server 模式與複寫（`crates/qsql-server`，E6）

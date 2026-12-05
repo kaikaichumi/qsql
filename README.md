@@ -129,6 +129,20 @@ db.close()
 
 工程紀錄（各里程碑做了什麼、量測數字、已知限制）在 `engine/README.md` 與 `reports/`。
 
+## 和常見方案比較
+
+同一份繁中語料（36.7 萬段、1024 維向量、2,000 題），和 SQLite（FTS5 + sqlite-vec）、DuckDB、LanceDB、Chroma 比較，完整數字與量法見[比較報告](reports/Qsql%200.13.0%20和常見方案的比較.md)：
+
+- **繁中全文檢索**：Qsql 預設設定的 Hit@5 是 0.772。其他系統用預設設定幾乎查不到中文（0.10 以下）；改用 jieba、trigram 或 ICU 斷詞後是 0.68 到 0.76。
+- **帶過濾條件的向量檢索**：Qsql 一律回傳精確答案，0.5 到 10 ms。其他系統要精確就得逐筆掃描（一題 0.1 到 1 秒）；用近似索引的不保證精確。
+- **寫入後立即查詢**：新增、修改、刪除、回滾之後，全文與向量都立刻反映。DuckDB 的全文索引不會更新，LanceDB 與 Chroma 沒有交易。
+- **混合檢索**：品質和調校過的 LanceDB 相當，其他系統較低。
+- **Qsql 目前的弱點**：
+  - 檔案是 SQLite 或 LanceDB 的 3.5 倍左右。
+  - 不設記憶體預算時，查詢期間記憶體用量大（這份資料是 8.6 GB，設 1 GB 預算後 1.7 GB）。
+  - 寫入比 DuckDB、LanceDB 慢。
+  - 部分關聯式查詢（索引範圍加排序加 `LIMIT`、join）比 SQLite 慢。
+
 ## 授權
 
 Apache License 2.0，見 [LICENSE](LICENSE) 與 [NOTICE](NOTICE)。發佈的 wheel 與執行檔用到的第三方套件及其授權全文在 [engine/THIRD-PARTY.md](engine/THIRD-PARTY.md)。

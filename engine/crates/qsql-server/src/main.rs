@@ -12,7 +12,10 @@
 //!                                            the environment: QSQL_EMBEDDER_KEY is sent as
 //!                                            a bearer token; QSQL_EMBEDDER_CA says whose
 //!                                            certificates are believed (system, bundled,
-//!                                            or a PEM file); HTTPS_PROXY and NO_PROXY apply
+//!                                            or a PEM file); QSQL_EMBEDDER_TIMEOUT and
+//!                                            QSQL_EMBEDDER_QUERY_TIMEOUT are the seconds a
+//!                                            call may take (120) and the call for a query's
+//!                                            text (10); HTTPS_PROXY and NO_PROXY apply
 //! qsql-server --data-dir DIR --replica-of http://host:port --db NAME [--pull-ms 500] [--port N]
 //!
 //! GET  /health                               -> {"ok": true, "open": [...]}
@@ -183,6 +186,24 @@ impl Server {
                 }
             }
             let result = if outsider { g.db.sql_committed(sql, &params) } else { g.db.sql(sql, &params) };
+            // A request without a session cannot continue or end a transaction it leaves
+            // open: its next request would be another session. Such a transaction is taken
+            // back here. It once stayed, held by no one who could end it, and every write to
+            // the database was answered 409 from then on: BEGIN ... COMMIT in one request did
+            // that whenever a statement in it failed, or its COMMIT (an embedding model down).
+            if session.is_none() && !outsider && g.db.in_transaction() {
+                let _ = g.db.rollback();
+                g.owner = None;
+                const NOW: &str = "the transaction was rolled back (the request names no X-Qsql-Session that could continue it)";
+                return match result {
+                    Ok(_) => error(400, format!("the request left a transaction open; {NOW}. Nothing was written: send BEGIN ... COMMIT in one request, or X-Qsql-Session with every request of the transaction")),
+                    Err(e) => {
+                        let (status, said) = (status_of(&e), e.to_string());
+                        let after = e.after_rollback(NOW).to_string();
+                        error(status, if after == said { format!("{said}; {NOW}") } else { after })
+                    }
+                };
+            }
             // the session that opened the transaction owns it until it ends
             g.owner = if g.db.in_transaction() { g.owner.clone().or(session).or(Some("anonymous".into())) } else { None };
             match result {
@@ -467,10 +488,32 @@ fn main() {
                     (Some(name), Some(dim), Some(url)) if !name.is_empty() => {
                         // NAME=MODEL: the index says NAME, the endpoint is asked for MODEL
                         let (name, model) = name.split_once('=').unwrap_or((name, name));
-                        let http = HttpOptions { api_key: std::env::var("QSQL_EMBEDDER_KEY").ok(), trust: Trust::parse(&std::env::var("QSQL_EMBEDDER_CA").unwrap_or_default()), ..HttpOptions::default() };
-                        HttpEmbedder::with_options(url, model, dim, http).map(|e| (name.to_string(), e))
+                        // seconds from the environment; Err names the variable that holds no positive number
+                        let seconds = |var: &'static str| match std::env::var(var) {
+                            Err(_) => Ok(None),
+                            // set to nothing is not set, as for QSQL_EMBEDDER_CA
+                            Ok(s) if s.trim().is_empty() => Ok(None),
+                            Ok(s) => match s.trim().parse::<f64>() {
+                                Ok(t) if t > 0.0 && t.is_finite() => Ok(Some(Duration::from_secs_f64(t))),
+                                _ => Err(Error::Invalid(format!("{var}={s}: a positive number of seconds is expected"))),
+                            },
+                        };
+                        if name.is_empty() || model.is_empty() {
+                            Err(Error::Invalid("--embedder NAME=MODEL,DIM,URL: neither NAME nor MODEL may be empty".into()))
+                        } else {
+                            seconds("QSQL_EMBEDDER_TIMEOUT").and_then(|timeout| Ok((timeout, seconds("QSQL_EMBEDDER_QUERY_TIMEOUT")?))).and_then(|(timeout, query_timeout)| {
+                                let http = HttpOptions {
+                                    api_key: std::env::var("QSQL_EMBEDDER_KEY").ok(),
+                                    trust: Trust::parse(&std::env::var("QSQL_EMBEDDER_CA").unwrap_or_default()),
+                                    timeout,
+                                    query_timeout,
+                                    ..HttpOptions::default()
+                                };
+                                HttpEmbedder::with_options(url, model, dim, http).map(|e| (name.to_string(), e))
+                            })
+                        }
                     }
-                    _ => Err(Error::Invalid("--embedder takes NAME,DIM,URL".into())),
+                    _ => Err(Error::Invalid("--embedder takes NAME,DIM,URL (or NAME=MODEL,DIM,URL), DIM a whole number".into())),
                 };
                 match made {
                     Ok((name, e)) => options.embedders.push((name, Arc::new(e) as Arc<dyn Embedder>)),

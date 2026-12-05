@@ -28,7 +28,7 @@ qsql-server --data-dir data --port 7433
 | `--log-retain 位元組` | 0 | checkpoint 之後替副本保留多少日誌；有副本時一定要設 |
 | `--embedder 名稱,維度,網址` | | 註冊一個 HTTP embedding 端點，可以重複。`名稱=模型` 表示索引用「名稱」、送給端點的模型名稱是「模型」 |
 
-和 embedding 端點有關的環境變數：`QSQL_EMBEDDER_KEY`（以 Bearer 送出的金鑰）、`QSQL_EMBEDDER_CA`（`system`、`bundled` 或 PEM 檔的路徑）、`HTTPS_PROXY`／`NO_PROXY`。意思和 [embedding 模型](embedding.md)相同。
+和 embedding 端點有關的環境變數：`QSQL_EMBEDDER_KEY`（以 Bearer 送出的金鑰）、`QSQL_EMBEDDER_CA`（`system`、`bundled` 或 PEM 檔的路徑）、`QSQL_EMBEDDER_TIMEOUT`（一次呼叫的秒數，預設 120）、`QSQL_EMBEDDER_QUERY_TIMEOUT`（查詢的問句那一次的秒數，預設 10）、`HTTPS_PROXY`／`NO_PROXY`。意思和 [embedding 模型](embedding.md)相同。
 
 **server 沒有驗證，也沒有 TLS。** 預設只監聽本機。要讓別台機器連，請放在會做驗證與 TLS 的反向代理後面，不要直接對外。
 
@@ -148,8 +148,20 @@ print(call("POST", "/db/kb/sql", {"sql": "SELECT count(*) FROM notes"}, session=
 [[3]]
 ```
 
-- 不帶標頭時，`BEGIN ... COMMIT` 必須在同一個請求裡。
-- 開了交易的 session 如果沒有 `COMMIT` 或 `ROLLBACK` 就消失，交易會一直佔著；server 不會自己逾時。請確保用戶端在錯誤時送出 `ROLLBACK`。
+- 不帶標頭時，`BEGIN ... COMMIT` 必須在同一個請求裡。請求結束時交易還開著（沒有寫 `COMMIT`、中途有敘述失敗、或 `COMMIT` 失敗），server 會取消這筆交易並回報錯誤，什麼都不寫入：
+
+```python
+status, answer = call("POST", "/db/kb/sql", {"sql": "BEGIN; INSERT INTO notes VALUES (9, '資訊', '新的一列'); INSERT INTO notes VALUES (1, '人事', '主鍵重複'); COMMIT"})
+print(status, answer["error"])
+print(call("POST", "/db/kb/sql", {"sql": "SELECT count(*) FROM notes"})[1]["results"][0]["rows"])
+```
+
+```output
+400 invalid input: sql: notes: a row with this primary key already exists; the transaction was rolled back (the request names no X-Qsql-Session that could continue it)
+[[3]]
+```
+
+- 帶標頭的 session 開了交易之後，如果沒有 `COMMIT` 或 `ROLLBACK` 就消失，交易會一直佔著；server 不會自己逾時。請確保用戶端在錯誤時送出 `ROLLBACK`。
 - 每個資料庫一次處理一個請求；不同的資料庫可以同時處理。
 
 ## embedding 模型
@@ -177,6 +189,8 @@ print(status, [dict(zip(last["columns"], row))["role"] for row in last["rows"]])
 ```output
 200 ['serving', 'previous']
 ```
+
+模型沒有回應時，只給文字、沒有寫 `mode` 的查詢改用全文回答，那個敘述的結果會多一個 `fallback` 欄位說明原因；同步索引的寫入則失敗、什麼都不寫入（見 [embedding 模型](embedding.md)）。同一個資料庫的請求是一個接一個處理的，所以查詢等模型的時間有上限（`QSQL_EMBEDDER_QUERY_TIMEOUT`），而且模型沒有回應之後的一小段時間，查詢不會再去問它。同步索引的寫入則會等模型到 `QSQL_EMBEDDER_TIMEOUT` 為止，這段時間同一個資料庫的其他請求都在排隊：端點可能不回應時，把它設短，或改用 `ASYNC` 的索引。
 
 ## 副本
 

@@ -6,10 +6,10 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyConnectionError, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
-use qsql_core::{AttrType, AttrValue, Channel, ChunkInput, Database, DocumentInput, Embedder, Error, Fusion, HttpEmbedder, HttpOptions, Options, Query, Schema, StatsScope, Trust, Value};
+use qsql_core::{AttrType, AttrValue, Channel, ChunkInput, Database, DocumentInput, EmbedError, Embedder, Error, Fusion, HttpEmbedder, HttpOptions, Options, Query, Schema, StatsScope, Trust, Value};
 
 /// An engine error as the exception of `qsql._errors` that says what kind it is. Each of
 /// those is also the built-in exception this module raised before the package had its own
@@ -134,6 +134,11 @@ fn attrs_from_json(json: &str) -> PyResult<Vec<(String, AttrValue)>> {
 /// An embedding model written in Python: `model(texts: list[str], query: bool)` returns one
 /// sequence of floats per text. The engine calls it from the thread that commits (a
 /// synchronous index) or from its background thread (an asynchronous one).
+///
+/// What it raises is why it failed. Python's own words for "no answer", ConnectionError
+/// (refused, reset, aborted) and TimeoutError with their subclasses, are taken as that
+/// (`EmbedError::unavailable`): the texts wait instead of being marked as failed, and
+/// queries leave the model alone for a moment. Any other exception may be about the texts.
 struct PyEmbedder {
     dim: usize,
     model: Py<PyAny>,
@@ -144,10 +149,13 @@ impl Embedder for PyEmbedder {
         self.dim
     }
 
-    fn embed(&self, texts: &[String], query: bool) -> Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], query: bool) -> Result<Vec<Vec<f32>>, EmbedError> {
         Python::attach(|py| {
-            let out = self.model.bind(py).call1((texts.to_vec(), query)).map_err(|e| e.to_string())?;
-            out.extract::<Vec<Vec<f32>>>().map_err(|e| format!("the model must return one sequence of floats per text: {e}"))
+            let out = self.model.bind(py).call1((texts.to_vec(), query)).map_err(|e| {
+                let unavailable = e.is_instance_of::<PyConnectionError>(py) || e.is_instance_of::<PyTimeoutError>(py);
+                EmbedError { message: e.to_string(), unavailable }
+            })?;
+            out.extract::<Vec<Vec<f32>>>().map_err(|e| format!("the model must return one sequence of floats per text: {e}").into())
         })
     }
 }
@@ -262,13 +270,14 @@ impl PyDatabase {
     }
 
     /// Run SQL and return each statement's result as a tuple (columns, rows, strategy, plan,
-    /// eligible, estimated_recall): the rows are tuples of Python values (NULL as None, a
-    /// BLOB as bytes, a vector as a list of floats, JSON as dicts and lists); the last four
-    /// describe the statement's `retrieve()`, and are None without one. Parameters as for
-    /// `sql`, written `?` or `$1, $2, ...` in the text.
+    /// eligible, estimated_recall, fallback): the rows are tuples of Python values (NULL as
+    /// None, a BLOB as bytes, a vector as a list of floats, JSON as dicts and lists); the
+    /// last five describe the statement's `retrieve()`, and are None without one (fallback
+    /// also when the retrieval was answered in full). Parameters as for `sql`, written `?`
+    /// or `$1, $2, ...` in the text.
     #[pyo3(signature = (sql, params = None))]
     #[allow(clippy::type_complexity)]
-    fn execute(&self, py: Python<'_>, sql: &str, params: Option<Vec<Bound<'_, PyAny>>>) -> PyResult<Vec<(Vec<String>, Py<PyList>, Option<String>, Py<PyAny>, Option<usize>, Option<f64>)>> {
+    fn execute(&self, py: Python<'_>, sql: &str, params: Option<Vec<Bound<'_, PyAny>>>) -> PyResult<Vec<(Vec<String>, Py<PyList>, Option<String>, Py<PyAny>, Option<usize>, Option<f64>, Option<String>)>> {
         let params: Vec<Value> = params.unwrap_or_default().iter().map(param).collect::<PyResult<_>>()?;
         let results = py.detach(|| self.inner.sql(sql, &params)).map_err(err)?;
         let mut out = Vec::with_capacity(results.len());
@@ -282,7 +291,7 @@ impl PyDatabase {
                 Some(plan) => json_to_py(py, &serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?)?,
                 None => py.None(),
             };
-            out.push((r.columns, rows.unbind(), r.strategy, plan, r.eligible, r.estimated_recall));
+            out.push((r.columns, rows.unbind(), r.strategy, plan, r.eligible, r.estimated_recall, r.fallback));
         }
         Ok(out)
     }
@@ -301,8 +310,9 @@ impl PyDatabase {
     /// as a bearer token, `headers` (a dict) as further request headers. `ca` says whose
     /// certificates an https endpoint is believed on: "system" (the default: what the
     /// operating system trusts), "bundled" (the list compiled in), or the path of a PEM file
-    /// (a private authority, and only it). `timeout` is in seconds for one call.
-    #[pyo3(signature = (name, dim, url, model = None, api_key = None, headers = None, ca = None, timeout = None))]
+    /// (a private authority, and only it). `timeout` is in seconds for one call,
+    /// `query_timeout` for the call that embeds a query's text.
+    #[pyo3(signature = (name, dim, url, model = None, api_key = None, headers = None, ca = None, timeout = None, query_timeout = None))]
     #[allow(clippy::too_many_arguments)]
     fn register_http_embedder(
         &self,
@@ -315,11 +325,18 @@ impl PyDatabase {
         headers: Option<std::collections::BTreeMap<String, String>>,
         ca: Option<&str>,
         timeout: Option<f64>,
+        query_timeout: Option<f64>,
     ) -> PyResult<()> {
-        if timeout.is_some_and(|t| t <= 0.0) {
-            return Err(PyValueError::new_err("timeout must be a positive number of seconds"));
+        if timeout.is_some_and(|t| t <= 0.0) || query_timeout.is_some_and(|t| t <= 0.0) {
+            return Err(PyValueError::new_err("timeout and query_timeout must be positive numbers of seconds"));
         }
-        let options = HttpOptions { api_key, headers: headers.unwrap_or_default().into_iter().collect(), trust: Trust::parse(ca.unwrap_or("system")), timeout: seconds(timeout)? };
+        let options = HttpOptions {
+            api_key,
+            headers: headers.unwrap_or_default().into_iter().collect(),
+            trust: Trust::parse(ca.unwrap_or("system")),
+            timeout: seconds(timeout)?,
+            query_timeout: seconds(query_timeout)?,
+        };
         let embedder = Arc::new(HttpEmbedder::with_options(url, model.unwrap_or(name), dim, options).map_err(err)?);
         py.detach(|| self.inner.register_embedder(name, embedder));
         Ok(())
@@ -380,6 +397,14 @@ impl PyDatabase {
 
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.inner.rollback()).map_err(err)
+    }
+
+    /// Commit a transaction that was opened on the caller's behalf (`with db.transaction()`,
+    /// `executemany` outside a transaction): a commit that fails with the transaction left
+    /// open (an embedding model it needs failed) takes it back, and the error says so
+    /// instead of saying that it is still open.
+    fn commit_or_rollback(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.inner.commit_or_rollback("the transaction was rolled back")).map_err(err)
     }
 
     /// `chunks` is a list of (ordinal, text, float32 vector bytes).

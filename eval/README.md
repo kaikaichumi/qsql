@@ -43,12 +43,12 @@ qsql-zhtw-eval/
 
 - 所有腳本以 `uv run --python 3.13 --with requests --with pyarrow --with huggingface_hub --with numpy --with tqdm python -X utf8 -I <script> <args>` 執行；下面用 `$PY` 代表這一串。不要在 `eval/` 下建 `.venv`（那是向量管線的環境）。
 - `-X utf8` 是必要的：Windows 主控台預設 cp950，腳本輸出含中文與 emoji 的 JSON 會失敗。
-- 路徑一律用 Windows 風格（`F:/...`），在 Git Bash 下要加 `MSYS_NO_PATHCONV=1` 以免 `/api/...` 這類 URL 被當成路徑改寫。
-- 下載目的地在 F:（約 0.7 GB raw + 0.8 GB 向量）；uv 的套件快取在 C:。
+- 路徑一律用 Windows 風格（`D:/...`，不是 `/d/...`），在 Git Bash 下要加 `MSYS_NO_PATHCONV=1` 以免 `/api/...` 這類 URL 被當成路徑改寫。
+- 下載的原始資料放在 `eval/raw`（約 0.7 GB），向量在 `eval/vectors`（約 0.8 GB）；兩者都不在儲存庫裡。
 
 ```bash
 PY="uv run --python 3.13 --with requests --with pyarrow --with huggingface_hub --with numpy --with tqdm python -X utf8 -I"
-E=F:/coding/AI/Qsql/eval
+E="$(git rev-parse --show-toplevel)/eval"    # 儲存庫的 eval 目錄（絕對路徑）
 export MSYS_NO_PATHCONV=1
 ```
 

@@ -24,6 +24,22 @@ pub enum Error {
     Corrupt(String, String),
 }
 
+/// How the message of a COMMIT ends when a model the commit needs failed: nothing was
+/// written and the transaction is kept, to be committed again or taken back.
+pub(crate) const STILL_OPEN: &str = "the transaction is still open (COMMIT again or ROLLBACK)";
+
+impl Error {
+    /// This error, for a caller that took the transaction back after a commit left it open:
+    /// the message ends with `now` where it said the transaction is still open. Any other
+    /// error is returned as it is.
+    pub fn after_rollback(self, now: &str) -> Error {
+        match self {
+            Error::Invalid(m) if m.ends_with(STILL_OPEN) => Error::Invalid(format!("{}{now}", &m[..m.len() - STILL_OPEN.len()])),
+            e => e,
+        }
+    }
+}
+
 macro_rules! storage_errors {
     ($($t:ty),*) => {$(
         impl From<$t> for Error {

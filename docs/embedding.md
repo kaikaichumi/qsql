@@ -58,6 +58,7 @@ db.register_http_embedder(
     api_key="sk-...",                     # 以 Authorization: Bearer 送出
     headers={"X-Organization": "search"}, # 其他要帶的標頭（有些服務把金鑰放在 api-key 標頭）
     timeout=30,                           # 一次呼叫的秒數，預設 120
+    query_timeout=5,                      # 查詢的問句那一次呼叫的秒數，預設 10
 )
 ```
 
@@ -83,7 +84,7 @@ CREATE RETRIEVAL INDEX faq_ri ON faq (body) EMBED WITH 'demo' ASYNC
 
 | 宣告 | 提交時 | 適合 |
 |---|---|---|
-| `EMBED WITH '模型'` | 提交會等模型算完向量，列與向量一起生效。模型失敗，這筆提交就失敗，交易維持開啟 | 模型快、或要求「查得到的列一定有向量」 |
+| `EMBED WITH '模型'` | 提交會等模型算完向量，列與向量一起生效。模型失敗，這筆提交就失敗，什麼都不寫入（見下面「模型沒有回應時」） | 模型快、或要求「查得到的列一定有向量」 |
 | `EMBED WITH '模型' ASYNC` | 提交立刻返回，向量由背景執行緒補算。補算之前這一列已經可以用文字查到，結果的 `pending` 欄位是真 | 模型慢、雲端服務、大量匯入 |
 
 背景補算的狀態：
@@ -100,9 +101,61 @@ for ix in db.retrieval_indexes():
 2 段， 2 段有向量， 0 段等待中， 0 段失敗
 ```
 
-- 模型暫時連不上時，等待中的段落繼續等待，恢復後自動補上。
-- 模型對某一段文字就是算不出來時（而同一批其他文字成功），那一段標成 `failed`，原因在 `last_error`。它仍然可以用文字查到。`REFRESH RETRIEVAL INDEX faq_ri` 讓失敗的段落重新排隊。
+- 模型沒有回應時，等待中的段落繼續等待，恢復後自動補上，不會被標成失敗。
+- 模型對某一段文字就是算不出來時，那一段標成 `failed`，原因在 `last_error`（只要還有失敗的段落就一直看得到）；這樣的段落不論有幾段，都不會擋住其他段落。它仍然可以用文字查到。`REFRESH RETRIEVAL INDEX faq_ri` 讓失敗的段落重新排隊。
 - `qsql.connect(..., background=False)` 關掉背景執行緒，改由您在適當的時候呼叫 `db.embed_pending()`。
+
+引擎怎麼分辨這兩種情況：
+
+| 模型的反應 | 引擎的判斷 |
+|---|---|
+| HTTP 端點連不上、逾時，或回應 408、429、502、503、504 | 沒有回應。和文字無關，這一輪不再多問，全部繼續等待 |
+| Python 函式丟出 `ConnectionError` 或 `TimeoutError`（含子類別） | 同上 |
+| 其他失敗（例如 HTTP 400、500，或函式丟出別的例外） | 可能和文字有關，照下面的步驟找出是哪幾段 |
+
+一批文字失敗、又不屬於「沒有回應」時：
+
+1. 先把其中幾段單獨送給模型。有任何一段成功，就表示模型正常，接著逐段試完，算不出來的標成 `failed`。
+2. 那幾段都失敗時，請模型算一個單字 `hello`。算得出來，表示模型正常、是這些文字的問題，同樣逐段試完並標記；算不出來，表示問題在模型（金鑰被拒絕、設定錯誤、掛掉），什麼都不標記，全部繼續等待。
+
+### 模型沒有回應時
+
+模型連不上、被限流、或拒絕某段文字時：
+
+**查詢**：只給文字、沒有寫 `mode` 的查詢改用全文回答，結果的 `fallback` 說明原因（平常是 `None`）。模型恢復後，同樣的查詢自動回到混合檢索。
+
+```python
+def unreachable(texts, is_query):
+    raise ConnectionError("連不上模型")
+
+db.register_embedder("demo", 8, unreachable)         # 模擬模型故障
+found = db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("停班停課",))
+print(found.rows)
+print(found.fallback)
+# 緊接著的查詢不會再去問模型
+print(db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("颱風假",)).fallback)
+
+db.register_embedder("demo", 8, embed)               # 模型恢復（這裡用重新註冊來模擬）
+print(db.execute("SELECT id FROM retrieve(docs_ri, text => ?) LIMIT 3", ("停班停課",)).fallback)
+```
+
+```output
+[(3,)]
+answered from the text alone: embedding model "demo" failed on the query text: ConnectionError: 連不上模型
+answered from the text alone: embedding model "demo" gave no answer a moment ago and is not asked again yet: ConnectionError: 連不上模型
+None
+```
+
+- 明寫 `mode => 'hybrid'` 或 `mode => 'dense'` 的查詢不會改用全文：模型沒有回應時，查詢失敗。
+- 模型沒有回應之後，查詢暫時不去問它，直接用全文回答：先停 1 秒；時間到了由下一個查詢再問一次，仍然沒有回應就停兩倍的時間，最長 30 秒；一有回應就恢復。模型拒絕某一個問句（例如太長）不算沒有回應，下一個查詢照常問。
+- 查詢的問句最多等 `query_timeout` 秒（預設 10；`timeout` 更短時用 `timeout`）。等不到就改用全文，不會讓查詢的人等上 `timeout` 的 120 秒。
+- 一個查詢在等模型的時候，同一個資料庫其他執行緒的寫入，以及在那之後才開始的查詢，也會等到它結束。模型可能不回應時，`query_timeout` 不要設得太長。
+- 模型回傳的向量維度不對，是設定錯誤而不是暫時的故障：查詢會失敗，不會改用全文。
+
+**寫入**（同步的索引）：提交失敗，什麼都不寫入。提交會等模型回答，最長 `timeout` 秒；不希望寫入被模型拖住時，用 `ASYNC` 的索引。
+
+- 沒有開交易的單一敘述、`executemany()`、`with db.transaction()`：整筆取消，不會留下開著的交易。
+- 自己用 `BEGIN` 或 `db.begin()` 開的交易：維持開啟，可以等模型恢復後再 `COMMIT` 一次，或 `ROLLBACK`。
 
 ## 列自帶向量
 

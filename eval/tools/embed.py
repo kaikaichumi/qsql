@@ -14,17 +14,36 @@ embedding models and writes:
 
 Run with the eval venv, e.g.
 
-  F:\\coding\\AI\\Qsql\\eval\\.venv\\Scripts\\python.exe F:\\coding\\AI\\Qsql\\eval\\tools\\embed.py ^
+  eval\\.venv\\Scripts\\python.exe eval\\tools\\embed.py ^
       --model qwen3-0.6b --kind passage --input passages.jsonl --output out\\passages_qwen.npy
 
-The Hugging Face cache is forced to F:\\coding\\AI\\hf-cache (HF_HOME) unless the
-variable is already set in the environment.
+The model weights go where HF_HOME says; without it, to Hugging Face's default cache. To
+keep them somewhere else on one machine without typing it every time, write it into
+eval/local.env (NAME=value lines; the file is not in the repository):
+
+  HF_HOME=D:\\models\\hf-cache
 """
 from __future__ import annotations
 
 import os
 
-os.environ.setdefault("HF_HOME", r"F:\coding\AI\hf-cache")
+
+def _local_settings() -> None:
+    """Environment variables this machine keeps in eval/local.env, read before the libraries
+    that look at them are imported. What the environment already says wins."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local.env")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        name, sep, value = line.partition("=")
+        if sep and name.strip() and not name.lstrip().startswith("#"):
+            os.environ.setdefault(name.strip(), value.strip())
+
+
+_local_settings()
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
 
 import argparse

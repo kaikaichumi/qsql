@@ -70,7 +70,7 @@ for id, name, price in result:
 |---|---|
 | `execute(sql, params=None)` | 執行並回傳最後一個敘述的 `Result`。一段文字可以有多個用 `;` 分開的敘述 |
 | `execute_all(sql, params=None)` | 回傳每個敘述各一個 `Result` |
-| `executemany(sql, rows)` | 對每一組參數執行一次，全部在同一筆交易裡；回傳改了幾列 |
+| `executemany(sql, rows)` | 對每一組參數執行一次，全部在同一筆交易裡；回傳改了幾列。不在交易裡時自己開一筆，任何一組失敗或提交失敗就整筆取消 |
 | `cursor()` | 一個 PEP 249 樣式的 cursor（`execute`、`fetchone`、`fetchmany`、`fetchall`、`description`），給已經照那個介面寫的程式用 |
 
 參數寫成 `?`（依順序）或 `$1`、`$2`，用序列傳入。Python 的值對應如下，查詢結果也照這張表轉回來：
@@ -108,6 +108,7 @@ print(db.execute("SELECT data, emb, meta FROM items WHERE name = ?", ("尺",)).f
 | `dicts()` | 每一列轉成 `dict` |
 | `rowcount` | `INSERT`／`UPDATE`／`DELETE` 改了幾列；其他敘述是回傳的列數 |
 | `strategy`、`plan`、`eligible`、`estimated_recall` | 查詢裡有 `retrieve()` 時：用了什麼方法、執行計畫、合格的段落數、預估召回。其他時候是 `None` |
+| `fallback` | 平常是 `None`。`retrieve()` 因為 embedding 模型沒有回應而改用全文回答時，是說明原因的文字（見 [embedding 模型](embedding.md)） |
 
 ```python
 print(db.execute("SELECT count(*) FROM items").scalar())
@@ -144,6 +145,11 @@ print(db.execute("SELECT count(*) FROM items").scalar(), db.in_transaction)
 
 也可以自己呼叫 `db.begin()`、`db.commit()`、`db.rollback()`。沒有交易時 `commit()` 與 `rollback()` 什麼都不做。
 
+提交可能失敗（例如同步的 embedding 模型連不上）。這時什麼都不會寫入：
+
+- `with db.transaction()`、`executemany()` 與沒有開交易的單一敘述：整筆取消，不會留下開著的交易。
+- 自己 `begin()` 的交易：維持開啟（`db.in_transaction` 是真），可以稍後再 `commit()` 一次，或 `rollback()`。
+
 **一個連線可以給多個執行緒用，多個連線也可以連到同一個檔案。** 規則是：
 
 - 交易屬於開啟它的那個執行緒。
@@ -176,8 +182,8 @@ print(db.execute("SELECT count(*) FROM items WHERE price = 1.0").scalar())
 
 | 方法 | 說明 |
 |---|---|
-| `register_embedder(name, dim, fn)` | 註冊一個 Python 函式 `fn(texts, is_query)`，回傳每段文字一個長度 `dim` 的數字序列 |
-| `register_http_embedder(name, dim, url, *, model=None, api_key=None, headers=None, ca=None, timeout=None)` | 註冊一個 OpenAI 相容的 embeddings 端點（http 或 https） |
+| `register_embedder(name, dim, fn)` | 註冊一個 Python 函式 `fn(texts, is_query)`，回傳每段文字一個長度 `dim` 的數字序列。函式丟出 `ConnectionError` 或 `TimeoutError` 表示模型沒有回應，其他例外視為可能和文字有關（見 [embedding 模型](embedding.md)） |
+| `register_http_embedder(name, dim, url, *, model=None, api_key=None, headers=None, ca=None, timeout=None, query_timeout=None)` | 註冊一個 OpenAI 相容的 embeddings 端點（http 或 https）。`timeout` 是一次呼叫的秒數（預設 120），`query_timeout` 是查詢的問句那一次（預設 10） |
 | `embed_pending()` | 立刻把等待中的向量算完、把建置中的世代填完；回傳各項數量 |
 | `retrieval_indexes()` | 每個檢索索引的每個世代一個 `dict` |
 

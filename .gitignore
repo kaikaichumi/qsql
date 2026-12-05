@@ -17,6 +17,7 @@ eval/raw/
 eval/build/
 eval/vectors/
 eval/.uv-cache/
+eval/local.env
 eval/qsql-zhtw-eval/corpus/
 eval/qsql-zhtw-eval/queries/
 eval/qsql-zhtw-eval/qrels/

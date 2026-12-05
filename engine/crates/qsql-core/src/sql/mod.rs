@@ -105,6 +105,11 @@ pub struct Rows {
     pub eligible: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_recall: Option<f64>,
+    /// Set when a `retrieve()` was answered by less than its default: a query by text over
+    /// an index with a model, no mode given, whose text the model failed to embed (down,
+    /// rate-limited, rejecting it) is answered from the text alone, and this says why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 impl Rows {

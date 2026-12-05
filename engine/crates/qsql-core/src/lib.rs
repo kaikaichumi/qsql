@@ -31,7 +31,7 @@ pub mod text;
 pub mod value;
 
 pub use db::{acting_as, Core, Database, EmbedProgress, LogFrames, Options, RetrievalStatus, Status, StorageStatus, WhyNot, FORMAT};
-pub use retrieval::{Embedder, HttpEmbedder, HttpOptions, Trust};
+pub use retrieval::{EmbedError, Embedder, HttpEmbedder, HttpOptions, Trust};
 pub use error::{Error, Result};
 pub use filter::Filter;
 pub use model::{AttrType, AttrValue, Channel, ChannelDetail, ChunkInput, Details, DocumentInput, Fusion, FusionProfile, Hit, Plan, Query, Schema, SearchOutcome, StatsScope};

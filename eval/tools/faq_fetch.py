@@ -10,7 +10,7 @@ The master catalogue CSV (dataset 6564) is consulted for the human-readable
 
 Usage:
   uv run --python 3.13 --with requests python -I faq_fetch.py \
-      --ids 25574,25520 --out-dir F:/coding/AI/Qsql/eval/raw/gov-faq --catalog <datasets.csv>
+      --ids 25574,25520 --out-dir eval/raw/gov-faq --catalog <datasets.csv>
 """
 import argparse
 import csv

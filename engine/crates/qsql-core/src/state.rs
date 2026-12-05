@@ -505,7 +505,9 @@ pub struct Space {
     /// on until asked again. They are found by their text and never by a vector.
     novec: RoaringBitmap,
     failed: RoaringBitmap,
-    /// Why the last embedding attempt failed, if none succeeded since.
+    /// Why the chunks marked as failed last were: kept while any chunk is marked. (It was
+    /// once dropped by the next batch the model embedded, so an index said "130 failed"
+    /// and no longer why.)
     pub last_error: Option<String>,
     /// What background searches measured about this space's approximate searches.
     pub calib: Arc<Mutex<Calibration>>,
@@ -2047,7 +2049,7 @@ impl Space {
             self.novec.remove(s);
             self.failed.remove(s);
         }
-        if !items.is_empty() {
+        if !items.is_empty() && self.failed.is_empty() {
             self.last_error = None;
         }
         Ok(())

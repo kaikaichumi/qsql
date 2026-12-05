@@ -17,7 +17,7 @@ impl Embedder for Toy {
         DIM
     }
 
-    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         Ok(texts
             .iter()
             .map(|t| {
@@ -375,7 +375,7 @@ impl Embedder for Counted {
         DIM
     }
 
-    fn embed(&self, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         self.0.fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(30));
         Toy(31).embed(texts, query)

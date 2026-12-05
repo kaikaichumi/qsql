@@ -66,17 +66,32 @@ class Result:
     After a query with `retrieve()`, `strategy`, `plan`, `eligible` and `estimated_recall`
     say how the search went: the method and why, the chunks that were eligible before the
     top k, and the recall an approximate search expects. They are None otherwise.
+
+    `fallback` is None unless a `retrieve()` was answered by less than its default: a query
+    by text with no `mode`, over an index with an embedding model, is answered from the text
+    alone while the model fails on the query text (down, rate-limited, rejecting it), and
+    `fallback` then says why.
     """
 
-    __slots__ = ("columns", "rows", "strategy", "plan", "eligible", "estimated_recall")
+    __slots__ = ("columns", "rows", "strategy", "plan", "eligible", "estimated_recall", "fallback")
 
-    def __init__(self, columns: list[str], rows: list[tuple], strategy: Optional[str] = None, plan: Optional[dict] = None, eligible: Optional[int] = None, estimated_recall: Optional[float] = None):
+    def __init__(
+        self,
+        columns: list[str],
+        rows: list[tuple],
+        strategy: Optional[str] = None,
+        plan: Optional[dict] = None,
+        eligible: Optional[int] = None,
+        estimated_recall: Optional[float] = None,
+        fallback: Optional[str] = None,
+    ):
         self.columns = columns
         self.rows = rows
         self.strategy = strategy
         self.plan = plan
         self.eligible = eligible
         self.estimated_recall = estimated_recall
+        self.fallback = fallback
 
     def __iter__(self) -> Iterator[tuple]:
         return iter(self.rows)
@@ -217,7 +232,8 @@ class Connection:
 
     def executemany(self, sql: str, rows: Iterable[Sequence[Any]]) -> int:
         """Run `sql` once per parameter sequence, all in one transaction (this thread's open
-        one, or one of its own); returns the rows changed."""
+        one, or one of its own); returns the rows changed. A transaction of its own is taken
+        back when a statement or its commit fails: nothing is written and none is left open."""
         own = not self.in_transaction
         if own:
             self.begin()
@@ -230,7 +246,9 @@ class Connection:
                 self.rollback()
             raise
         if own:
-            self.commit()
+            # a commit that failed used to leave this transaction open, to a caller who had
+            # not opened one: the next statements then ran inside it, uncommitted
+            self._commit_own()
         return changed
 
     def cursor(self) -> "Cursor":
@@ -258,10 +276,17 @@ class Connection:
         if self.in_transaction:
             self.raw.rollback()
 
+    def _commit_own(self) -> None:
+        """Commit a transaction this connection opened for its caller (`with transaction()`,
+        `executemany`). If the commit fails with the transaction left open (an embedding
+        model it needs failed), it is taken back, and the error says so."""
+        if self.in_transaction:
+            self.raw.commit_or_rollback()
+
     @contextmanager
     def transaction(self) -> Iterator["Connection"]:
         """`with db.transaction(): ...` commits at the end, or takes everything back if the
-        block raises."""
+        block raises or the commit fails."""
         self.begin()
         try:
             yield self
@@ -269,19 +294,20 @@ class Connection:
             self.rollback()
             raise
         else:
-            try:
-                self.commit()
-            except BaseException:
-                # a commit that failed (an embedding model, say) leaves the transaction open
-                self.rollback()
-                raise
+            self._commit_own()
 
     # ---- embedding models ----
 
     def register_embedder(self, name: str, dim: int, model: Callable[[list[str], bool], Sequence[Sequence[float]]]) -> None:
         """Make a Python function the embedding model `name`: `model(texts, is_query)`
         returns one sequence of `dim` floats per text. Retrieval indexes declared
-        `EMBED WITH 'name'` embed their rows and their queries' texts with it."""
+        `EMBED WITH 'name'` embed their rows and their queries' texts with it.
+
+        An exception it raises is a failure. `ConnectionError` and `TimeoutError` (and their
+        subclasses) say that the model gave no answer, whatever the texts: they wait, and
+        queries do not call the function again for a moment. Any other exception may be
+        about the texts: those the model fails for while it embeds others are marked as
+        failed."""
         self.raw.register_embedder(name, dim, model)
 
     def register_http_embedder(
@@ -295,6 +321,7 @@ class Connection:
         headers: Optional[dict[str, str]] = None,
         ca: Optional[str] = None,
         timeout: Optional[float] = None,
+        query_timeout: Optional[float] = None,
     ) -> None:
         """Make an endpoint that answers like the OpenAI embeddings API the model `name`
         (Ollama, llama.cpp, text-embeddings-inference, vLLM, a hosted service): http or
@@ -306,8 +333,12 @@ class Connection:
             the operating system trusts), "bundled" (the list compiled into the library), or
             the path of a PEM file (a private authority, and only it).
         timeout: seconds for one call (default 120).
+        query_timeout: seconds for the call that embeds a query's text (default 10, or
+            `timeout` if that is shorter). A query that gets no answer in that time is
+            answered from the text alone when it names no mode (`Result.fallback` says so),
+            and the queries of the next moments do not ask the model.
         """
-        self.raw.register_http_embedder(name, dim, url, model, api_key, headers, ca, timeout)
+        self.raw.register_http_embedder(name, dim, url, model, api_key, headers, ca, timeout, query_timeout)
 
     def embed_pending(self) -> dict:
         """Embed the chunks that wait for a registered model and fill the generations being

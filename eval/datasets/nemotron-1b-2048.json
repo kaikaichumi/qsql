@@ -1,8 +1,8 @@
 {
-  "root": "F:/coding/AI/Qsql/eval/qsql-zhtw-eval",
+  "root": "../qsql-zhtw-eval",
   "passages": ["corpus/passages.ref.jsonl", "corpus/wiki-zh.passages.jsonl"],
-  "passage_vectors": "F:/coding/AI/Qsql/eval/vectors/nemotron-1b.passages.npy",
-  "query_vectors": "F:/coding/AI/Qsql/eval/vectors/nemotron-1b.queries.npy",
+  "passage_vectors": "../vectors/nemotron-1b.passages.npy",
+  "query_vectors": "../vectors/nemotron-1b.queries.npy",
   "model": "nvidia/Nemotron-3.5-Embed-1B-BF16",
   "dim": 2048
 }

@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::ann::{AnnResult, AnnStats, NONE};
 use crate::bitmap::Bitmap;
 use crate::calibration::{model, scaled, Bucket, Choice};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, STILL_OPEN};
 use crate::filter::Filter;
 use crate::fusion::{self, Resolved};
 use crate::prof::{span, P};
@@ -74,6 +74,19 @@ const MIN_POOL: usize = 4 << 20;
 pub(crate) const MAX_DIM: usize = PAGE / 4;
 /// Texts given to an embedding model in one call.
 const EMBED_BATCH: usize = 64;
+/// After a batch failed, texts are tried one at a time to find those the model cannot embed;
+/// this many, spread over the batch from a place that changes at every round, go first, and
+/// when all of them fail the model is asked for `CANARY` before any more of the batch is
+/// tried (see `Core::embed_batch`).
+const ALONE_BEFORE_GIVING_UP: usize = 3;
+/// What a model is asked to embed when it has embedded nothing of a batch: its answer tells a
+/// model that works and rejects those texts (they are marked as failed, the queue moves on)
+/// from one that fails whatever it is sent (nothing is marked, everything waits).
+const CANARY: &str = "hello";
+/// A model that gave no answer to a query's text is not asked by queries for this long, and
+/// for twice as long every time it gives none again, up to `QUERY_PAUSE_MAX`.
+const QUERY_PAUSE: Duration = Duration::from_secs(1);
+const QUERY_PAUSE_MAX: Duration = Duration::from_secs(30);
 /// A switch embeds the chunks of the new generation that still wait when they are at most
 /// this many (see `Core::catch_up`).
 const CATCH_UP: u64 = 4 * EMBED_BATCH as u64;
@@ -321,7 +334,8 @@ pub struct RetrievalStatus {
     pub current: u64,
     pub pending: u64,
     pub failed: u64,
-    /// Why the last embedding attempt failed, if none succeeded since.
+    /// Why the model embeds nothing now, or else why the chunks marked as failed last were
+    /// (None when no chunk is marked).
     pub last_error: Option<String>,
     pub fusion_profile: Option<serde_json::Value>,
     /// Live chunks whose non-empty text analyzed to zero terms.
@@ -374,6 +388,17 @@ pub struct EmbedProgress {
     /// A model failed for everything it was given: it looks unreachable, and nothing was
     /// marked as failed.
     pub outage: bool,
+}
+
+/// A model that gave no answer to a query's text (see `Core::embed_query`).
+struct Unanswered {
+    error: String,
+    /// How long queries leave it alone after it last gave no answer.
+    pause: Duration,
+    /// No query asks it before.
+    until: Instant,
+    /// A query is asking it again right now: the others do not wait for the same answer.
+    asking: bool,
 }
 
 struct ShadowJob {
@@ -505,6 +530,11 @@ pub struct Core {
     signal: Signal,
     /// Per retrieval index: why its model last failed for everything it was given.
     outages: Mutex<HashMap<u32, String>>,
+    /// Picks where the probes of the next failed batch look (see `embed_batch`): one more at
+    /// every failed batch, from a random start at every opening of the file.
+    probe_rounds: std::sync::atomic::AtomicU64,
+    /// The models, by name, that gave no answer to the last query text they were asked for.
+    unanswered: Mutex<HashMap<String, Unanswered>>,
     /// Per generation (see `Pace`).
     pace: Mutex<HashMap<u32, Pace>>,
     /// Vectors of recent query texts, by (model, text).
@@ -720,6 +750,11 @@ impl Core {
             // the thread looks once for chunks left waiting by an earlier session
             signal: Arc::new((Mutex::new((true, false)), Condvar::new())),
             outages: Mutex::new(HashMap::new()),
+            // random at every opening: from 0, a job that opens the file, calls embed_pending()
+            // once and closes it probed the same places every time, and rejected texts sitting
+            // there kept the rest of their batch waiting through every run
+            probe_rounds: std::sync::atomic::AtomicU64::new(std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0u8)),
+            unanswered: Mutex::new(HashMap::new()),
             pace: Mutex::new(HashMap::new()),
             query_vectors: Mutex::new(HashMap::new()),
             embedding_now: Mutex::new(HashSet::new()),
@@ -952,6 +987,7 @@ impl Core {
         self.embedders.write().unwrap().insert(name.to_string(), embedder);
         self.query_vectors.lock().unwrap().clear();
         self.outages.lock().unwrap().clear();
+        self.unanswered.lock().unwrap().clear();
         self.wake();
     }
 
@@ -966,19 +1002,78 @@ impl Core {
     }
 
     /// The vector of a query text from a registered model; recent texts are remembered.
-    pub(crate) fn embed_query(&self, model: &str, dim: usize, text: &str) -> Result<Vec<f32>> {
+    ///
+    /// The inner error is a call the model failed (it could not be reached, it refused, it
+    /// rejected this text): that may pass, and a caller who left the channel to the engine
+    /// is answered from the text alone meanwhile (see `Ctx::settle`). The outer error is
+    /// what does not pass by itself: a model not registered here, or one whose answer
+    /// cannot be used (another number of dimensions, NaN).
+    ///
+    /// A model that gave no answer at all (`EmbedError::unavailable`: not reached, too slow,
+    /// rate limited) is left alone by queries for `QUERY_PAUSE`, twice as long each time it
+    /// gives none again: they get the inner error at once, without the model being asked.
+    /// Before that, every query during an outage asked the model and waited for its timeout,
+    /// one after the other on a server. When the pause is over one query asks again, and
+    /// while it waits the others still do not. Only that query's failure doubles the pause:
+    /// queries that asked at the same moment and got no answer together are one outage (six
+    /// threads asking at once took the pause straight to its maximum).
+    pub(crate) fn embed_query(&self, model: &str, dim: usize, text: &str) -> Result<std::result::Result<Vec<f32>, String>> {
         let key = (model.to_string(), text.to_string());
         if let Some(v) = self.query_vectors.lock().unwrap().get(&key) {
-            return Ok(v.clone());
+            return Ok(Ok(v.clone()));
         }
         let e = self.embedder(model).ok_or_else(|| Error::Invalid(format!("the embedding model {model:?} is not registered in this process")))?;
-        let v = retrieval::embed_checked(&*e, dim, std::slice::from_ref(&key.1), true).map_err(|e| Error::Invalid(format!("embedding model {model:?} failed on the query text: {e}")))?.pop().unwrap_or_default();
+        // whether this call asks a model again that queries were leaving alone
+        let again = match self.unanswered.lock().unwrap().get_mut(model) {
+            Some(u) if u.asking || Instant::now() < u.until => {
+                return Ok(Err(format!("embedding model {model:?} gave no answer a moment ago and is not asked again yet: {}", u.error)));
+            }
+            Some(u) => {
+                u.asking = true;
+                true
+            }
+            None => false,
+        };
+        let asked = e.embed(std::slice::from_ref(&key.1), true);
+        {
+            let mut unanswered = self.unanswered.lock().unwrap();
+            match &asked {
+                Err(e) if e.unavailable => {
+                    let now = Instant::now();
+                    match unanswered.get_mut(model) {
+                        Some(u) if again => {
+                            u.pause = (u.pause * 2).min(QUERY_PAUSE_MAX);
+                            u.until = now + u.pause;
+                            u.asking = false;
+                            u.error = e.message.clone();
+                        }
+                        // a query that asked at the same time has said so already
+                        Some(u) => {
+                            u.until = u.until.max(now + u.pause);
+                            u.error = e.message.clone();
+                        }
+                        None => {
+                            unanswered.insert(model.to_string(), Unanswered { error: e.message.clone(), pause: QUERY_PAUSE, until: now + QUERY_PAUSE, asking: false });
+                        }
+                    }
+                }
+                // an answer, be it a refusal of this text
+                _ => {
+                    unanswered.remove(model);
+                }
+            }
+        }
+        let out = match asked {
+            Ok(out) => out,
+            Err(e) => return Ok(Err(format!("embedding model {model:?} failed on the query text: {e}"))),
+        };
+        let v = retrieval::check_vectors(out, 1, dim).map_err(|e| Error::Invalid(format!("embedding model {model:?} failed on the query text: {e}")))?.pop().unwrap_or_default();
         let mut cache = self.query_vectors.lock().unwrap();
         if cache.len() >= QUERY_CACHE {
             cache.clear();
         }
         cache.insert(key, v.clone());
-        Ok(v)
+        Ok(Ok(v))
     }
 
     /// Embed the chunks that wait for a model registered in this process, batch after batch,
@@ -1003,8 +1098,8 @@ impl Core {
     /// One step of the background work: a batch of rows into every generation being filled
     /// (`fill_step`), then one batch of embeddings per index.
     ///
-    /// A chunk is marked as failed only on evidence that the model
-    /// works: when the model embeds other chunks of the same round. When it fails for
+    /// A chunk is marked as failed only on evidence that the model works: when the model
+    /// embeds something else in the same round, another chunk or `CANARY`. When it fails for
     /// everything, the chunks keep waiting.
     pub fn embed_step(&self) -> Result<EmbedProgress> {
         self.check_poison()?;
@@ -1050,75 +1145,129 @@ impl Core {
     /// the model (before this claim, calling `embed_pending()` while the background thread
     /// worked paid for every chunk twice). The one that comes second waits for the other's
     /// commit, then takes the chunks still waiting.
+    ///
+    /// When the model fails for the batch, is it the model or some of the texts?
+    /// - No answer at all (`EmbedError::unavailable`: not reached, too slow, rate limited)
+    ///   says it is the model, whatever the texts: nothing more is asked, everything waits.
+    ///   The same from a text tried alone ends the round: that text and those after it wait
+    ///   (marking them as failed is what a rate limit once did to texts the model would have
+    ///   embedded a minute later).
+    /// - Otherwise a few texts are tried alone. When the model embeds one of them it works,
+    ///   and every text of the batch is tried: those it rejects are marked as failed.
+    /// - When it embeds none of them, it is asked for `CANARY`. Embedded: the model works and
+    ///   rejects these texts, so the rest of the batch is tried and what it rejects is marked
+    ///   as failed, be that all of it. Not embedded: the model fails whatever it is sent
+    ///   (down, a key it refuses, set up wrongly), nothing is marked and everything waits.
+    ///
+    /// Before the canary, texts tried alone that all failed were taken for an outage: a batch
+    /// of which the model rejected nearly every text waited for a round whose few texts tried
+    /// alone happened to hold a good one (minutes, with the pauses of the background thread),
+    /// and rejected texts filling the head of the queue kept everything behind them waiting
+    /// for good.
     fn embed_batch(&self, def: &Arc<RetrievalDef>, out: &mut EmbedProgress) -> Result<bool> {
         type Item = (String, i64, u32, String);
         let model = def.model.clone().unwrap_or_default();
         let Some(embedder) = self.embedder(&model) else { return Ok(false) };
         let _claim = self.claim_embedding(def.id);
-        let items: Vec<Item> = {
+        let batch: Vec<Item> = {
             let st = self.state.read().unwrap();
             match st.space(def.id) {
-                Ok(sp) => sp.waiting(2 * EMBED_BATCH)?,
+                Ok(sp) => sp.waiting(EMBED_BATCH)?,
                 Err(_) => return Ok(true),
             }
         };
-        if items.is_empty() {
+        if batch.is_empty() {
+            // nothing waits for the model: what it last failed for is no longer this index's
+            // trouble (the message once stayed after the waiting rows had been deleted)
+            let mut outages = self.outages.lock().unwrap();
+            if outages.get(&def.id).is_some_and(|e| e.starts_with("embedding model")) {
+                outages.remove(&def.id);
+            }
             return Ok(true);
         }
         let started = Instant::now();
         let dim = def.dim as usize;
-        // (embedded, not embedded, the last error)
-        let attempt = |batch: &[Item]| -> (Vec<(String, i64, u32, Vec<f32>)>, Vec<(String, i64, u32)>, String) {
-            let texts: Vec<String> = batch.iter().map(|i| i.3.clone()).collect();
+        let ask = |texts: &[String]| {
             self.paced(def.id, |p| {
                 p.calls += 1;
                 p.texts += texts.len() as u64;
                 p.chars += texts.iter().map(|t| t.chars().count() as u64).sum::<u64>();
             });
-            let whole = retrieval::embed_checked(&*embedder, dim, &texts, false);
-            let (mut good, mut bad, mut error) = (Vec::new(), Vec::new(), String::new());
-            match whole {
-                Ok(vs) => good.extend(batch.iter().zip(vs).map(|(i, v)| (i.0.clone(), i.1, i.2, v))),
-                Err(e) if batch.len() == 1 => {
+            retrieval::embed_checked(&*embedder, dim, texts, false)
+        };
+        // `error`: the last refusal, which is what the texts marked as failed are told;
+        // `silent`: the model gave no answer
+        let (mut good, mut bad, mut error, mut silent) = (Vec::new(), Vec::new(), String::new(), String::new());
+        // the model embedded the canary in this round
+        let mut works = false;
+        let texts: Vec<String> = batch.iter().map(|i| i.3.clone()).collect();
+        match ask(&texts) {
+            Ok(vs) => good.extend(batch.iter().zip(vs).map(|(i, v)| (i.0.clone(), i.1, i.2, v))),
+            Err(e) if e.unavailable => silent = e.message,
+            Err(e) => {
+                error = e.message;
+                let n = batch.len();
+                // Text k alone. False when the model gave no answer: the round ends there.
+                let alone = |k: usize, good: &mut Vec<(String, i64, u32, Vec<f32>)>, bad: &mut Vec<(String, i64, u32)>, error: &mut String, silent: &mut String| -> bool {
+                    let i = &batch[k];
+                    match ask(std::slice::from_ref(&i.3)) {
+                        Ok(mut v) => good.push((i.0.clone(), i.1, i.2, v.pop().unwrap_or_default())),
+                        Err(e) if e.unavailable => {
+                            *silent = e.message;
+                            return false;
+                        }
+                        Err(e) => {
+                            bad.push((i.0.clone(), i.1, i.2));
+                            *error = e.message;
+                        }
+                    }
+                    true
+                };
+                // The texts tried first: m of them evenly spread, from a place that moves at
+                // every round (a model that knows only some texts fails for the canary too,
+                // and gets on only through a text tried alone: at fixed places, rejected texts
+                // sitting exactly there kept the others waiting for good). A batch of one text
+                // was that text alone already.
+                let probes: BTreeSet<usize> = if n == 1 {
                     bad.push((batch[0].0.clone(), batch[0].1, batch[0].2));
-                    error = e;
-                }
-                // one by one: which texts the model cannot embed
-                Err(_) => {
-                    for i in batch {
-                        match retrieval::embed_checked(&*embedder, dim, std::slice::from_ref(&i.3), false) {
-                            Ok(mut v) => good.push((i.0.clone(), i.1, i.2, v.pop().unwrap_or_default())),
-                            Err(e) => {
-                                bad.push((i.0.clone(), i.1, i.2));
-                                error = e;
+                    BTreeSet::new()
+                } else {
+                    let m = ALONE_BEFORE_GIVING_UP.min(n);
+                    let mut round = self.probe_rounds.fetch_add(1, Atomic::Relaxed);
+                    let start = (crate::ann::splitmix(&mut round) % n as u64) as usize;
+                    (0..m).map(|k| (start + k * n / m) % n).collect()
+                };
+                let mut answers = probes.iter().all(|&k| alone(k, &mut good, &mut bad, &mut error, &mut silent));
+                if answers && good.is_empty() {
+                    match ask(&[CANARY.to_string()]) {
+                        Ok(_) => works = true,
+                        Err(e) => {
+                            answers = false;
+                            if e.unavailable {
+                                silent = e.message;
                             }
                         }
                     }
                 }
+                if answers {
+                    let _ = (0..n).filter(|k| n > 1 && !probes.contains(k)).all(|k| alone(k, &mut good, &mut bad, &mut error, &mut silent));
+                }
             }
-            (good, bad, error)
-        };
-        let (first, rest) = items.split_at(items.len().min(EMBED_BATCH));
-        let (mut good, mut bad, mut error) = attempt(first);
-        if good.is_empty() {
-            // nothing of the first batch: is it the texts or the model? The next batch tells
-            let (g2, b2, e2) = if rest.is_empty() { (Vec::new(), Vec::new(), String::new()) } else { attempt(rest) };
-            if g2.is_empty() {
-                out.outage = true;
-                self.outages.lock().unwrap().insert(def.id, format!("embedding model {model:?}: {error}"));
-                return Ok(true);
-            }
-            good = g2;
-            bad.extend(b2);
-            if !e2.is_empty() {
-                error = e2;
-            }
+        }
+        if good.is_empty() && !works {
+            out.outage = true;
+            let why = if silent.is_empty() { error } else { silent };
+            self.outages.lock().unwrap().insert(def.id, format!("embedding model {model:?}: {why}"));
+            return Ok(true);
         }
         self.outages.lock().unwrap().remove(&def.id);
         out.embedded += good.len();
         out.failed += bad.len();
         let settled = (good.len() + bad.len()) as u64;
-        let mut steps = vec![Step::Space(SpaceOp { space: def.id, op: Op::Vectors(good) })];
+        let mut steps = Vec::new();
+        if !good.is_empty() {
+            steps.push(Step::Space(SpaceOp { space: def.id, op: Op::Vectors(good) }));
+        }
         if !bad.is_empty() {
             steps.push(Step::Space(SpaceOp { space: def.id, op: Op::Failed(bad, format!("embedding model {model:?}: {error}")) }));
         }
@@ -1347,7 +1496,7 @@ impl Core {
                     current,
                     pending,
                     failed,
-                    last_error: outages.get(&def.id).cloned().or_else(|| sp.last_error.clone()),
+                    last_error: outages.get(&def.id).filter(|e| pending > 0 || !e.starts_with("embedding model")).cloned().or_else(|| sp.last_error.clone().filter(|_| failed > 0)),
                     fusion_profile: sp.profile.as_ref().and_then(|(j, _)| serde_json::from_str(j).ok()),
                     empty_token_chunks: sp.empty_token_chunks(),
                     generation: generation.number,
@@ -1444,17 +1593,30 @@ impl Core {
         self.begin()?;
         match f() {
             Ok(v) => {
-                if let Err(e) = self.commit() {
-                    // a commit that could not derive its vectors leaves the transaction open
-                    let _ = self.rollback();
-                    return Err(e);
-                }
+                // the statement's own transaction: nobody could commit it again or take it back
+                self.commit_or_rollback("the statement was not applied")?;
                 Ok(v)
             }
             Err(e) => {
                 let _ = self.rollback();
                 Err(e)
             }
+        }
+    }
+
+    /// Commit, and take the transaction back if the commit fails with it left open (a model
+    /// the commit needs failed; see `commit`). For whoever opened the transaction on behalf
+    /// of a caller who cannot end it: a statement outside BEGIN ... COMMIT, a `with` block,
+    /// a server request without a session. The error then ends with `now` (what became of
+    /// the transaction) where a COMMIT's says that the transaction is still open: that was
+    /// once said to callers who had no transaction, or none left.
+    pub fn commit_or_rollback(&self, now: &str) -> Result<u64> {
+        match self.commit() {
+            Err(e) if self.in_transaction() => {
+                let _ = self.rollback();
+                Err(e.after_rollback(now))
+            }
+            other => other,
         }
     }
 
@@ -1696,7 +1858,7 @@ impl Core {
             let model = def.model.clone().unwrap_or_default();
             let embedder = self.embedder(&model).ok_or_else(|| {
                 Error::Invalid(format!(
-                    "retrieval index {}: the embedding model {model:?} is not registered in this process, so the rows cannot be embedded in their transaction (register it, or create the index with ASYNC); the transaction is still open",
+                    "retrieval index {}: the embedding model {model:?} is not registered in this process, so the rows cannot be embedded in their transaction (register it, or create the index with ASYNC); {STILL_OPEN}",
                     def.name
                 ))
             })?;
@@ -1709,7 +1871,7 @@ impl Core {
                     })
                     .collect();
                 let vectors = retrieval::embed_checked(&*embedder, def.dim as usize, &texts, false)
-                    .map_err(|e| Error::Invalid(format!("retrieval index {}: the embedding model {model:?} failed: {e}; the transaction is still open (COMMIT again or ROLLBACK)", def.name)))?;
+                    .map_err(|e| Error::Invalid(format!("retrieval index {}: the embedding model {model:?} failed: {e}; {STILL_OPEN}", def.name)))?;
                 for (&(o, c), v) in batch.iter().zip(vectors) {
                     if let Op::Put(d) = &mut ops[o].op {
                         d.chunks[c].vector = v;

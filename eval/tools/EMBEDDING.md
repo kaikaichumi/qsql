@@ -3,9 +3,9 @@
 本文件說明 E3 里程碑用來把 zh-TW 語料（約 10 萬～30 萬段落、約 4 萬個問題）轉成向量的本機工具：
 環境建置、模型來源與授權、`embed.py` 用法、實測吞吐量與已知注意事項。
 
-- 工具：`F:\coding\AI\Qsql\eval\tools\embed.py`
-- 虛擬環境：`F:\coding\AI\Qsql\eval\.venv`
-- Hugging Face 快取（模型權重）：`F:\coding\AI\hf-cache`（`HF_HOME`）
+- 工具：`eval\tools\embed.py`（路徑都從儲存庫的根目錄算起，指令也在那裡執行）
+- 虛擬環境：`eval\.venv`
+- Hugging Face 快取（模型權重）：環境變數 `HF_HOME` 指定的目錄；下面寫成 `<模型快取目錄>`
 - 硬體：NVIDIA GeForce RTX 3090 24 GB、驅動 596.49（支援 CUDA 13.2）、32 GB RAM、Windows 11
 
 ---
@@ -14,14 +14,14 @@
 
 ### 1.1 建立虛擬環境與安裝套件
 
-C: 槽空間有限，所以 venv、uv 快取與模型權重全部放在 F:。
+系統槽空間有限時，venv、uv 快取與模型權重可以放在別的磁碟（下面的 venv 與 uv 快取放在 `eval\` 下）。
 Anaconda 的 base 環境只用來提供 Python 3.13 直譯器給 `uv venv`，不在 base 裡安裝任何東西。
 
 ```bat
-uv venv --python 3.13 F:\coding\AI\Qsql\eval\.venv
+uv venv --python 3.13 eval\.venv
 
-set UV_CACHE_DIR=F:\coding\AI\Qsql\eval\.uv-cache
-set PY=F:\coding\AI\Qsql\eval\.venv\Scripts\python.exe
+set UV_CACHE_DIR=eval\.uv-cache
+set PY=eval\.venv\Scripts\python.exe
 
 :: PyTorch：官方 wheel index，CUDA 13.2 版（驅動 596.49 支援到 CUDA 13.2）
 uv pip install --python %PY% torch torchvision --index-url https://download.pytorch.org/whl/cu132
@@ -59,12 +59,14 @@ uv pip install --python %PY% "transformers==5.20.0" "sentence-transformers[image
 
 ### 1.4 HF_HOME（模型快取位置）
 
-所有模型權重都放在 `F:\coding\AI\hf-cache`（實際檔案在 `hub\models--<org>--<name>\`）。
-`embed.py` 在 `import transformers` 之前就會執行 `os.environ.setdefault("HF_HOME", r"F:\coding\AI\hf-cache")`，
-因此**不需要**設定全域環境變數；只有自己另外寫腳本或手動下載時才需要：
+模型權重放在 `HF_HOME` 指定的目錄（實際檔案在 `hub\models--<org>--<name>\`）；沒有設定時是 Hugging Face 的預設位置（使用者目錄下的 `.cache\huggingface`）。
+`embed.py` 不會替您決定位置：要放在別處（例如空間較大的磁碟），有兩種做法：
+
+- 在 `eval/local.env` 寫一行 `HF_HOME=<模型快取目錄>`。這個檔案不進版控，`embed.py` 每次執行都會讀（一行一個 `名稱=值`；環境裡已經設定的優先）。
+- 或在執行前設定環境變數 `HF_HOME`。手動下載時只能用這種做法：
 
 ```bat
-set HF_HOME=F:\coding\AI\hf-cache
+set HF_HOME=<模型快取目錄>
 %PY% -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3-Embedding-0.6B')); print(snapshot_download('nvidia/Nemotron-3.5-Embed-1B-BF16'))"
 ```
 
@@ -134,8 +136,8 @@ set HF_HOME=F:\coding\AI\hf-cache
 一律用 venv 的 python 執行：
 
 ```bat
-set PY=F:\coding\AI\Qsql\eval\.venv\Scripts\python.exe
-set EMBED=F:\coding\AI\Qsql\eval\tools\embed.py
+set PY=eval\.venv\Scripts\python.exe
+set EMBED=eval\tools\embed.py
 ```
 
 ### 3.1 輸入格式
@@ -151,12 +153,12 @@ JSONL，每行一個物件。預設 id 欄位 `passage_id`、文字欄位 `text`
 
 ```bat
 %PY% %EMBED% --model qwen3-0.6b --kind passage ^
-    --input F:\coding\AI\Qsql\eval\qsql-zhtw-eval\passages.jsonl ^
-    --output F:\coding\AI\Qsql\eval\qsql-zhtw-eval\vec\passages_qwen3-0.6b.npy
+    --input eval\qsql-zhtw-eval\passages.jsonl ^
+    --output eval\qsql-zhtw-eval\vec\passages_qwen3-0.6b.npy
 
 %PY% %EMBED% --model nemotron-1b --kind passage ^
-    --input F:\coding\AI\Qsql\eval\qsql-zhtw-eval\passages.jsonl ^
-    --output F:\coding\AI\Qsql\eval\qsql-zhtw-eval\vec\passages_nemotron-1b.npy
+    --input eval\qsql-zhtw-eval\passages.jsonl ^
+    --output eval\qsql-zhtw-eval\vec\passages_nemotron-1b.npy
 
 :: Nemotron 截到 1024 維（與 Qwen 同維度，便於比較）
 %PY% %EMBED% --model nemotron-1b --kind passage --dim 1024 ^
@@ -167,12 +169,12 @@ JSONL，每行一個物件。預設 id 欄位 `passage_id`、文字欄位 `text`
 
 ```bat
 %PY% %EMBED% --model qwen3-0.6b --kind query --id-field qid ^
-    --input F:\coding\AI\Qsql\eval\qsql-zhtw-eval\queries.jsonl ^
-    --output F:\coding\AI\Qsql\eval\qsql-zhtw-eval\vec\queries_qwen3-0.6b.npy
+    --input eval\qsql-zhtw-eval\queries.jsonl ^
+    --output eval\qsql-zhtw-eval\vec\queries_qwen3-0.6b.npy
 
 %PY% %EMBED% --model nemotron-1b --kind query --id-field qid ^
-    --input F:\coding\AI\Qsql\eval\qsql-zhtw-eval\queries.jsonl ^
-    --output F:\coding\AI\Qsql\eval\qsql-zhtw-eval\vec\queries_nemotron-1b.npy
+    --input eval\qsql-zhtw-eval\queries.jsonl ^
+    --output eval\qsql-zhtw-eval\vec\queries_nemotron-1b.npy
 ```
 
 > 段落與問題必須用**同一個模型、同一個 `--dim`**，向量才能互相比對。同一時間只跑一個工作，兩個工作同時搶 GPU 會拖慢彼此。
@@ -276,4 +278,4 @@ VRAM 用量遠低於 24 GB，長段落可以把 `--batch-size` 調到 128～256 
 7. **transformers 版本**：固定 5.20.0（Nemotron 模型卡指定；5.17～5.19 有已知問題）。升級前請重跑第 4 節的驗證。
 8. **CUDA 不可用時**（例如驅動／torch 不符、`CUDA_VISIBLE_DEVICES=-1`）工具會直接報錯結束，不會改用 CPU；`--device cpu` 僅供除錯，速度極慢。
 9. **主控台編碼**：`embed.py` 會把 stdout / stderr 設成 UTF-8，避免 cp950 主控台印中文 id 時出錯。
-10. **不要在專案目錄放模型權重**：全部在 `F:\coding\AI\hf-cache`；快取使用 symlink，刪除 `hub\models--…` 目錄即可釋放空間。
+10. **不要在專案目錄放模型權重**：全部在 `HF_HOME` 指定的目錄；快取使用 symlink，刪除 `hub\models--…` 目錄即可釋放空間。

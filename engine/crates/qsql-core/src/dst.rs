@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::retrieval::{split, Embedder};
+use crate::retrieval::{split, EmbedError, Embedder};
 use crate::store::io::{Io, SimIo};
 use crate::{AttrType, AttrValue, Channel, ChunkInput, Database, DocumentInput, Options, Query, Result, Schema, StatsScope, Value};
 
@@ -71,7 +71,7 @@ impl Embedder for DstEmbedder {
         DIM
     }
 
-    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         Ok(texts.iter().map(|t| dst_vector(t)).collect())
     }
 }

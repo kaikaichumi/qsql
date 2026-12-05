@@ -1,8 +1,8 @@
 {
-  "root": "F:/coding/AI/Qsql/eval/qsql-zhtw-eval",
+  "root": "../qsql-zhtw-eval",
   "passages": ["corpus/wiki-zh.passages.jsonl"],
-  "passage_vectors": "F:/coding/AI/Qsql/eval/vectors/cohere-v3-wiki-zh-200k.f32.npy",
-  "query_vectors": "F:/coding/AI/Qsql/eval/vectors/cohere-v3-wiki-zh-200k.queries.npy",
+  "passage_vectors": "../vectors/cohere-v3-wiki-zh-200k.f32.npy",
+  "query_vectors": "../vectors/cohere-v3-wiki-zh-200k.queries.npy",
   "model": "Cohere embed-multilingual-v3 (pre-embedded, wikipedia-2023-11, zh); queries are 2,000 held-out passages",
   "dim": 1024
 }

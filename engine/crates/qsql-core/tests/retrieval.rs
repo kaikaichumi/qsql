@@ -13,13 +13,15 @@ const DIM: usize = 16;
 
 /// A model for tests: character pairs hashed into DIM buckets, so texts sharing words are
 /// near each other. It counts what it is asked, and can be made to fail for everything
-/// (`down`) or for texts holding a marker (`poison`).
+/// (`down`), to fail for texts holding a marker (`poison`), or to give no answer at all, as
+/// a model that is not reached or limits the rate (`quiet`: after that many more calls).
 #[derive(Default)]
 struct Toy {
     calls: AtomicUsize,
     texts: AtomicUsize,
     down: AtomicBool,
     poison: Mutex<Option<String>>,
+    quiet: Mutex<Option<usize>>,
 }
 
 fn toy_vector(text: &str) -> Vec<f32> {
@@ -37,14 +39,20 @@ impl Embedder for Toy {
         DIM
     }
 
-    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
         self.calls.fetch_add(1, SeqCst);
+        if let Some(left) = &mut *self.quiet.lock().unwrap() {
+            if *left == 0 {
+                return Err(EmbedError::unavailable("HTTP 429: slow down"));
+            }
+            *left -= 1;
+        }
         if self.down.load(SeqCst) {
             return Err("connection refused".into());
         }
         if let Some(p) = &*self.poison.lock().unwrap() {
             if texts.iter().any(|t| t.contains(p.as_str())) {
-                return Err(format!("cannot embed a text holding {p}"));
+                return Err(format!("cannot embed a text holding {p}").into());
             }
         }
         self.texts.fetch_add(texts.len(), SeqCst);
@@ -333,24 +341,68 @@ fn a_registered_model_embeds_rows_in_their_commit_and_queries_by_their_text() {
     assert!(new >= 1 && (new as i64) < if let Value::Int(n) = chunks_of_3[0][0] { n } else { 0 }, "{new} chunks embedded of {chunks_of_3:?}");
     assert_eq!(ints(&db, "SELECT id FROM retrieve(notes_ri, text => '地震演習', mode => 'lexical') LIMIT 1", &[]), [3]);
 
-    // the model is down: a statement that commits by itself fails and writes nothing ...
+    // the model is down: a statement that commits by itself fails and writes nothing, and
+    // says so (it once said that the transaction was still open, to a caller who had none) ...
     toy.down.store(true, SeqCst);
     let e = error(&db, "INSERT INTO notes (id, body) VALUES (100, '全新的一列，需要模型')", &[]);
-    assert!(e.contains("connection refused"), "{e}");
+    assert!(e.contains("connection refused") && e.ends_with("the statement was not applied") && !e.contains("still open"), "{e}");
     assert!(!db.in_transaction());
     assert!(rows(&db, "SELECT id FROM notes WHERE id = 100", &[]).is_empty());
     // ... and a transaction stays open at COMMIT, to be committed when the model is back
     db.sql("BEGIN; INSERT INTO notes (id, body) VALUES (101, '交易裡的一列，討論地熱發電')", &[]).unwrap();
-    assert!(error(&db, "COMMIT", &[]).contains("still open"));
+    assert!(error(&db, "COMMIT", &[]).ends_with("the transaction is still open (COMMIT again or ROLLBACK)"));
     assert!(db.in_transaction());
+    // whoever opened the transaction for a caller who cannot end it takes it back instead
+    let e = db.commit_or_rollback("the transaction was rolled back").unwrap_err().to_string();
+    assert!(e.contains("connection refused") && e.ends_with("; the transaction was rolled back"), "{e}");
+    assert!(!db.in_transaction());
+    assert!(rows(&db, "SELECT id FROM notes WHERE id = 101", &[]).is_empty());
+    db.sql("BEGIN; INSERT INTO notes (id, body) VALUES (101, '交易裡的一列，討論地熱發電')", &[]).unwrap();
+    assert!(error(&db, "COMMIT", &[]).contains("still open"));
     toy.down.store(false, SeqCst);
     db.sql("COMMIT", &[]).unwrap();
     assert_eq!(ints(&db, "SELECT id FROM retrieve(notes_ri, text => '地熱發電') LIMIT 1", &[]), [101]);
-    // a query whose text the model cannot embed fails by name, a lexical one still answers
+    // A query by text that leaves the channel to the engine is answered from the text alone
+    // while the model fails on the query text, and the result says so (it once failed: a
+    // search by text stopped working whenever the model did) ...
     toy.down.store(true, SeqCst);
-    assert!(error(&db, "SELECT id FROM retrieve(notes_ri, text => '沒問過的查詢') LIMIT 1", &[]).contains("failed on the query text"));
-    assert_eq!(ints(&db, "SELECT id FROM retrieve(notes_ri, text => '地熱發電', mode => 'lexical') LIMIT 1", &[]), [101]);
+    let asked = toy.calls.load(SeqCst);
+    let found = db.sql("SELECT id FROM retrieve(notes_ri, text => '地熱發電 沒問過的查詢') LIMIT 1", &[]).unwrap().pop().unwrap();
+    assert_eq!(found.rows, [[Value::Int(101)]]);
+    let why = found.fallback.clone().expect("the result says that it fell back");
+    assert!(why.starts_with("answered from the text alone") && why.contains("failed on the query text") && why.contains("connection refused"), "{why}");
+    assert!(found.strategy.as_deref().is_some_and(|s| s.starts_with(&why)), "{:?}", found.strategy);
+    assert_eq!(found.plan.as_ref().unwrap().method, "bm25");
+    assert_eq!(toy.calls.load(SeqCst), asked + 1, "the model is asked once per query, so that it is used again as soon as it answers");
+    // ... a query that names the channel gets what it asked for or an error ...
+    for mode in ["hybrid", "dense"] {
+        let e = error(&db, &format!("SELECT id FROM retrieve(notes_ri, text => '沒問過的查詢', mode => '{mode}') LIMIT 1"), &[]);
+        assert!(e.contains("failed on the query text") && e.contains(&format!("mode => '{mode}'")), "{e}");
+    }
+    let lexical = db.sql("SELECT id FROM retrieve(notes_ri, text => '地熱發電', mode => 'lexical') LIMIT 1", &[]).unwrap().pop().unwrap();
+    assert_eq!((lexical.rows, lexical.fallback), (vec![vec![Value::Int(101)]], None));
+    // ... and a text embedded before still has its vector: no fallback, the model not asked
+    let cached = db.sql("SELECT id FROM retrieve(notes_ri, text => '地熱發電') LIMIT 1", &[]).unwrap().pop().unwrap();
+    assert_eq!((cached.plan.as_ref().unwrap().method, cached.fallback), ("hybrid", None));
+    // the model is back: the same query is answered in full again
     toy.down.store(false, SeqCst);
+    let found = db.sql("SELECT id FROM retrieve(notes_ri, text => '地熱發電 沒問過的查詢') LIMIT 1", &[]).unwrap().pop().unwrap();
+    assert_eq!((found.plan.as_ref().unwrap().method, found.fallback), ("hybrid", None));
+    // a model whose answer cannot be used is set up wrongly, which does not pass by itself:
+    // that stays an error, or every search would quietly be by text alone from then on
+    struct Short;
+    impl Embedder for Short {
+        fn dim(&self) -> usize {
+            DIM
+        }
+        fn embed(&self, texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(texts.iter().map(|_| vec![0.5; DIM - 1]).collect())
+        }
+    }
+    db.register_embedder("toy", Arc::new(Short));
+    let e = error(&db, "SELECT id FROM retrieve(notes_ri, text => '另一個沒問過的查詢') LIMIT 1", &[]);
+    assert!(e.contains("failed on the query text") && e.contains("15 dimensions"), "{e}");
+    db.register_embedder("toy", toy.clone());
     let st = status(&db, "notes_ri");
     assert_eq!((st.current, st.pending), (st.chunks as u64, 0));
     db.check().unwrap();
@@ -444,6 +496,308 @@ fn an_asynchronous_model_leaves_rows_findable_by_text_until_their_vectors_arrive
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(status(&db, "docs_ri").current, 10);
+    db.check().unwrap();
+}
+
+/// After a batch fails, texts are tried alone to find the ones the model cannot embed. A
+/// model that fails whatever it is sent is not asked once per text: a few texts spread over
+/// the batch fail too, then a word that any model embeds, and the rest wait for the next
+/// round. A model that says it cannot answer now is asked nothing more at all. Texts the
+/// model does reject are still found when they come first.
+#[test]
+fn a_model_that_answers_nothing_is_not_asked_once_per_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(dir.path().join("t.qsql"), schema(), manual()).unwrap();
+    let toy = Arc::new(Toy::default());
+    db.register_embedder("toy", toy.clone());
+    db.sql("CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' DIMENSION 16 ASYNC", &[]).unwrap();
+    db.sql("BEGIN", &[]).unwrap();
+    for i in 0..200 {
+        db.sql("INSERT INTO docs VALUES ($1, $2)", &[Value::Text(format!("d{i:03}")), Value::Text(format!("第{i}份公告：颱風停班停課"))]).unwrap();
+    }
+    db.sql("COMMIT", &[]).unwrap();
+    toy.down.store(true, SeqCst);
+    let before = toy.calls.load(SeqCst);
+    let p = db.embed_step().unwrap();
+    assert_eq!((p.embedded, p.failed, p.outage), (0, 0, true));
+    // the batch, three of its texts alone, and the canary (once two batches, eight requests)
+    assert_eq!(toy.calls.load(SeqCst) - before, 5, "requests to a model that fails for everything");
+    assert!(status(&db, "docs_ri").last_error.is_some_and(|e| e.contains("connection refused")));
+    toy.down.store(false, SeqCst);
+    // no answer at all (not reached, too slow, rate limited) is not about the texts
+    *toy.quiet.lock().unwrap() = Some(0);
+    let before = toy.calls.load(SeqCst);
+    let p = db.embed_step().unwrap();
+    assert_eq!((p.embedded, p.failed, p.outage), (0, 0, true));
+    assert_eq!(toy.calls.load(SeqCst) - before, 1, "requests to a model that gives no answer");
+    assert!(status(&db, "docs_ri").last_error.is_some_and(|e| e.contains("HTTP 429")));
+    *toy.quiet.lock().unwrap() = None;
+    assert_eq!(db.embed_pending().unwrap().embedded, 200);
+    assert_eq!(status(&db, "docs_ri").last_error, None);
+
+    // three texts the model rejects come first among the waiting ones
+    *toy.poison.lock().unwrap() = Some("壞".into());
+    db.sql("BEGIN", &[]).unwrap();
+    for i in 0..3 {
+        db.sql("INSERT INTO docs VALUES ($1, $2)", &[Value::Text(format!("a{i}")), Value::Text(format!("壞掉的第{i}份"))]).unwrap();
+    }
+    for i in 0..20 {
+        db.sql("INSERT INTO docs VALUES ($1, $2)", &[Value::Text(format!("e{i:02}")), Value::Text(format!("第{i}份地震速報"))]).unwrap();
+    }
+    db.sql("COMMIT", &[]).unwrap();
+    let p = db.embed_pending().unwrap();
+    assert_eq!((p.embedded, p.failed, p.waiting, p.outage), (20, 3, 0, false));
+    let st = status(&db, "docs_ri");
+    assert_eq!((st.current, st.pending, st.failed), (220, 0, 3));
+    db.check().unwrap();
+}
+
+/// Texts the model rejects can sit exactly where the probes of a failed batch look. Nothing
+/// else being waiting, that looks like a model that answers nothing, and the batch waits; but
+/// the next round must look elsewhere, or the texts the model can embed would wait for good
+/// (the probes once looked at the same places every round: four waiting texts "bad, bad, good,
+/// bad" never got the good one embedded, nor did 61 of 64 with three rejected ones). Also when
+/// every round is a new opening of the file, as in a job that opens it, calls embed_pending()
+/// once and closes it (the places once moved only within one opening).
+#[test]
+fn rejected_texts_where_the_probes_look_do_not_keep_the_others_waiting() {
+    for reopen in [false, true] {
+        for (n, rejected) in [(4usize, vec![0usize, 1, 3]), (5, vec![0, 2, 4]), (64, vec![0, 31, 63]), (64, vec![0, 21, 42]), (64, vec![10, 31, 52])] {
+            let case = format!("{n} texts, rejected at {rejected:?}{}", if reopen { ", the file opened anew every round" } else { "" });
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.qsql");
+            let toy = Arc::new(Toy::default());
+            *toy.poison.lock().unwrap() = Some("壞".into());
+            let mut db = Database::create_with(&path, schema(), manual()).unwrap();
+            db.register_embedder("toy", toy.clone());
+            db.sql("CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' DIMENSION 16 ASYNC", &[]).unwrap();
+            db.sql("BEGIN", &[]).unwrap();
+            for i in 0..n {
+                let body = if rejected.contains(&i) { format!("壞掉的第{i}份") } else { format!("第{i}份地震速報") };
+                db.sql("INSERT INTO docs VALUES ($1, $2)", &[Value::Text(format!("d{i:03}")), Value::Text(body)]).unwrap();
+            }
+            db.sql("COMMIT", &[]).unwrap();
+            let mut rounds = 0;
+            while status(&db, "docs_ri").pending > 0 {
+                rounds += 1;
+                assert!(rounds <= 10, "{case}: still waiting after {} rounds", rounds - 1);
+                if reopen {
+                    drop(db);
+                    db = Database::open_with(&path, manual()).unwrap();
+                    db.register_embedder("toy", toy.clone());
+                }
+                db.embed_pending().unwrap();
+            }
+            let st = status(&db, "docs_ri");
+            assert_eq!((st.current, st.failed), ((n - rejected.len()) as u64, rejected.len() as u64), "{case}");
+            db.check().unwrap();
+        }
+    }
+}
+
+/// Whether the model rejects two texts of a batch or nearly all of them, the rest get their
+/// vectors in that round: a model that embeds nothing of a batch is asked for a word that any
+/// model embeds, and its answer shows that it works. Before, texts tried alone that all failed
+/// were taken for a model that is down: 62 rejected texts of 64 waited until the three tried
+/// alone happened to hold one of the two others, rejected texts filling the head of the queue
+/// kept everything behind them waiting for good, and so did a single rejected text with
+/// nothing else waiting.
+#[test]
+fn texts_the_model_rejects_do_not_keep_the_others_waiting_however_many_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(dir.path().join("t.qsql"), schema(), manual()).unwrap();
+    let toy = Arc::new(Toy::default());
+    *toy.poison.lock().unwrap() = Some("壞".into());
+    db.register_embedder("toy", toy.clone());
+    db.sql("CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' DIMENSION 16 ASYNC", &[]).unwrap();
+    let insert = |prefix: &str, n: usize, good: &dyn Fn(usize) -> bool| {
+        db.sql("BEGIN", &[]).unwrap();
+        for i in 0..n {
+            let body = if good(i) { format!("第{i}份地震速報") } else { format!("壞掉的第{i}份") };
+            db.sql("INSERT INTO docs VALUES ($1, $2)", &[Value::Text(format!("{prefix}{i:03}")), Value::Text(body)]).unwrap();
+        }
+        db.sql("COMMIT", &[]).unwrap();
+    };
+    // 62 of 64: one round
+    insert("a", 64, &|i| i == 20 || i == 50);
+    let p = db.embed_step().unwrap();
+    assert_eq!((p.embedded, p.failed, p.waiting, p.outage), (2, 62, 0, false));
+    // 130 rejected texts first (two whole batches of them), then 70 the model embeds
+    insert("b", 200, &|i| i >= 130);
+    let p = db.embed_pending().unwrap();
+    assert_eq!((p.embedded, p.failed, p.waiting, p.outage), (70, 130, 0, false));
+    // why they failed is still said after the batches the model embedded since
+    assert!(status(&db, "docs_ri").last_error.is_some_and(|e| e.contains("壞")));
+    // one rejected text and nothing else
+    insert("c", 1, &|_| false);
+    let before = toy.calls.load(SeqCst);
+    let p = db.embed_pending().unwrap();
+    assert_eq!((p.embedded, p.failed, p.waiting, p.outage), (0, 1, 0, false));
+    assert_eq!(toy.calls.load(SeqCst) - before, 2, "the text, then the canary");
+    let st = status(&db, "docs_ri");
+    assert_eq!((st.current, st.pending, st.failed), (72, 0, 193));
+    assert!(st.last_error.as_deref().is_some_and(|e| e.contains("壞")), "{:?}", st.last_error);
+    // a model that fails for the canary too is not one that rejects texts: nothing is marked
+    toy.down.store(true, SeqCst);
+    insert("d", 3, &|_| false);
+    let p = db.embed_pending().unwrap();
+    assert_eq!((p.embedded, p.failed, p.outage), (0, 0, true));
+    assert_eq!(status(&db, "docs_ri").pending, 3);
+    toy.down.store(false, SeqCst);
+    assert_eq!(db.embed_pending().unwrap().failed, 3);
+    // an outage is reported while texts wait for the model, and no longer once none does
+    toy.down.store(true, SeqCst);
+    insert("e", 2, &|_| true);
+    assert!(db.embed_pending().unwrap().outage);
+    assert!(status(&db, "docs_ri").last_error.is_some_and(|e| e.contains("connection refused")));
+    db.sql("DELETE FROM docs WHERE id LIKE 'e%'", &[]).unwrap();
+    assert!(status(&db, "docs_ri").last_error.is_some_and(|e| e.contains("壞")), "why the failed chunks failed, again");
+    assert!(!db.embed_pending().unwrap().outage);
+    toy.down.store(false, SeqCst);
+    insert("f", 2, &|_| true);
+    assert!(status(&db, "docs_ri").last_error.is_some_and(|e| e.contains("壞")), "the outage is not remembered for the next texts");
+    assert_eq!(db.embed_pending().unwrap().embedded, 2);
+    db.check().unwrap();
+}
+
+/// A model that stops answering in the middle of a round (a rate limit) is not one that
+/// rejects the texts it was asked for then: they wait, and get their vectors once it answers
+/// again. They were once marked as failed, and stayed without a vector until someone ran
+/// REFRESH RETRIEVAL INDEX.
+#[test]
+fn texts_that_got_no_answer_wait_and_are_not_marked_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(dir.path().join("t.qsql"), schema(), manual()).unwrap();
+    let toy = Arc::new(Toy::default());
+    *toy.poison.lock().unwrap() = Some("壞".into());
+    db.register_embedder("toy", toy.clone());
+    db.sql("CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' DIMENSION 16 ASYNC", &[]).unwrap();
+    db.sql("BEGIN", &[]).unwrap();
+    for i in 0..64 {
+        let body = if i == 5 { "壞掉的一份".to_string() } else { format!("第{i}份地震速報") };
+        db.sql("INSERT INTO docs VALUES ($1, $2)", &[Value::Text(format!("d{i:03}")), Value::Text(body)]).unwrap();
+    }
+    db.sql("COMMIT", &[]).unwrap();
+    // the batch fails for its one rejected text; of the texts tried alone after it, the model
+    // answers nine and then says that it is asked too much
+    *toy.quiet.lock().unwrap() = Some(10);
+    let before = toy.calls.load(SeqCst);
+    let p = db.embed_pending().unwrap();
+    assert_eq!(toy.calls.load(SeqCst) - before, 12, "ten answered, one not, then the next round's batch");
+    assert!(p.outage && p.embedded + p.failed == 9 && p.failed <= 1, "{p:?}");
+    let st = status(&db, "docs_ri");
+    assert_eq!((st.current, st.failed, st.pending), (p.embedded as u64, p.failed as u64, 64 - 9));
+    assert!(st.last_error.as_deref().is_some_and(|e| e.contains("HTTP 429")), "{:?}", st.last_error);
+    // it answers again: everything it can embed is embedded, without a REFRESH
+    *toy.quiet.lock().unwrap() = None;
+    db.embed_pending().unwrap();
+    let st = status(&db, "docs_ri");
+    assert_eq!((st.current, st.failed, st.pending), (63, 1, 0));
+    db.check().unwrap();
+}
+
+/// A model that gives no answer to a query's text is left alone by the queries that follow,
+/// for a second, then for two, and so on: they are answered from the text at once. Every
+/// query once asked it and waited (for its timeout, when the endpoint did not respond; one
+/// query after the other on a server).
+#[test]
+fn a_model_that_gives_no_answer_is_left_alone_by_queries_for_a_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(dir.path().join("t.qsql"), schema(), manual()).unwrap();
+    let toy = Arc::new(Toy::default());
+    db.register_embedder("toy", toy.clone());
+    db.sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' DIMENSION 16", &[]).unwrap();
+    db.sql("INSERT INTO docs VALUES (1, '颱風假與停班停課'), (2, '所得稅申報期限'), (3, '地熱發電的現況')", &[]).unwrap();
+    let query = |text: &str| db.sql("SELECT id FROM retrieve(docs_ri, text => $1) LIMIT 1", &[Value::Text(text.into())]).unwrap().pop().unwrap();
+    assert_eq!((query("地熱發電").plan.unwrap().method, query("地熱發電").fallback), ("hybrid", None));
+
+    *toy.quiet.lock().unwrap() = Some(0);
+    let asked = toy.calls.load(SeqCst);
+    let first = query("颱風假 第一次問");
+    assert_eq!((first.rows, toy.calls.load(SeqCst)), (vec![vec![Value::Int(1)]], asked + 1));
+    assert!(first.fallback.as_deref().is_some_and(|f| f.contains("failed on the query text") && f.contains("HTTP 429")), "{:?}", first.fallback);
+    // the queries right after it: answered from the text, the model not asked
+    let second = query("所得稅 第二次問");
+    assert_eq!((second.rows, second.plan.as_ref().unwrap().method, toy.calls.load(SeqCst)), (vec![vec![Value::Int(2)]], "bm25", asked + 1));
+    assert!(second.fallback.as_deref().is_some_and(|f| f.starts_with("answered from the text alone") && f.contains("not asked again yet") && f.contains("HTTP 429")), "{:?}", second.fallback);
+    let e = error(&db, "SELECT id FROM retrieve(docs_ri, text => '所得稅 指定通道', mode => 'hybrid') LIMIT 1", &[]);
+    assert!(e.contains("not asked again yet") && e.contains("mode => 'hybrid'"), "{e}");
+    assert_eq!(toy.calls.load(SeqCst), asked + 1);
+    // a text embedded before still has its vector
+    assert_eq!((query("地熱發電").plan.unwrap().method, query("地熱發電").fallback), ("hybrid", None));
+    // after the pause one query asks again; no answer still, and the pause is twice as long
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(query("颱風假 第三次問").fallback.is_some_and(|f| f.contains("failed on the query text")));
+    assert_eq!(toy.calls.load(SeqCst), asked + 2);
+    *toy.quiet.lock().unwrap() = None;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(query("颱風假 第四次問").fallback.is_some_and(|f| f.contains("not asked again yet")), "two seconds this time");
+    assert_eq!(toy.calls.load(SeqCst), asked + 2);
+    // the model is back and the pause over: asked, answered, and nothing is remembered
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let back = query("颱風假 第五次問");
+    assert_eq!((back.plan.as_ref().unwrap().method, back.fallback, toy.calls.load(SeqCst)), ("hybrid", None, asked + 3));
+    // a model registered anew starts without a past
+    *toy.quiet.lock().unwrap() = Some(0);
+    assert!(query("第六次問").fallback.is_some());
+    db.register_embedder("toy", toy.clone());
+    *toy.quiet.lock().unwrap() = None;
+    assert_eq!(query("第七次問").fallback, None);
+    // a failure that is an answer (the model refuses this text) says nothing about the next query
+    *toy.poison.lock().unwrap() = Some("壞".into());
+    let asked = toy.calls.load(SeqCst);
+    assert!(query("壞掉的問句").fallback.is_some_and(|f| f.contains("cannot embed")));
+    assert_eq!((query("第八次問").fallback, toy.calls.load(SeqCst)), (None, asked + 2));
+    db.check().unwrap();
+}
+
+/// A model that waits until six calls are in, then gives no answer to any of them.
+struct Together {
+    calls: AtomicUsize,
+    entered: Mutex<usize>,
+    all: std::sync::Condvar,
+}
+
+impl Embedder for Together {
+    fn dim(&self) -> usize {
+        DIM
+    }
+
+    fn embed(&self, _texts: &[String], _query: bool) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+        self.calls.fetch_add(1, SeqCst);
+        let mut entered = self.entered.lock().unwrap();
+        *entered += 1;
+        self.all.notify_all();
+        drop(self.all.wait_timeout_while(entered, std::time::Duration::from_secs(5), |n| *n < 6).unwrap());
+        Err(EmbedError::unavailable("no route to the model"))
+    }
+}
+
+/// Six threads ask at the same moment and get no answer together: one outage, so the model
+/// is left alone for one second, not for as long as six failures in a row would make it (each
+/// of the six once doubled the pause: thirty seconds from the first hiccup).
+#[test]
+fn queries_that_got_no_answer_together_are_one_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(dir.path().join("t.qsql"), schema(), manual()).unwrap();
+    db.register_embedder("toy", Arc::new(Toy::default()));
+    db.sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX docs_ri ON docs (body) EMBED WITH 'toy' DIMENSION 16", &[]).unwrap();
+    db.sql("INSERT INTO docs VALUES (1, '颱風假與停班停課'), (2, '所得稅申報期限')", &[]).unwrap();
+    let model = Arc::new(Together { calls: AtomicUsize::new(0), entered: Mutex::new(0), all: std::sync::Condvar::new() });
+    db.register_embedder("toy", model.clone());
+    let query = |text: String| db.sql("SELECT id FROM retrieve(docs_ri, text => $1) LIMIT 1", &[Value::Text(text)]).unwrap().pop().unwrap().fallback;
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let query = &query;
+            s.spawn(move || assert!(query(format!("颱風假 第{i}個同時問的")).is_some_and(|f| f.contains("failed on the query text"))));
+        }
+    });
+    assert_eq!(model.calls.load(SeqCst), 6, "all six asked: none of them knew yet");
+    assert!(query("所得稅 緊接著問".into()).is_some_and(|f| f.contains("not asked again yet")));
+    assert_eq!(model.calls.load(SeqCst), 6);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(query("所得稅 一秒多之後問".into()).is_some_and(|f| f.contains("failed on the query text")), "the pause was one second");
+    assert_eq!(model.calls.load(SeqCst), 7);
     db.check().unwrap();
 }
 

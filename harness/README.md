@@ -23,6 +23,22 @@
 
 **跨版本的寫入速率**：`scripts/write_ab.py` 用 Python 綁定把語料寫進帶檢索索引的資料表（可設記憶體預算、帶不帶向量），印出每秒列數。引擎的 Rust 基準只能對現在這一版編譯；這支程式裝哪一版的 wheel 就量哪一版，例如 `uv run --isolated --no-project --with <wheel> python scripts\write_ab.py <passages.jsonl> --budget-mb 256`。`scripts/cross_open.py` 用同樣的方式驗證一個版本寫的檔案能被另一個版本開啟：`write` 建檔並記下幾個問題的答案，`read`（換一個版本的 wheel）開檔、比對每個 id 與分數、再寫入並檢查。
 
+**和常見方案比較**（`src/qsql_at/compare/`）：同一份真實語料與問題，分別交給 Qsql、SQLite（FTS5 + sqlite-vec）、DuckDB（fts + vss）、LanceDB 與 Chroma，量載入時間、檔案大小、記憶體、全文／向量／混合檢索的品質與延遲、帶過濾條件時答案是否精確，以及寫入、修改、刪除、回滾之後立即查詢看到什麼。每個系統先照它的文件用預設設定跑一次；熟悉的人會為中文或速度改設定的，再跑一組「調校」（例如先用 jieba 斷詞、改用 trigram 或 ICU 斷詞、加 HNSW 或 IVF_PQ 索引），兩組分開列。`relational` 另外用同樣的 SQL 敘述比 Qsql 與 SQLite 的一般資料表操作。
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe -e ".[compare]"
+.venv\Scripts\python.exe -m qsql_at bench prepare --corpus ..\eval\datasets\qwen3-0.6b-1024.json   # 語料、問題抽樣、精確答案、jieba 斷詞
+.venv\Scripts\python.exe -m qsql_at bench run                  # 各系統依序執行，每個系統、每個階段一個行程
+.venv\Scripts\python.exe -m qsql_at bench relational           # Qsql 與 SQLite 的關聯式 SQL
+.venv\Scripts\python.exe -m qsql_at bench report               # runs\bench\report.md
+```
+
+`bench run --systems qsql:default,sqlite:jieba` 只跑指定的系統與設定。DuckDB 第一次執行時會從網路安裝 fts 與 vss 擴充套件。各系統一個接一個跑，不同時執行，免得計時互相干擾。
+
+- 語料與向量不在儲存庫裡，要先照 `eval/README.md` 建出來；`bench prepare` 找不到時會列出缺哪些檔案。
+- 各系統建出來的資料庫跑完就刪除。只想重跑 `--phases query` 時，先用 `--keep` 跑一次 `load`。
+- 系統名稱打錯、資料還沒準備、沒有結果就跑 `report`：指令會說缺什麼、該先執行什麼，結束碼是 2。某個階段失敗時，畫面上會印出原因的最後一行，完整輸出在 `runs\bench\logs`。
+
 可測的系統（`qsql-at systems`）：`qsql`（嵌入式，Python 綁定）、`qsql-http`（E6 的 server 模式：每個受測資料庫一個 `qsql-server` 行程，所有操作走 SQL over HTTP；需要先 `cargo build --release -p qsql-server`，或以 `QSQL_SERVER_EXE` 指定執行檔）、`qsql-table`（E8：文件存成一般資料表 `chunks` 的列，經 `CREATE RETRIEVAL INDEX` 建的檢索索引查詢；屬性是 FILTER 欄位、租戶與權限是列的欄位，向量由列自帶，設定 `embedding="async"` 時改由註冊的模型在提交後補算）、`sqlite-vec`、`pgvector`、`pgvector-iter`。
 
 `qsql-table` 讓同一套驗收測試檢查「資料表加檢索索引」這條路：chunk 的識別碼由應用程式的欄位（文件、版本、序號）組成，`WHY NOT` 走 `WHY NOT ROW (鍵)`。文件 API 允許對沒有 chunk 的文件授權（測試會在同一筆交易裡先刪文件再授權），列的模型沒有地方放這種授權，轉接器另用一張小表記住它；這是模型的差異，寫在轉接器開頭。
@@ -58,7 +74,7 @@ conda create -p .tools\pg -c conda-forge --override-channels postgresql "pgvecto
 
 套件等級：`smoke`（S 層 1 萬筆、128 維）、`standard`（M 層 10 萬筆、1024 維）、`full`（L 層）。可用 `--set KEY=VALUE` 覆寫參數，例如 `--set n_flat=20000`。
 
-真實資料（E3 起）：`--corpus eval\datasets\qwen3-0.6b-1024.json` 讓 AT-2 與 AT-8 改用 `qsql-zhtw-eval` 的真實段落與問題向量（描述檔格式見 `src/qsql_at/realdata.py`；維度自動取自描述檔）。過濾模式與屬性和合成語料相同：相關過濾保留離焦點問題最近的文件、反相關保留最遠的。`qsql_at eval --corpus …` 另外量 BM25、dense 精確與 RRF 的 Hit@5、MRR@10、nDCG@10、Recall@100，依查詢類別、來源與字面重疊分組，結果在 `runs\eval-*`。
+真實資料（E3 起）：`--corpus eval\datasets\qwen3-0.6b-1024.json` 讓 AT-2 與 AT-8 改用 `qsql-zhtw-eval` 的真實段落與問題向量（描述檔格式見 `src/qsql_at/realdata.py`；維度自動取自描述檔；描述檔裡的路徑可以寫相對路徑，以描述檔所在的目錄為準，所以儲存庫放在哪裡、從哪個目錄執行都找得到）。過濾模式與屬性和合成語料相同：相關過濾保留離焦點問題最近的文件、反相關保留最遠的。`qsql_at eval --corpus …` 另外量 BM25、dense 精確與 RRF 的 Hit@5、MRR@10、nDCG@10、Recall@100，依查詢類別、來源與字面重疊分組，結果在 `runs\eval-*`。
 
 ## 架構
 

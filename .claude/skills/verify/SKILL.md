@@ -41,6 +41,33 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   `QSQL_EMBEDDER_KEY` (endpoint sees `Bearer <key>`; the key must not appear in the server's
   output), probes (malformed JSON, missing `sql`, unknown db, bad name, existing db), a
   second server or Python opening a file the server holds -> busy.
+- A model that fails: give the stand-in endpoint modes (503, 429, 401, 500, 400 or 500 for
+  texts holding a marker, a budget of requests before 429, never answering) and count
+  requests. No answer (503, 429, not reached): one request per `embed_pending()`, nothing
+  marked as failed, also when it starts in the middle of a round. Failing for everything
+  (401, 500): five (the batch, three texts, the word `hello`). Rejected texts must be marked
+  and never keep the others waiting: few, nearly all of a batch, whole batches of them at
+  the head of the queue, one alone, wherever they sit, and with a program that opens the
+  file, calls `embed_pending()` once and closes it.
+- Queries while the model fails: with no `mode`, answered from the text alone
+  (`Result.fallback` says why); with `mode => 'hybrid'` an error. After no answer the next
+  queries must not reach the endpoint for a second (count requests), and a rejected query
+  text (400) must not stop the next query from asking. An endpoint that never answers: the
+  first query takes `query_timeout` (default 10 s; `QSQL_EMBEDDER_QUERY_TIMEOUT` on the
+  server), the next ones nothing, and other requests on the server's database are answered
+  again after that. A synchronous write still waits `timeout`. Also from several threads at
+  once: six queries that get no answer together must leave the pause at one second (1.1 s
+  later exactly one request reaches the endpoint; once each failure doubled the pause and
+  none did for 30 s). Known and not a failure: while a query waits for the model, other
+  threads' writes, and reads that start after such a write, wait with it.
+- A commit the model fails (synchronous index), in every calling style: a single statement,
+  `executemany`, `with db.transaction()`, `begin()`/`commit()`, and on the server a request
+  without `X-Qsql-Session` holding `BEGIN ... COMMIT`. Check `db.in_transaction` and that a
+  later write works: only a transaction the caller opened may stay open, and the message
+  must say what became of it.
+- `docs/check_examples.py` runs every example of the documentation; for docs/server.md it
+  starts `engine/target/release/qsql-server` unless `QSQL_SERVER_EXE` names another: set it
+  to the build under test, or the examples run against whatever was built there last.
 
 ## Gotchas
 
@@ -49,3 +76,8 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   use `Popen` with a timeout and kill it, and check for leftover `qsql-server.exe`
   processes afterwards (`tasklist /FI "IMAGENAME eq qsql-server.exe"`).
 - The CI workflow (`.github/workflows/wheels.yml`) can only be observed after a push.
+- A build of another commit for a before/after comparison needs its own `CARGO_TARGET_DIR`:
+  with a shared one cargo took the other copy's artifacts for fresh, and "before" ran the
+  new code (same numbers on both sides is the sign).
+- To read what qsql-server printed, send its output to a file: after
+  `communicate(timeout=...)` has timed out the pipe cannot be read any more.

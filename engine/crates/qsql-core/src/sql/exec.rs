@@ -227,6 +227,8 @@ pub struct Retrieval {
     pub plan: SearchPlan,
     pub eligible: usize,
     pub estimated_recall: f64,
+    /// Set when it was answered by less than its default: why (see `Ctx::settle`).
+    pub fallback: Option<String>,
 }
 
 pub struct Ctx<'a> {
@@ -239,6 +241,9 @@ pub struct Ctx<'a> {
     next_plan: RefCell<usize>,
     pub steps: RefCell<Option<Vec<String>>>,
     pub retrieval: RefCell<Option<Retrieval>>,
+    /// Why the retrieval being prepared is answered by less than its default (`settle` sets
+    /// it, `retrieve_rows` takes it into `retrieval`).
+    fallback: RefCell<Option<String>>,
 }
 
 // ---- binding ----
@@ -1011,7 +1016,7 @@ fn count_of(v: Value, what: &str) -> Result<usize> {
 
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a Database, st: &'a State, view: View<'a>, params: &'a [Value]) -> Self {
-        Ctx { db, st, view, params, results: RefCell::default(), sets: RefCell::default(), next_plan: RefCell::new(0), steps: RefCell::new(None), retrieval: RefCell::new(None) }
+        Ctx { db, st, view, params, results: RefCell::default(), sets: RefCell::default(), next_plan: RefCell::new(0), steps: RefCell::new(None), retrieval: RefCell::new(None), fallback: RefCell::new(None) }
     }
 
     fn note(&self, f: impl FnOnce() -> String) {
@@ -1913,6 +1918,7 @@ impl<'a> Ctx<'a> {
             return Ok(());
         };
         let can_embed = declared.is_some_and(|m| self.db.embedder(m).is_some());
+        let asked = mode;
         q.channel = match mode {
             Some(c) => c,
             None if sp.schema.dim == 0 => {
@@ -1941,7 +1947,21 @@ impl<'a> Ctx<'a> {
         };
         if matches!(q.channel, Channel::Dense | Channel::Hybrid) && q.vector.is_none() && can_embed {
             if let (Some(text), Some(m)) = (&q.text, declared) {
-                q.vector = Some(self.db.embed_query(m, sp.schema.dim, text)?);
+                match self.db.embed_query(m, sp.schema.dim, text)? {
+                    Ok(v) => q.vector = Some(v),
+                    // The caller left the channel to the engine and the model failed this
+                    // call (down, rate-limited, rejecting the text): the text alone still
+                    // answers, and the result says that it did. This was an error once, so
+                    // a search by text stopped working whenever the model did.
+                    Err(why) if asked.is_none() => {
+                        q.channel = Channel::Lexical;
+                        *self.fallback.borrow_mut() = Some(format!("answered from the text alone: {why}"));
+                    }
+                    Err(why) => {
+                        let mode = if q.channel == Channel::Dense { "dense" } else { "hybrid" };
+                        return Err(err(format!("{why} (the query asks for mode => '{mode}'; with no mode given it is answered from the text alone while the model fails)")));
+                    }
+                }
             }
         }
         Ok(())
@@ -2256,8 +2276,13 @@ impl<'a> Ctx<'a> {
 
     fn retrieve_rows(&self, s: &PSelect, r: &PRetrieve, env: &Env, k: usize, applied: &mut [bool]) -> Result<Vec<Row>> {
         let sp = self.st.space(r.space)?;
+        self.fallback.borrow_mut().take();
         let (q, allow) = self.retrieve_request(s, r, env, k, applied)?;
-        let out = self.db.search_in(sp, &q, allow.as_ref())?;
+        let fallback = self.fallback.borrow_mut().take();
+        let mut out = self.db.search_in(sp, &q, allow.as_ref())?;
+        if let Some(why) = &fallback {
+            out.strategy = format!("{why}; {}", out.strategy);
+        }
         let used = &s.sources[0].used;
         let stored = used.iter().enumerate().any(|(i, u)| *u && (i == R_TEXT || i == R_TENANT || (i >= R_ATTR && r.index.is_none())));
         // an index over a table: the row's columns, as committed (like the index)
@@ -2318,7 +2343,7 @@ impl<'a> Ctx<'a> {
             rows.push(row);
         }
         self.note(|| format!("retrieve: {}", out.strategy));
-        *self.retrieval.borrow_mut() = Some(Retrieval { strategy: out.strategy, plan: out.plan, eligible: out.eligible, estimated_recall: out.estimated_recall });
+        *self.retrieval.borrow_mut() = Some(Retrieval { strategy: out.strategy, plan: out.plan, eligible: out.eligible, estimated_recall: out.estimated_recall, fallback });
         Ok(rows)
     }
 }
@@ -2484,6 +2509,7 @@ pub fn query(cx: &Ctx, q: &Query) -> Result<Rows> {
         out.plan = Some(r.plan);
         out.eligible = Some(r.eligible);
         out.estimated_recall = Some(r.estimated_recall);
+        out.fallback = r.fallback;
     }
     Ok(out)
 }
@@ -2505,6 +2531,7 @@ pub fn explain(cx: &Ctx, q: &Query) -> Result<Rows> {
             plan: Some(r.plan),
             eligible: Some(r.eligible),
             estimated_recall: Some(r.estimated_recall),
+            fallback: r.fallback,
         }),
         None => Ok(rows_of(vec!["step".into()], steps.into_iter().map(|s| vec![Value::Text(s)]).collect())),
     }
