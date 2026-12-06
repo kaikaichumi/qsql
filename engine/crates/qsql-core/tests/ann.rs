@@ -214,7 +214,12 @@ fn contrast_compares_neighbours_with_the_whole_index() {
     let dim = 512;
     let db = Database::create(dir.path().join("t.qsql"), schema(dim)).unwrap();
     let mut r = Rng(6);
-    let cs = centres(&mut r, 6, dim);
+    // Twelve clusters, so that the index is clearly cheaper than the exact scan on any
+    // machine: the cost model prices the exact scan by the threads it would use. With six
+    // clusters (9,000 chunks) the two estimates were a hundredth apart where the scan had
+    // five threads (376 µs against 375), and the test failed there now and then with an
+    // exact answer where it expects the index. With twelve they are some 40% apart.
+    let cs = centres(&mut r, 12, dim);
     // cluster c holds documents 1500c .. 1500(c + 1)
     let vs: Vec<Vec<f32>> = cs.iter().flat_map(|c| clustered(&mut r, 1500, dim, std::slice::from_ref(c), 0.8)).collect();
     load(&db, &vs, 3000);
