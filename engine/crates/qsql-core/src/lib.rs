@@ -14,6 +14,7 @@ pub mod db;
 mod dict;
 pub mod dst;
 pub mod error;
+mod fair;
 pub mod filter;
 mod fusion;
 mod hash;

@@ -6,7 +6,7 @@
 //! another thread ran inside it: it was committed or rolled back with that transaction, and
 //! had told its caller "done" before either.
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -162,6 +162,55 @@ fn a_writer_waits_for_the_transaction_before_it_and_gives_up_after_the_busy_time
     db.sql("BEGIN", &[]).unwrap();
     assert_eq!(db.sql("BEGIN", &[]).unwrap_err().to_string(), "a write transaction is already active");
     db.sql("ROLLBACK", &[]).unwrap();
+}
+
+/// The write transaction goes to the threads in the order they asked for it. It used to go
+/// to whoever got there first when it became free, and that was nearly always the thread
+/// that had just committed and asked again, the others still waking up: beside a thread
+/// writing one statement after another, a statement of another thread waited for some
+/// thirty of its commits (Windows; one time in ten for more than a hundred). The commit
+/// lock went the same way and is handed out in order as well (`src/fair.rs`).
+#[test]
+fn a_thread_that_writes_without_a_pause_does_not_overtake_the_threads_that_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create(&dir.path().join("db.qsql"), None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicI64::new(0));
+    let busy = {
+        let (db, stop, written) = (db.clone(), stop.clone(), written.clone());
+        std::thread::spawn(move || {
+            let mut n = 0i64;
+            while !stop.load(SeqCst) {
+                db.sql("INSERT INTO t VALUES ($1, 'busy', '一筆接一筆，中間不停')", &[Value::Int(n)]).unwrap();
+                n += 1;
+                written.store(n, SeqCst);
+            }
+        })
+    };
+    while written.load(SeqCst) < 20 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // the statements the busy thread got done while one of this thread waited for its turn
+    let mut overtaken = Vec::new();
+    for k in 0..200 {
+        let before = written.load(SeqCst);
+        db.sql("INSERT INTO t VALUES ($1, 'other', '偶爾寫一筆')", &[Value::Int(1_000_000 + k)]).unwrap();
+        overtaken.push(written.load(SeqCst) - before);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    stop.store(true, SeqCst);
+    busy.join().unwrap();
+    // The one it was at; a second one only by the way this is counted (it had finished the
+    // one before and not said so yet). Never a statement begun after this thread asked. Half
+    // of the counts are looked at, not all: a count also holds what the busy thread wrote
+    // while this one was kept from running between reading the number and asking, which a
+    // loaded machine does now and then. Out of turn, half of them were above twenty.
+    let mut sorted = overtaken.clone();
+    sorted.sort();
+    assert!(sorted[sorted.len() / 2] <= 2, "statements of the busy thread during each of the other thread's: {overtaken:?}");
+    assert_eq!(count(&db, "SELECT count(*) FROM t WHERE who = 'other'"), 200);
+    assert_eq!(count(&db, "SELECT count(*) FROM t WHERE who = 'busy'"), written.load(SeqCst));
+    db.check().unwrap();
 }
 
 /// A host with sessions of its own (the server) serves one session from several threads: it

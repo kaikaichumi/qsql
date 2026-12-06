@@ -35,6 +35,7 @@ use crate::ann::{AnnResult, AnnStats, NONE};
 use crate::bitmap::Bitmap;
 use crate::calibration::{model, scaled, Bucket, Choice};
 use crate::error::{Error, Result, STILL_OPEN};
+use crate::fair::FairLock;
 use crate::filter::Filter;
 use crate::fusion::{self, Resolved};
 use crate::prof::{span, P};
@@ -513,10 +514,18 @@ pub struct Core {
     txn: Mutex<Option<Txn>>,
     /// Signalled when the write transaction ends: the threads waiting to begin theirs.
     txn_over: Condvar,
+    /// The calls of `begin` that wait for the write transaction, in the order they came:
+    /// (the number the next one gets, the numbers that wait). The transaction goes to the
+    /// first of them, and a call that finds others waiting waits behind them even when the
+    /// transaction is free at that moment: that is the moment after a commit, when the
+    /// thread that has just committed asks again and those it kept waiting are still waking
+    /// up (see `FairLock`, which does the same for the commit lock).
+    txn_line: Mutex<(u64, VecDeque<u64>)>,
     busy_timeout: Duration,
     /// SQL texts already parsed.
     pub(crate) parsed: crate::sql::Parsed,
-    commit_lock: Mutex<()>,
+    /// One commit at a time, in the order they asked (see `FairLock` for why the order).
+    commit_lock: FairLock,
     recent: Mutex<RecentDecisions>,
     memory_budget: Option<usize>,
     checkpoint_bytes: u64,
@@ -737,9 +746,10 @@ impl Core {
             worker: Some(worker),
             txn: Mutex::new(None),
             txn_over: Condvar::new(),
+            txn_line: Mutex::new((0, VecDeque::new())),
             busy_timeout: options.busy_timeout.unwrap_or(BUSY_TIMEOUT),
             parsed: Default::default(),
-            commit_lock: Mutex::new(()),
+            commit_lock: FairLock::new(),
             recent: Mutex::new(RecentDecisions::default()),
             memory_budget: options.memory_budget,
             checkpoint_bytes: options.checkpoint_bytes.unwrap_or(CHECKPOINT_BYTES),
@@ -888,7 +898,7 @@ impl Core {
     /// of the file). Retention is `Options.log_retain_bytes`, within this session.
     pub fn log_since(&self, after: u64) -> Result<Option<LogFrames>> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock().unwrap();
+        let _serial = self.commit_lock.lock();
         self.store.wal_frames_from(after)
     }
 
@@ -896,7 +906,7 @@ impl Core {
     /// and applied exactly as the primary did. `csn` must be the next one.
     pub fn apply_log(&self, csn: u64, payload: &[u8]) -> Result<()> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock().unwrap();
+        let _serial = self.commit_lock.lock();
         if self.txn.lock().unwrap().is_some() {
             return Err(Error::TransactionActive);
         }
@@ -954,7 +964,7 @@ impl Core {
     /// transaction stages (a fusion profile, vectors that arrived for waiting chunks).
     fn commit_direct(&self, steps: Vec<Step>) -> Result<u64> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock().unwrap();
+        let _serial = self.commit_lock.lock();
         self.commit_locked(steps)
     }
 
@@ -1348,7 +1358,7 @@ impl Core {
         };
         let mut passed = 0;
         for (def, after, rows) in filling {
-            let _serial = self.commit_lock.lock().unwrap();
+            let _serial = self.commit_lock.lock();
             let started = Instant::now();
             let batch = {
                 let st = self.state.read().unwrap();
@@ -1552,26 +1562,58 @@ impl Core {
             return Err(Error::Invalid("this database is a read-only replica; commits arrive from its primary".into()));
         }
         let owner = me();
-        // one writer at a time: wait for another thread's transaction to end
+        // one writer at a time, in the order they asked: wait for the transactions of the
+        // threads before this one to end
         let deadline = Instant::now() + self.busy_timeout;
+        // this call's number in `txn_line`, once it has had to wait
+        let mut place: Option<u64> = None;
         loop {
             // a commit under way is applied before the next transaction looks at the catalog
-            let serial = self.commit_lock.lock().unwrap();
+            let serial = self.commit_lock.lock();
             let mut txn = self.txn.lock().unwrap();
+            let mut line = self.txn_line.lock().unwrap();
+            let first = match place {
+                Some(p) => line.1.front() == Some(&p),
+                None => line.1.is_empty(),
+            };
+            // this call gives up waiting: the one behind it may be first now, and must look
+            let leave = |line: &mut (u64, VecDeque<u64>)| {
+                if let Some(p) = place {
+                    line.1.retain(|q| *q != p);
+                    self.txn_over.notify_all();
+                }
+            };
             match txn.as_ref() {
-                None => {
+                None if first => {
+                    // those behind it are told when this transaction ends
+                    if place.is_some() {
+                        line.1.pop_front();
+                    }
+                    drop(line);
                     let catalog = self.state.read().unwrap().tables.catalog.clone();
                     *txn = Some(Txn { owner, ops: Vec::new(), overlay: Overlay::new(catalog) });
                     return Ok(());
                 }
-                Some(t) if t.owner == owner => return Err(Error::TransactionActive),
-                Some(_) => {
-                    // its holder needs the commit lock to finish
-                    drop(serial);
+                Some(t) if t.owner == owner => {
+                    leave(&mut line);
+                    return Err(Error::TransactionActive);
+                }
+                // held by another thread, or free and others have waited for it longer
+                _ => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
+                        leave(&mut line);
                         return Err(Error::Busy(format!("another thread has held the write transaction for {:?}; this one gave up waiting", self.busy_timeout)));
                     }
+                    if place.is_none() {
+                        let number = line.0;
+                        line.0 = number + 1;
+                        line.1.push_back(number);
+                        place = Some(number);
+                    }
+                    drop(line);
+                    // the holder needs the commit lock to finish
+                    drop(serial);
                     drop(self.txn_over.wait_timeout(txn, left).unwrap());
                 }
             }
@@ -1692,7 +1734,7 @@ impl Core {
     /// open.
     pub fn commit(&self) -> Result<u64> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock().unwrap();
+        let _serial = self.commit_lock.lock();
         let owner = me();
         let mut guard = self.txn.lock().unwrap();
         let (derived, waiting) = {
@@ -1904,7 +1946,7 @@ impl Core {
     /// the memory-only changes exceed a quarter of the budget, and on close.
     pub fn checkpoint(&self) -> Result<()> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock().unwrap();
+        let _serial = self.commit_lock.lock();
         self.checkpoint_locked()
     }
 

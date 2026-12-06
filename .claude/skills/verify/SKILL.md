@@ -81,3 +81,27 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   new code (same numbers on both sides is the sign).
 - To read what qsql-server printed, send its output to a file: after
   `communicate(timeout=...)` has timed out the pipe cannot be read any more.
+- Writes take turns in the order they asked (`src/fair.rs`, `begin`). In the Python package
+  that shows as the order of waiting threads: one thread holds a transaction, eight others
+  start a write 30 ms apart; after its commit they must get the transaction in the order
+  they began to wait, in every round (a build without it: in no round of 45). What a
+  writer without a pause makes another one wait measures the same with or without it at
+  both surfaces on Windows (Python threads already take turns through the interpreter's
+  lock, HTTP round trips space the server's clients); `cargo test -p qsql-core --test
+  threads` holds that part, and fails on a build without it. Check at the surfaces that
+  nothing got slower (32 clients writing at once: 1,800 to 2,000 rows a second together).
+  One place is known to: qsql-server, eight clients writing without a pause into a table
+  with an ASYNC index whose endpoint answers at once, about 7% fewer rows (the background
+  thread's commits get their turn); within noise once the endpoint takes 20 ms, none
+  without an index, none in the Python package.
+- Throughput of one build differs by some 10% between runs. Compare medians of several
+  runs that alternate between the builds: three runs once showed 9% that twelve did not.
+- A stand-in endpoint that answers at once is asked some 600 times a second by the
+  background thread, a connection each (Python's `http.server` closes after every answer).
+  About ten such runs within two minutes use up the ports of Windows (`WinError 10048`),
+  and a probe whose output is filtered then prints nothing: pause between the runs.
+- Request counts over rejected texts differ by one between runs of the same build, and
+  that is not a change: the texts tried alone start at a place drawn at every opening of
+  the file, and when all of them are rejected the word `hello` is one more request (bad,
+  bad, good, bad: 5 or 6). What must not differ is how many end up embedded, failed and
+  waiting.
