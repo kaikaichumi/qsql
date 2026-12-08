@@ -32,7 +32,7 @@ use crate::model::{AttrType, AttrValue, Channel, Fusion, Plan as SearchPlan, Que
 use crate::retrieval;
 use crate::state::{Space, State};
 use crate::table::{rowid_key, Chunking, ColumnDef, IndexDef, Overlay, RetrievalDef, TableDef, VectorSource, View};
-use crate::value::{encode_key, encode_keys, encode_row, encode_value, key_int, key_prefix_len, HKey, Type, Value, K_END};
+use crate::value::{encode_key, encode_keys, encode_row, encode_value, key_int, key_prefix_len, HKey, Type, Value, K_END, K_NOT_NULL, K_NULL};
 
 pub type Row = Vec<Value>;
 
@@ -1200,8 +1200,10 @@ impl<'a> Ctx<'a> {
         let limit = p.limit.as_ref().map(|b| count_of(self.eval(b, env)?, "FETCH FIRST / LIMIT")).transpose()?;
         let offset = p.offset.as_ref().map(|b| count_of(self.eval(b, env)?, "OFFSET")).transpose()?.unwrap_or(0);
         let fetch = limit.map(|l| l.saturating_add(offset));
-        let mut rows = match &p.body {
-            PBody::Select(s) => self.run_select(s, env, fetch)?,
+        // (a block that knows the order of its rows as it reads them passes over the first
+        // `offset` itself, without reading them)
+        let (mut rows, passed) = match &p.body {
+            PBody::Select(s) => self.run_select(s, env, fetch, offset)?,
             other => {
                 let mut rows = self.run_body(other, env)?;
                 if !p.order.is_empty() {
@@ -1212,11 +1214,11 @@ impl<'a> Ctx<'a> {
                         })
                     });
                 }
-                rows
+                (rows, 0)
             }
         };
-        if offset > 0 {
-            rows.drain(..offset.min(rows.len()));
+        if offset > passed {
+            rows.drain(..(offset - passed).min(rows.len()));
         }
         if let Some(l) = limit {
             rows.truncate(l);
@@ -1230,7 +1232,7 @@ impl<'a> Ctx<'a> {
 
     fn run_body(&self, body: &PBody, env: &Env) -> Result<Vec<Row>> {
         match body {
-            PBody::Select(s) => self.run_select(s, env, None),
+            PBody::Select(s) => Ok(self.run_select(s, env, None, 0)?.0),
             PBody::Values(rows) => rows.iter().map(|r| r.iter().map(|b| self.eval(b, env)).collect()).collect(),
             PBody::Set(op, all, l, r) => {
                 let left = self.run_body(l, env)?;
@@ -1266,63 +1268,221 @@ impl<'a> Ctx<'a> {
 
     /// One block: join, group, project, order. `fetch` is the number of rows the query
     /// around it will keep (the k of a retrieval).
-    fn run_select(&self, s: &PSelect, env: &Env, fetch: Option<usize>) -> Result<Vec<Row>> {
+    ///
+    /// A block that orders the rows of one table reads them in that order where a key gives
+    /// it, and then stops at `fetch` (see `along`). Whichever way it reads them, rows with the
+    /// same ORDER BY values come out by primary key (the greater first when the last ORDER BY
+    /// key is DESC): the answer does not depend on the path taken, so the paths can be chosen
+    /// by what they cost, and a page of a paged query never repeats or misses a row.
+    ///
+    /// `fetch` counts the `offset` rows the query around the block drops from the front. Where
+    /// the rows are read in their final order the block drops them itself, without projecting
+    /// them and, when no condition has to be checked on them, without reading them: it returns
+    /// how many it has passed over.
+    fn run_select(&self, s: &PSelect, env: &Env, fetch: Option<usize>, offset: usize) -> Result<(Vec<Row>, usize)> {
+        let mut passed = 0;
         let plain = s.group.is_none() && !s.distinct && s.order.is_empty();
-        let mut out: Vec<(Vec<Value>, Row)> = Vec::new();
-        let project = |row: &[Value], out: &mut Vec<(Vec<Value>, Row)>| -> Result<()> {
-            let e = Env { row, up: Some(env) };
-            let projected: Row = s.items.iter().map(|b| self.eval(b, &e)).collect::<Result<_>>()?;
-            let mut keys = Vec::new();
-            for o in &s.order {
-                if let OrderKey::Expr(b) = &o.key {
-                    keys.push(self.eval(b, &e)?);
-                }
-            }
-            out.push((keys, projected));
-            Ok(())
-        };
+        // rows that are ordered, and not made distinct first: only the first `fetch` matter
+        let top = if s.distinct || s.order.is_empty() { None } else { fetch };
+        let mut out = Gather::new(s);
         if let Some(def) = single_table(s) {
             // one table: its rows go from the scan straight into the grouping or the
             // projection, without being collected first
             let src = &s.sources[0];
             let blank = vec![Value::Null; s.width];
+            // the key's values were bound inside this block: they are read from a row of it
+            // (none of its columns), not from the block around it
+            let inside = Env { row: &blank, up: Some(env) };
             let mut any = true;
             for c in s.conj.iter().filter(|c| c.mask == 0) {
-                any &= self.is_true(&c.e, &Env { row: &blank, up: Some(env) })?;
+                any &= self.is_true(&c.e, &inside)?;
             }
             let pushed: Vec<&Conj> = s.conj.iter().filter(|c| c.mask == 1).collect();
             let mut grouper = s.group.as_ref().map(Grouper::new);
             if any {
-                // the key's values were bound inside this block: they are read from a row of it
-                // (none of its columns), not from the block around it
-                let path = find_path(def, src, &pushed, 0);
+                let ordered = s.group.is_none() && !s.distinct && !s.order.is_empty();
+                let tie_desc = ordered && s.order.last().is_some_and(|o| o.desc);
+                // the ORDER BY keys that are columns of the table
+                let okeys: Vec<Option<(usize, bool, bool)>> = if ordered {
+                    s.order
+                        .iter()
+                        .map(|o| {
+                            let b = match &o.key {
+                                OrderKey::Out(i) => &s.items[*i],
+                                OrderKey::Expr(b) => b,
+                            };
+                            match b {
+                                B::Col(0, c) if *c >= src.off && *c - src.off < src.width => Some((*c - src.off, o.desc, o.nulls_first)),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // a column every row of the answer has the same value in, and one none of them has NULL in
+                let fixed = |col: usize| pushed.iter().flat_map(|c| c.keys.iter()).any(|k| k.col == src.off + col && k.op == Op::Eq && k.mask == 0);
+                let never_null = |col: usize| {
+                    def.columns.get(col).is_none_or(|c| c.not_null)
+                        || def.pk.contains(&(col as u32))
+                        || pushed.iter().any(|c| c.keys.iter().any(|k| k.col == src.off + col) || c.inlist.as_ref().is_some_and(|(ic, _, _)| *ic == src.off + col))
+                };
+                let order_of = |index: Option<&IndexDef>, cols: &[u32], eq: usize, open: bool| -> Along {
+                    if ordered {
+                        along(def, index, cols, eq, open, &okeys, tie_desc, &fixed, &never_null)
+                    } else {
+                        Along::default()
+                    }
+                };
+                let likes = |p: &Path<'_>| order_of(p.index, &p.cols, p.eq.len(), matches!(p.tail, Tail::None)).full;
+                let path = find_path(def, src, &pushed, 0, if ordered { Some(&likes) } else { None });
                 let ranges = match &path {
-                    Some(p) => self.resolve(def, p, &Env { row: &blank, up: Some(env) })?,
+                    Some(p) => self.resolve(def, p, &inside)?,
                     None => None,
                 };
-                self.note(|| match (&path, &ranges) {
-                    (Some(p), Some(_)) => format!("{}: read by {}", src.name, path_name(def, p)),
-                    _ => format!("{}: full scan ({} rows)", src.name, self.view.rows(def.id)),
-                });
-                let limit = if plain { fetch } else { None };
-                self.table_rows(def, src, path.as_ref().and_then(|p| p.index), ranges.as_deref(), &mut |row| {
-                    let row: &[Value] = row;
-                    let e = Env { row, up: Some(env) };
-                    for c in &pushed {
-                        if !self.is_true(&c.e, &e)? {
+                let rowid = [def.columns.len() as u32];
+                let pk: &[u32] = if def.pk.is_empty() { &rowid } else { &def.pk };
+                // the entries of a key whose next column is not NULL, then those where it is
+                let nulls_last = |prefix: &[u8]| {
+                    let with = |tag: u8| [prefix, &[tag]].concat();
+                    vec![(with(K_NOT_NULL), with(K_END)), (with(K_NULL), with(K_NOT_NULL))]
+                };
+                // the way to read the table, and before it one that is given up when it turns out dear
+                let mut walk: Option<Scan<'_>> = None;
+                let scan = match (&path, ranges) {
+                    (Some(p), Some(mut ranges)) => {
+                        let a = order_of(p.index, &p.cols, p.eq.len(), matches!(p.tail, Tail::None));
+                        if a.nulls_apart {
+                            if let Some((prefix, _)) = ranges.first().cloned() {
+                                ranges = nulls_last(&prefix);
+                            }
+                        }
+                        if a.rev {
+                            ranges.reverse();
+                        }
+                        Scan { index: p.index, ranges: Some(ranges), along: a, budget: None, via: Via::Path }
+                    }
+                    _ => {
+                        let whole = order_of(None, pk, 0, true);
+                        // No condition names a key, and the table's own order is not the one asked
+                        // for: an index may hold it. Its entries are followed for the first `fetch`
+                        // rows, as long as that is cheaper than reading the table (every entry
+                        // costs a lookup of its row): when the conditions pass too few rows, the
+                        // table is read instead.
+                        if let (true, Some(n)) = (ordered && whole.sorted == 0, fetch) {
+                            let mut best: Option<(&IndexDef, Along)> = None;
+                            for ix in &def.indexes {
+                                let a = order_of(Some(ix), &ix.columns, 0, true);
+                                if a.sorted > 0 && best.as_ref().is_none_or(|(_, b)| (a.full, a.sorted) > (b.full, b.sorted)) {
+                                    best = Some((ix, a));
+                                }
+                            }
+                            let budget = self.view.rows(def.id) / WALK_SHARE + WALK_FLOOR;
+                            if let (Some((ix, a)), true) = (best, n as u64 <= budget) {
+                                let mut ranges = if a.nulls_apart { nulls_last(&[]) } else { vec![(Vec::new(), vec![K_END])] };
+                                if a.rev {
+                                    ranges.reverse();
+                                }
+                                walk = Some(Scan { index: Some(ix), ranges: Some(ranges), along: a, budget: Some(budget), via: Via::IndexOrder });
+                            }
+                        }
+                        // the table in its own order, when that is the order asked for and only
+                        // so many rows are wanted, is left as soon as there are enough of them
+                        let via = if whole.sorted > 0 && fetch.is_some() { Via::TableOrder } else { Via::Full };
+                        Scan { index: None, ranges: None, along: whole, budget: None, via }
+                    }
+                };
+                for scan in walk.iter().chain([&scan]) {
+                    let a = &scan.along;
+                    // what is left to sort ends its ties by primary key. Rows of the table
+                    // itself arrive by it, and when they arrived says which is first; the
+                    // rows of an index bring their keys along
+                    out.by_key = ordered && !a.full && scan.index.is_some();
+                    out.tie_desc = ordered && if scan.index.is_some() { tie_desc } else { a.rev != tie_desc };
+                    out.keep = if ordered && !a.full { top } else { None };
+                    out.in_order = ordered && a.full;
+                    // rows that arrive in their final order: the first `offset` are not wanted
+                    let over = if (plain || a.full) && grouper.is_none() { offset } else { 0 };
+                    let (mut skip_entries, mut skip_rows) = if pushed.is_empty() { (over, 0) } else { (0, over) };
+                    let stop = if plain || (ordered && a.sorted > 0) { fetch.map(|n| n - over.min(n)) } else { None };
+                    self.note(|| {
+                        let how = match (&scan.via, &path, scan.index) {
+                            (Via::Path, Some(p), _) => format!("read by {}", path_name(def, p)),
+                            (Via::IndexOrder, _, Some(ix)) => format!("read in the order of index {}", ix.name),
+                            (Via::TableOrder, ..) => format!("read in the order of the {}", if def.pk.is_empty() { "row number" } else { "primary key" }),
+                            _ => format!("full scan ({} rows)", self.view.rows(def.id)),
+                        };
+                        // (the direction is said where it gives the order; all of a table is also
+                        // read from its end, for the rows that are equal in a descending sort)
+                        format!("{}: {how}{}", src.name, if a.rev && a.sorted > 0 { ", from the last entry down" } else { "" })
+                    });
+                    let (mut read, mut hits, mut gave_up) = (0u64, 0u64, false);
+                    let wanted = fetch.unwrap_or(0) as u64;
+                    self.table_rows_dir(def, src, scan.index, scan.ranges.as_deref(), a.rev, &mut skip_entries, &mut |key, row| {
+                        if let Some(limit) = scan.budget {
+                            // Over the limit, or on the way there: the rows found so far say
+                            // how many entries the others will take (none found in `read`
+                            // entries is taken for one in twice as many).
+                            if read >= limit || (read >= WALK_FLOOR && read % 64 == 0 && wanted * read * 2 / (hits * 2).max(1) > limit) {
+                                gave_up = true;
+                                return Ok(false);
+                            }
+                        }
+                        read += 1;
+                        let row: &[Value] = row;
+                        let e = Env { row, up: Some(env) };
+                        for c in &pushed {
+                            if !self.is_true(&c.e, &e)? {
+                                return Ok(true);
+                            }
+                        }
+                        hits += 1;
+                        if let Some(g) = &mut grouper {
+                            g.add(self, row, env)?;
                             return Ok(true);
                         }
+                        if skip_rows > 0 {
+                            skip_rows -= 1;
+                            return Ok(true);
+                        }
+                        let kept = out.make(self, row, env, key)?;
+                        if let Some(n) = stop {
+                            // Enough rows, and (when rows equal in the leading keys still have
+                            // to be sorted) this one starts the next run of them. The last row
+                            // kept is the latest one, or after the worse rows were dropped the
+                            // worst of those kept: either way none kept is beyond it in the
+                            // leading keys.
+                            if out.rows.len() >= n && (plain || a.full || out.rows.last().is_none_or(|last| out.cmp_keys(last, &kept, a.sorted) != std::cmp::Ordering::Equal)) {
+                                return Ok(false);
+                            }
+                        }
+                        out.push(kept);
+                        Ok(!(stop.is_some_and(|n| (plain || a.full) && out.rows.len() >= n)))
+                    })?;
+                    if gave_up {
+                        self.note(|| format!("{}: given up after {read} entries (only {hits} row(s) of {wanted} found): too few rows pass the conditions for this to be the cheaper way", src.name));
+                        out.restart();
+                        continue;
                     }
-                    match &mut grouper {
-                        Some(g) => g.add(self, row, env)?,
-                        None => project(row, &mut out)?,
+                    passed = over - skip_entries - skip_rows;
+                    if ordered && a.sorted > 0 {
+                        self.note(|| {
+                            if a.full {
+                                let over = if passed > 0 { format!("{passed} passed over, ") } else { String::new() };
+                                format!("{}: the rows come in the order asked for: {over}{} read, nothing to sort", src.name, read - (if pushed.is_empty() { 0 } else { passed as u64 }))
+                            } else {
+                                format!("{}: the rows come ordered by the first {} of {} ORDER BY key(s): {} read", src.name, a.sorted, s.order.len(), read)
+                            }
+                        });
                     }
-                    Ok(limit.is_none_or(|n| out.len() < n))
-                })?;
+                    break;
+                }
             }
             if let Some(g) = grouper {
+                out.keep = top;
                 for row in g.finish(self, env)? {
-                    project(&row, &mut out)?;
+                    let kept = out.make(self, &row, env, &[])?;
+                    out.push(kept);
                 }
             }
         } else {
@@ -1331,33 +1491,22 @@ impl<'a> Ctx<'a> {
                 Some(g) => self.group(g, rows, env)?,
                 None => rows,
             };
-            out.reserve(rows.len());
+            out.keep = top;
+            out.rows.reserve(if top.is_some() { 0 } else { rows.len() });
             for row in &rows {
-                project(row, &mut out)?;
+                let kept = out.make(self, row, env, &[])?;
+                out.push(kept);
             }
         }
-        if s.distinct {
-            let mut seen = HashSet::new();
-            out.retain(|(_, row)| seen.insert(row.iter().map(HKey::of).collect::<Vec<_>>()));
-        }
-        if !s.order.is_empty() {
-            out.sort_by(|a, b| {
-                let mut extra = 0;
-                let mut acc = std::cmp::Ordering::Equal;
-                for o in &s.order {
-                    let (x, y) = match &o.key {
-                        OrderKey::Out(i) => (&a.1[*i], &b.1[*i]),
-                        OrderKey::Expr(_) => {
-                            extra += 1;
-                            (&a.0[extra - 1], &b.0[extra - 1])
-                        }
-                    };
-                    acc = acc.then_with(|| cmp_sort(x, y, o.desc, o.nulls_first));
-                }
-                acc
+        let (seen, sorts) = (out.taken, !s.order.is_empty() && !out.in_order);
+        let rows = out.finish();
+        if sorts {
+            self.note(|| match top {
+                Some(n) if (n as u64) < seen => format!("sort: the first {n} of {seen} row(s) kept"),
+                _ => format!("sort: {seen} row(s)"),
             });
         }
-        Ok(out.into_iter().map(|(_, row)| row).collect())
+        Ok((rows, passed))
     }
 
     fn group(&self, g: &PGroup, rows: Vec<Row>, env: &Env) -> Result<Vec<Row>> {
@@ -1464,7 +1613,7 @@ impl<'a> Ctx<'a> {
         // an index lookup per row so far, when there are few of them
         if let PKind::Table(def) = &src.kind {
             let candidates: Vec<&Conj> = pushed.iter().chain(link.iter()).copied().collect();
-            if let Some(path) = find_path(def, src, &candidates, joined) {
+            if let Some(path) = find_path(def, src, &candidates, joined, None) {
                 let total = self.view.rows(def.id);
                 if left.len() <= 16 || (left.len() as u64).saturating_mul(8) <= total {
                     self.note(|| format!("{}: {} by {} for {} row(s)", src.name, if joined == 0 { "read" } else { "join" }, path_name(def, &path), left.len()));
@@ -1512,7 +1661,7 @@ impl<'a> Ctx<'a> {
         let first = joined == 0 && left.len() == 1;
         match &src.kind {
             PKind::Table(def) => {
-                let path = find_path(def, src, &pushed, 0);
+                let path = find_path(def, src, &pushed, 0, None);
                 let ranges = match &path {
                     Some(p) => self.resolve(def, p, &Env { row: &scratch, up: Some(env) })?,
                     None => None,
@@ -1703,8 +1852,15 @@ impl<'a> Ctx<'a> {
     /// item's local row: the columns anything reads, the rest NULL, then the row number of a
     /// table without a primary key.
     fn table_rows(&self, def: &TableDef, src: &PSource, index: Option<&IndexDef>, ranges: Option<&[(Vec<u8>, Vec<u8>)]>, f: &mut dyn FnMut(&mut Row) -> Result<bool>) -> Result<()> {
+        self.table_rows_dir(def, src, index, ranges, false, &mut 0, &mut |_, row| f(row))
+    }
+
+    /// `table_rows` with each row's primary key. The ranges are read in the order given, and
+    /// every one of them from its last key down when `rev`. The first `skip` entries are
+    /// passed over without their rows being read (`skip` is counted down).
+    #[allow(clippy::too_many_arguments)]
+    fn table_rows_dir(&self, def: &TableDef, src: &PSource, index: Option<&IndexDef>, ranges: Option<&[(Vec<u8>, Vec<u8>)]>, rev: bool, skip: &mut usize, f: &mut dyn FnMut(&[u8], &mut Row) -> Result<bool>) -> Result<()> {
         let n = def.columns.len();
-        let want = src.need.min(n);
         let used = &src.used[..n.min(src.used.len())];
         let hidden = def.pk.is_empty();
         // one buffer for every row; a consumer that keeps a row takes it out
@@ -1716,27 +1872,39 @@ impl<'a> Ctx<'a> {
             }
         };
         let Some(ranges) = ranges else {
-            return self.view.scan(def.id, Bound::Unbounded, Bound::Unbounded, &mut |k, r| {
+            return self.view.scan_dir(def.id, Bound::Unbounded, Bound::Unbounded, rev, &mut |k, r| {
+                if *skip > 0 {
+                    *skip -= 1;
+                    return Ok(true);
+                }
                 def.decode_used(&r, used, &mut buf)?;
                 local(k, &mut buf);
-                f(&mut buf)
+                f(k, &mut buf)
             });
         };
         for (lo, hi) in ranges {
             let mut go = true;
             match index {
-                None => self.view.scan(def.id, Bound::Included(lo.as_slice()), Bound::Excluded(hi.as_slice()), &mut |k, r| {
+                None => self.view.scan_dir(def.id, Bound::Included(lo.as_slice()), Bound::Excluded(hi.as_slice()), rev, &mut |k, r| {
+                    if *skip > 0 {
+                        *skip -= 1;
+                        return Ok(true);
+                    }
                     def.decode_used(&r, used, &mut buf)?;
                     local(k, &mut buf);
-                    go = f(&mut buf)?;
+                    go = f(k, &mut buf)?;
                     Ok(go)
                 })?,
-                Some(ix) => self.view.index_scan(def.id, ix.id, Bound::Included(lo.as_slice()), Bound::Excluded(hi.as_slice()), &mut |k| {
+                Some(ix) => self.view.index_scan_dir(def.id, ix.id, Bound::Included(lo.as_slice()), Bound::Excluded(hi.as_slice()), rev, &mut |k| {
+                    if *skip > 0 {
+                        *skip -= 1;
+                        return Ok(true);
+                    }
                     let pk = &k[key_prefix_len(k, ix.columns.len())..];
-                    let row = self.view.get(def.id, pk)?.ok_or_else(|| crate::error::Error::Corrupt(format!("index {}", ix.name), "an entry without its row".into()))?;
-                    buf = def.decode(&row, want)?;
+                    // the row where it lies: only the columns that are read are decoded
+                    self.view.with(def.id, pk, |r| def.decode_used(&r, used, &mut buf))?.ok_or_else(|| crate::error::Error::Corrupt(format!("index {}", ix.name), "an entry without its row".into()))?;
                     local(pk, &mut buf);
-                    go = f(&mut buf)?;
+                    go = f(pk, &mut buf)?;
                     Ok(go)
                 })?,
             }
@@ -2011,7 +2179,7 @@ impl<'a> Ctx<'a> {
         let conjs: Vec<&Conj> = local.iter().map(|&ci| &s.conj[ci]).collect();
         // a key range from the conditions, or one range per tuple when an index starts with
         // the tied columns and the tuples are few
-        let path = find_path(table, &src, &conjs, 0);
+        let path = find_path(table, &src, &conjs, 0, None);
         let (mut index, mut ranges) = (None, None);
         if let Some(p) = &path {
             ranges = self.resolve(table, p, &Env { row: &blank, up: Some(env) })?;
@@ -2348,6 +2516,282 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// An index is followed for a block's order (when no condition names a key) while it has
+/// read no more than one entry in `WALK_SHARE` of the table's rows, and `WALK_FLOOR` more.
+/// Every entry costs a lookup of its row: about what a row of a scan costs while the pages
+/// are in memory, many times that when they are not. Past the limit the table is read once
+/// instead, and what was spent on the index is lost. So that this is little, the index is
+/// also left once `WALK_FLOOR` entries were read and, at the rate rows were found among
+/// them, the limit would not do.
+const WALK_SHARE: u64 = 8;
+const WALK_FLOOR: u64 = 1024;
+
+/// How rows read along a key lie to a block's ORDER BY.
+#[derive(Clone, Default)]
+struct Along {
+    /// The leading ORDER BY keys the rows come sorted by.
+    sorted: usize,
+    /// The rows come in the block's whole order, ties included: nothing is left to sort.
+    full: bool,
+    /// When the key is read from its last entry down.
+    rev: bool,
+    /// The key's first open column is the first ORDER BY key and its NULLs are asked for at
+    /// the other end: they are read as a range of their own.
+    nulls_apart: bool,
+}
+
+/// One way to read a block's table.
+struct Scan<'p> {
+    index: Option<&'p IndexDef>,
+    /// The key ranges in the order they are read; None for the whole table.
+    ranges: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    along: Along,
+    /// Give up after this many entries.
+    budget: Option<u64>,
+    via: Via,
+}
+
+/// What a scan follows, for EXPLAIN.
+enum Via {
+    /// The key the conditions name.
+    Path,
+    /// An index, for its order alone.
+    IndexOrder,
+    /// The table, for its order and only until there are rows enough.
+    TableOrder,
+    /// The table, all of it.
+    Full,
+}
+
+/// How far rows read along a key come in the order `okeys` (per ORDER BY key: the table's
+/// column, DESC, NULLS FIRST; None for a key that is not a column).
+///
+/// The key is `cols`, followed for an index by the primary key; its first `eq` columns are
+/// held to one value and `open` says that nothing narrows the next one. Columns that are
+/// `fixed` (equal to one value in every row of the answer) order nothing and are passed
+/// over, in the key and in ORDER BY alike. Read forwards a key gives ascending values with
+/// NULL first, read from its end descending values with NULL last: a key column matches an
+/// ORDER BY key that asks for that, or whose column is `never_null`. Rows that are equal in
+/// every ORDER BY key are to come by primary key, descending when `tie_desc`.
+#[allow(clippy::too_many_arguments)]
+fn along(def: &TableDef, index: Option<&IndexDef>, cols: &[u32], eq: usize, open: bool, okeys: &[Option<(usize, bool, bool)>], tie_desc: bool, fixed: &dyn Fn(usize) -> bool, never_null: &dyn Fn(usize) -> bool) -> Along {
+    let rowid = [def.columns.len() as u32];
+    let pk: &[u32] = if def.pk.is_empty() { &rowid } else { &def.pk };
+    let key: Vec<usize> = cols.iter().chain(if index.is_some() { pk.iter() } else { [].iter() }).map(|&c| c as usize).collect();
+    let (mut at, mut dir, mut sorted, mut nulls_apart) = (0, None, 0, false);
+    let pass = |at: &mut usize| {
+        while *at < key.len() && fixed(key[*at]) {
+            *at += 1;
+        }
+    };
+    for k in okeys {
+        let Some((col, desc, nulls_first)) = *k else { break };
+        if fixed(col) {
+            sorted += 1;
+            continue;
+        }
+        pass(&mut at);
+        if at == key.len() || key[at] != col || dir.is_some_and(|d| d != desc) {
+            break;
+        }
+        // NULLs at the end the key does not have them at
+        if nulls_first == desc && !never_null(col) {
+            if dir.is_none() && at == eq && at < cols.len() && open {
+                nulls_apart = true;
+            } else {
+                break;
+            }
+        }
+        dir = Some(desc);
+        at += 1;
+        sorted += 1;
+    }
+    pass(&mut at);
+    // every column of the key is spoken for: no two rows are equal in what was matched
+    let unique = at == key.len();
+    if unique {
+        sorted = okeys.len();
+    }
+    let mut rev = dir.unwrap_or(tie_desc);
+    // rows equal in the ORDER BY keys follow each other by what is left of the key: that is
+    // the primary key once the index's own columns are used up
+    let ties_by_key = at >= cols.len() || index.is_none();
+    let full = sorted == okeys.len() && (unique || (ties_by_key && rev == tie_desc));
+    if dir.is_none() && !full {
+        // only columns held to one value were matched: the key orders nothing of what is
+        // asked, and there is no reason to read it from its end
+        sorted = 0;
+        rev = false;
+    }
+    Along { sorted, full, rev, nulls_apart }
+}
+
+/// A row on its way out of a block: the projected row, after it its ORDER BY values that
+/// are not select items, and what ends a tie: when the row arrived, or where its primary
+/// key lies in `Gather::pks` (the place above the low 16 bits, the length in them). Kept
+/// small: a sort moves these.
+struct Kept {
+    row: Row,
+    tie: u64,
+}
+
+/// The rows of a block as they are projected, and the order they leave in.
+struct Gather<'s> {
+    s: &'s PSelect,
+    rows: Vec<Kept>,
+    /// The values of a projected row, and the ORDER BY values that follow them.
+    width: usize,
+    extra: usize,
+    seq: u64,
+    /// Rows taken in so far.
+    taken: u64,
+    /// Rows equal in every ORDER BY key go by primary key; otherwise by when they arrived.
+    by_key: bool,
+    /// Of such rows, the one with the greater key (or the one that arrived later) is first.
+    tie_desc: bool,
+    /// The primary keys of the rows held, one after the other (`by_key`).
+    pks: Vec<u8>,
+    /// Only the first this many are wanted: the others are dropped as the rows come.
+    keep: Option<usize>,
+    /// Rows were dropped: those held are no longer in the order they arrived.
+    pruned: bool,
+    /// The rows arrive in the order they leave in.
+    in_order: bool,
+}
+
+impl<'s> Gather<'s> {
+    fn new(s: &'s PSelect) -> Self {
+        let extra = s.order.iter().filter(|o| matches!(o.key, OrderKey::Expr(_))).count();
+        Gather { s, rows: Vec::new(), width: s.items.len(), extra, seq: 0, taken: 0, by_key: false, tie_desc: false, pks: Vec::new(), keep: None, pruned: false, in_order: false }
+    }
+
+    fn restart(&mut self) {
+        self.rows.clear();
+        self.pks.clear();
+        self.seq = 0;
+        self.taken = 0;
+        self.pruned = false;
+    }
+
+    /// The order of two rows by the first `upto` ORDER BY keys.
+    fn cmp_keys(&self, a: &Kept, b: &Kept, upto: usize) -> std::cmp::Ordering {
+        let mut extra = self.width;
+        for o in &self.s.order[..upto] {
+            let i = match &o.key {
+                OrderKey::Out(i) => *i,
+                OrderKey::Expr(_) => {
+                    extra += 1;
+                    extra - 1
+                }
+            };
+            let c = cmp_sort(&a.row[i], &b.row[i], o.desc, o.nulls_first);
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn pk(&self, k: &Kept) -> &[u8] {
+        let at = (k.tie >> 16) as usize;
+        &self.pks[at..at + (k.tie & 0xFFFF) as usize]
+    }
+
+    /// The order two rows leave in. No two rows are equal.
+    fn cmp(&self, a: &Kept, b: &Kept) -> std::cmp::Ordering {
+        self.cmp_keys(a, b, self.s.order.len()).then_with(|| {
+            let o = if self.by_key { self.pk(a).cmp(self.pk(b)) } else { a.tie.cmp(&b.tie) };
+            if self.tie_desc {
+                o.reverse()
+            } else {
+                o
+            }
+        })
+    }
+
+    /// Project a row of the block; `pk` is its primary key when the block reads one table.
+    fn make(&mut self, cx: &Ctx, row: &[Value], env: &Env, pk: &[u8]) -> Result<Kept> {
+        let e = Env { row, up: Some(env) };
+        let mut out = Row::with_capacity(self.width + self.extra);
+        for b in &self.s.items {
+            out.push(cx.eval(b, &e)?);
+        }
+        if self.extra > 0 {
+            for o in &self.s.order {
+                if let OrderKey::Expr(b) = &o.key {
+                    out.push(cx.eval(b, &e)?);
+                }
+            }
+        }
+        self.seq += 1;
+        let tie = if self.by_key {
+            // a key is at most `MAX_KEY` bytes: its length fits the low 16 bits
+            self.pks.extend_from_slice(pk);
+            (((self.pks.len() - pk.len()) as u64) << 16) | pk.len() as u64
+        } else {
+            self.seq
+        };
+        Ok(Kept { row: out, tie })
+    }
+
+    fn push(&mut self, kept: Kept) {
+        self.taken += 1;
+        self.rows.push(kept);
+        if let Some(n) = self.keep {
+            // twice what is wanted, then the better half is kept: a pass over them per `n` rows
+            if self.rows.len() >= n.saturating_mul(2).saturating_add(64) {
+                let mut rows = std::mem::take(&mut self.rows);
+                if n > 0 {
+                    rows.select_nth_unstable_by(n - 1, |a, b| self.cmp(a, b));
+                }
+                rows.truncate(n);
+                if self.by_key {
+                    // the keys of the rows that are left, and no others
+                    let mut pks = Vec::with_capacity(self.pks.len() / 2);
+                    for k in &mut rows {
+                        let key = self.pk(k);
+                        let tie = ((pks.len() as u64) << 16) | key.len() as u64;
+                        pks.extend_from_slice(key);
+                        k.tie = tie;
+                    }
+                    self.pks = pks;
+                }
+                self.rows = rows;
+                self.pruned = true;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<Row> {
+        let mut rows = std::mem::take(&mut self.rows);
+        if self.s.distinct {
+            let mut seen = HashSet::new();
+            rows.retain(|k| seen.insert(k.row[..self.width].iter().map(HKey::of).collect::<Vec<_>>()));
+        }
+        if !self.s.order.is_empty() && !self.in_order {
+            if self.by_key || self.pruned {
+                rows.sort_unstable_by(|a, b| self.cmp(a, b));
+            } else {
+                // the rows are held as they arrived, and a stable sort leaves equal rows as
+                // they are held: the later first once they are turned round
+                if self.tie_desc {
+                    rows.reverse();
+                }
+                rows.sort_by(|a, b| self.cmp_keys(a, b, self.s.order.len()));
+            }
+            if let Some(n) = self.keep {
+                rows.truncate(n);
+            }
+        }
+        if self.extra > 0 {
+            for k in &mut rows {
+                k.row.truncate(self.width);
+            }
+        }
+        rows.into_iter().map(|k| k.row).collect()
+    }
+}
+
 /// The table of a block that reads one table and nothing else.
 fn single_table(s: &PSelect) -> Option<&Arc<TableDef>> {
     if s.retrieve.is_some() || s.sources.len() != 1 || s.conj.iter().any(|c| c.mask > 1) {
@@ -2442,8 +2886,8 @@ fn path_name(def: &TableDef, p: &Path<'_>) -> String {
 
 /// The best way to reach the table's rows given conditions whose values may read the FROM
 /// items in `avail`: the key with the longest prefix of equalities, then a list or a range
-/// on the next column.
-fn find_path<'p>(def: &'p TableDef, src: &PSource, conjs: &[&'p Conj], avail: u64) -> Option<Path<'p>> {
+/// on the next column. Of two keys that are equally good, the one `prefer` likes.
+fn find_path<'p>(def: &'p TableDef, src: &PSource, conjs: &[&'p Conj], avail: u64, prefer: Option<&dyn Fn(&Path<'p>) -> bool>) -> Option<Path<'p>> {
     let rowid = [def.columns.len() as u32];
     let mut keys: Vec<(Option<&IndexDef>, &[u32])> = Vec::new();
     keys.push((None, if def.pk.is_empty() { &rowid[..] } else { &def.pk[..] }));
@@ -2481,8 +2925,11 @@ fn find_path<'p>(def: &'p TableDef, src: &PSource, conjs: &[&'p Conj], avail: u6
                 Tail::Range(..) => 2,
             }
             + whole as usize;
-        if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, Path { index, cols: cols.to_vec(), eq, tail }));
+        if score > 0 {
+            let path = Path { index, cols: cols.to_vec(), eq, tail };
+            if best.as_ref().is_none_or(|(s, b)| score > *s || (score == *s && prefer.is_some_and(|likes| likes(&path) && !likes(b)))) {
+                best = Some((score, path));
+            }
         }
     }
     best.map(|(_, p)| p)

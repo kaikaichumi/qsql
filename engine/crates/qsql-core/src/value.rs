@@ -469,7 +469,10 @@ pub fn decode_one(bytes: &[u8]) -> Option<Value> {
 
 // ---- key encoding ----
 
-const K_NULL: u8 = 0x01;
+/// The smallest tag: in every key column NULL comes before any value.
+pub const K_NULL: u8 = 0x01;
+/// `prefix + [K_NOT_NULL]` is the first key after the entries whose next column is NULL.
+pub const K_NOT_NULL: u8 = K_NULL + 1;
 const K_BOOL: u8 = 0x02;
 const K_INT: u8 = 0x03;
 const K_FLOAT: u8 = 0x04;

@@ -93,7 +93,7 @@ CREATE UNIQUE INDEX memberships_club ON memberships (club, user_id)
 ```
 
 - `ALTER TABLE` 只有 `ADD COLUMN`。舊的列讀到的是新欄位的預設值。
-- 索引的名稱在整個資料庫裡不能重複。查詢用到 `=`、`IN` 或範圍條件時會自動選用主鍵或索引。
+- 索引的名稱在整個資料庫裡不能重複。查詢用到 `=`、`IN` 或範圍條件時會自動選用主鍵或索引；`ORDER BY` 的順序和主鍵或索引相同時也會用到（見[排序與索引](#排序與索引)）。
 - `DROP TABLE [IF EXISTS] 名稱`、`DROP INDEX [IF EXISTS] 名稱`。刪除資料表會連它的索引與檢索索引一起刪。
 - 建表、建索引都是交易的一部分，可以和資料一起回滾。
 
@@ -218,6 +218,59 @@ EXPLAIN SELECT name FROM users WHERE age = 25
 ('users: read by index users_age (1 equal column(s))',)
 ('result: 1 row(s)',)
 ```
+
+### 排序與索引
+
+主鍵和索引本身是排好的。`ORDER BY` 要的順序和其中一個相同時，Qsql 直接照那個順序讀，不另外排序；有 `LIMIT` 時讀到夠了就停，不管符合條件的列有多少：
+
+```sql
+EXPLAIN SELECT name, age FROM users WHERE age >= 25 ORDER BY age DESC LIMIT 2
+```
+
+```output
+('users: read by index users_age (0 equal column(s) and a range), from the last entry down',)
+('users: the rows come in the order asked for: 2 read, nothing to sort',)
+('result: 2 row(s)',)
+```
+
+這些情形會照主鍵或索引的順序讀：
+
+| 查詢 | 用到的順序 |
+|---|---|
+| `ORDER BY id DESC LIMIT 20` | 主鍵，從尾端往回讀 |
+| `WHERE age BETWEEN ? AND ? ORDER BY age` | `(age)` 的索引：範圍條件和排序是同一欄 |
+| `WHERE club = ? ORDER BY user_id DESC LIMIT 10` | `(club, user_id)` 的索引：前面的欄位用 `=` 固定，接著的欄位就是順序 |
+| `ORDER BY age LIMIT 10`（沒有可用的條件） | `(age)` 的索引，沿著它讀到 10 列為止 |
+
+- `ORDER BY` 有好幾欄時，要和索引的欄位依序相同，而且方向一致（全部 `ASC`，或全部 `DESC`）。只有前幾欄相同時，照索引讀、每一小段再排序，有 `LIMIT` 時一樣可以提早停。
+- 第一個排序欄位的 `NULLS FIRST`／`NULLS LAST` 寫不寫都可以用索引。後面的欄位要用預設的位置（`ASC` 時 `NULL` 在前，`DESC` 時在後）或是不會有 `NULL`，否則和「只有前幾欄相同」一樣處理。
+- 沒有可用的條件、只為了順序而沿著索引讀時，其他條件是一列一列檢查的。符合的列太少時不會一路讀下去：讀過 1,024 個索引項之後，照目前符合的比例估計，湊滿 `LIMIT` 要讀的項目超過「資料表列數的八分之一加 1,024」，就改成把整張表讀一遍（`EXPLAIN` 會有一行 `given up after ...`）。常常這樣查的話，建一個「條件欄位在前、排序欄位在後」的索引，例如 `(status, created)`。
+- 其他情形（依運算式排序、`ASC` 和 `DESC` 混用、join 或 `GROUP BY` 之後的排序）還是全部讀出來再排序。有 `LIMIT` 時只留需要的那幾列，記憶體不會跟著資料量成長：
+
+```sql
+EXPLAIN SELECT name, score FROM users ORDER BY score DESC LIMIT 2
+```
+
+```output
+('users: full scan (5 rows)',)
+('sort: the first 2 of 5 row(s) kept',)
+('result: 2 row(s)',)
+```
+
+**排序值相同的列，順序是固定的。** 讀單一資料表的查詢（沒有 join、`GROUP BY`、`DISTINCT`），結果就像在 `ORDER BY` 的最後再加上主鍵，方向和最後一個排序欄位相同：`ORDER BY age` 等於 `ORDER BY age, id`，`ORDER BY age DESC` 等於 `ORDER BY age DESC, id DESC`。沒有主鍵的資料表用 `rowid`。不管查詢走哪一個索引，結果都一樣，所以用 `LIMIT`／`OFFSET` 分頁不會重複、也不會漏列：
+
+```sql
+SELECT club, user_id FROM memberships ORDER BY club DESC
+```
+
+```output
+('讀書會', 4)
+('讀書會', 1)
+('登山社', 2)
+('登山社', 1)
+```
+
+有 join、`GROUP BY` 或 `DISTINCT` 的查詢沒有這個保證：要固定的順序，請把足以區分每一列的欄位寫進 `ORDER BY`。
 
 ## 交易
 

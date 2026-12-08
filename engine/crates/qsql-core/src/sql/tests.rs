@@ -509,6 +509,351 @@ fn tables_survive_checkpoints_replay_and_a_budget() {
     }
 }
 
+fn rnd(x: &mut u64) -> u64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    *x
+}
+
+/// What ORDER BY asks of two values of one column, written a second time: the engine's
+/// answers are held to this.
+fn model_cmp(a: &Value, b: &Value, desc: bool, nulls_first: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (Value::Null, Value::Null) => Equal,
+        (Value::Null, _) => {
+            if nulls_first {
+                Less
+            } else {
+                Greater
+            }
+        }
+        (_, Value::Null) => {
+            if nulls_first {
+                Greater
+            } else {
+                Less
+            }
+        }
+        _ => {
+            let o = match (a, b) {
+                (Value::Int(x), Value::Int(y)) => x.cmp(y),
+                (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap(),
+                (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+                other => panic!("{other:?}"),
+            };
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        }
+    }
+}
+
+/// A table of the ORDER BY test: its columns (the first one is different in every row), the
+/// columns that take part in ORDER BY, and conditions to draw from.
+struct Ordered {
+    name: &'static str,
+    cols: &'static [&'static str],
+    wheres: fn(&mut u64) -> String,
+}
+
+/// Random `WHERE .. ORDER BY .. LIMIT .. OFFSET ..` over the table, each compared with the
+/// rows that pass the condition (asked without an order), sorted here: by the keys, NULLs
+/// first ascending and last descending unless said otherwise, and rows equal in every key by
+/// primary key, the greater first when the last key is DESC.
+fn check_order(db: &Database, tb: &Ordered, x: &mut u64, rounds: usize, what: &str) {
+    // without a condition or an order a table is read by primary key
+    let all = q(db, &format!("SELECT {} FROM {}", tb.cols.join(", "), tb.name));
+    let name = |v: &Value| format!("{v:?}");
+    for _ in 0..rounds {
+        let cond = (tb.wheres)(x);
+        let filter = if cond.is_empty() { String::new() } else { format!(" WHERE {cond}") };
+        let passing: std::collections::HashSet<String> = q(db, &format!("SELECT {} FROM {}{filter}", tb.cols[0], tb.name)).iter().map(|r| name(&r[0])).collect();
+        // one to three keys; a column at most once
+        let mut keys: Vec<(usize, bool, Option<bool>)> = Vec::new();
+        for _ in 0..[1, 1, 1, 2, 2, 3][(rnd(x) % 6) as usize] {
+            let col = (rnd(x) % tb.cols.len() as u64) as usize;
+            if keys.iter().all(|k| k.0 != col) {
+                keys.push((col, rnd(x) % 2 == 0, [None, None, Some(true), Some(false)][(rnd(x) % 4) as usize]));
+            }
+        }
+        let narrow = rnd(x) % 3 == 0;
+        let by: Vec<String> = keys
+            .iter()
+            .map(|&(col, desc, nulls)| {
+                // by name, by its place in the select list, or as an expression with the
+                // column's value (which no key is matched against)
+                let key = match rnd(x) % 6 {
+                    0 if !narrow => (col + 1).to_string(),
+                    1 => format!("coalesce({c}, {c})", c = tb.cols[col]),
+                    _ => tb.cols[col].to_string(),
+                };
+                format!("{key}{}{}", if desc { " DESC" } else { "" }, nulls.map_or("", |f| if f { " NULLS FIRST" } else { " NULLS LAST" }))
+            })
+            .collect();
+        let (limit, offset) = match rnd(x) % 9 {
+            0 => (None, 0),
+            8 => (None, (rnd(x) % 60) as usize),
+            1 => (Some(0), 0),
+            2 => (Some(1), 0),
+            3 => (Some(3), (rnd(x) % 5) as usize),
+            4 => (Some(10), 0),
+            5 => (Some(25), (rnd(x) % 40) as usize),
+            6 => (Some(200), (rnd(x) % 300) as usize),
+            _ => (Some(5000), 2),
+        };
+        let tail = match (limit, offset) {
+            (None, 0) => String::new(),
+            (None, o) => format!(" OFFSET {o}"),
+            (Some(l), 0) => format!(" LIMIT {l}"),
+            (Some(l), o) => format!(" LIMIT {l} OFFSET {o}"),
+        };
+        let sql = format!("SELECT {} FROM {}{filter} ORDER BY {}{tail}", if narrow { tb.cols[0].to_string() } else { tb.cols.join(", ") }, tb.name, by.join(", "));
+        let tie_desc = keys.last().unwrap().1;
+        let mut expect: Vec<(usize, &Vec<Value>)> = all.iter().enumerate().filter(|(_, r)| passing.contains(&name(&r[0]))).collect();
+        expect.sort_by(|(ra, a), (rb, b)| {
+            let mut o = std::cmp::Ordering::Equal;
+            for &(col, desc, nulls) in &keys {
+                o = o.then_with(|| model_cmp(&a[col], &b[col], desc, nulls.unwrap_or(!desc)));
+            }
+            o.then_with(|| if tie_desc { rb.cmp(ra) } else { ra.cmp(rb) })
+        });
+        let expect: Vec<Vec<Value>> = expect.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).map(|(_, r)| if narrow { vec![r[0].clone()] } else { r.clone() }).collect();
+        assert_eq!(q(db, &sql), expect, "{what}: {sql}");
+        // without an order: the rows the same query gives without LIMIT and OFFSET, cut here
+        let plain = format!("SELECT {} FROM {}{filter}", tb.cols.join(", "), tb.name);
+        let cut: Vec<Vec<Value>> = q(db, &plain).into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+        assert_eq!(q(db, &format!("{plain}{tail}")), cut, "{what}: {plain}{tail}");
+    }
+}
+
+/// ORDER BY gives the same rows in the same order whichever way they are read: from the
+/// table, along an index, forwards or from the end, with or without a LIMIT, from pages,
+/// from changes not yet in them and from a transaction's own.
+#[test]
+fn order_by_answers_like_a_sort_whatever_the_path() {
+    let db = db();
+    q(
+        &db,
+        "CREATE TABLE ev (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL, d INTEGER NOT NULL);
+         CREATE TABLE pair (u INTEGER, g INTEGER, h TEXT, a INTEGER, b TEXT, PRIMARY KEY (g, h));
+         CREATE TABLE heap (u INTEGER, a INTEGER, b TEXT)",
+    );
+    let mut x = 0x5eed_u64;
+    let int = |x: &mut u64, nulls: u64, span: u64| if rnd(x) % nulls == 0 { N } else { i((rnd(x) % span) as i64 - 5) };
+    let text = |x: &mut u64, nulls: u64| match rnd(x) % nulls {
+        0 => N,
+        1 => t(""),
+        _ => t(&format!("s{}", rnd(x) % 12)),
+    };
+    let add = |x: &mut u64, from: i64, to: i64| {
+        q(&db, "BEGIN");
+        for n in from..to {
+            let c = if rnd(x) % 8 == 0 { N } else { f((rnd(x) % 150) as f64 / 100.0 - 0.5) };
+            db.sql("INSERT INTO ev VALUES ($1, $2, $3, $4, $5)", &[i(n * 3 - 600), int(x, 7, 30), text(x, 9), c, i((rnd(x) % 6) as i64)]).unwrap();
+            db.sql("INSERT INTO pair VALUES ($1, $2, $3, $4, $5)", &[i(n), i((rnd(x) % 20) as i64 - 3), t(&format!("h{}", n * 7 % 10007)), int(x, 6, 25), text(x, 7)]).unwrap();
+            db.sql("INSERT INTO heap VALUES ($1, $2, $3)", &[i(n), int(x, 5, 25), text(x, 8)]).unwrap();
+        }
+        q(&db, "COMMIT");
+    };
+    add(&mut x, 0, 1500);
+    let tables = [
+        Ordered {
+            name: "ev",
+            cols: &["id", "a", "b", "c", "d"],
+            wheres: |x| {
+                let k = (rnd(x) % 30) as i64 - 5;
+                let s = format!("'s{}'", rnd(x) % 12);
+                match rnd(x) % 22 {
+                    0..=3 => String::new(),
+                    4 => format!("a = {k}"),
+                    5 => format!("a > {k}"),
+                    6 => format!("a <= {k}"),
+                    7 => format!("a BETWEEN {k} AND {}", k + 6),
+                    8 => format!("b = {s}"),
+                    9 => format!("b = {s} AND a >= {k}"),
+                    10 => format!("b IN ({s}, 's3', 's11', 'none', '')"),
+                    11 => format!("d = {}", rnd(x) % 6),
+                    12 => format!("d = {} AND c > {}", rnd(x) % 6, (rnd(x) % 100) as f64 / 100.0 - 0.3),
+                    13 => format!("id > {}", rnd(x) % 4000),
+                    14 => format!("id BETWEEN {} AND {}", k * 20, k * 20 + (rnd(x) % 900) as i64),
+                    15 => format!("id IN (3, 78, {}, {}, 99999)", (rnd(x) % 1500) * 3, k * 3),
+                    16 => "a IS NULL".into(),
+                    17 => "b IS NOT NULL AND c < 0.2".into(),
+                    18 => format!("d = {} AND b = {s}", rnd(x) % 6),
+                    19 => format!("a = {k} AND d < 3"),
+                    20 => "c > 0.97".into(),
+                    _ => format!("b > {s}"),
+                }
+            },
+        },
+        Ordered {
+            name: "pair",
+            cols: &["u", "g", "h", "a", "b"],
+            wheres: |x| {
+                let k = (rnd(x) % 20) as i64 - 3;
+                match rnd(x) % 12 {
+                    0..=2 => String::new(),
+                    3 => format!("g = {k}"),
+                    4 => format!("g = {k} AND h > 'h5'"),
+                    5 => format!("g IN ({k}, 1, 9)"),
+                    6 => format!("g >= {k}"),
+                    7 => format!("a = {k}"),
+                    8 => format!("b = 's{}'", rnd(x) % 12),
+                    9 => format!("b = 's{}' AND g < {k}", rnd(x) % 12),
+                    10 => format!("g = {k} AND h = 'h{}'", rnd(x) % 1700 * 7 % 10007),
+                    _ => "a IS NULL AND b IS NULL".into(),
+                }
+            },
+        },
+        Ordered {
+            name: "heap",
+            cols: &["u", "a", "b", "rowid"],
+            wheres: |x| {
+                let k = (rnd(x) % 25) as i64 - 5;
+                match rnd(x) % 10 {
+                    0..=2 => String::new(),
+                    3 => format!("a = {k}"),
+                    4 => format!("a > {k}"),
+                    5 => format!("b = 's{}'", rnd(x) % 12),
+                    6 => format!("b = 's{}' AND a < {k}", rnd(x) % 12),
+                    7 => format!("rowid > {}", rnd(x) % 1500),
+                    8 => format!("rowid IN (5, {}, 70000)", rnd(x) % 1500),
+                    _ => format!("u < {}", rnd(x) % 1500),
+                }
+            },
+        },
+    ];
+    let check = |x: &mut u64, rounds: usize, what: &str| tables.iter().for_each(|tb| check_order(&db, tb, x, rounds, what));
+    check(&mut x, 150, "no index");
+    q(
+        &db,
+        "CREATE INDEX ev_a ON ev (a); CREATE INDEX ev_ba ON ev (b, a); CREATE INDEX ev_dc ON ev (d, c); CREATE INDEX ev_c ON ev (c);
+         CREATE INDEX pair_a ON pair (a); CREATE INDEX pair_bg ON pair (b, g); CREATE UNIQUE INDEX pair_u ON pair (u);
+         CREATE INDEX heap_a ON heap (a); CREATE INDEX heap_ba ON heap (b, a)",
+    );
+    check(&mut x, 400, "indexes");
+    // the rows in pages, and changes over them
+    q(&db, "CHECKPOINT");
+    check(&mut x, 150, "pages");
+    add(&mut x, 1500, 1700);
+    q(
+        &db,
+        "DELETE FROM ev WHERE d = 2 AND a > 10; UPDATE ev SET a = NULL, b = 's4' WHERE id BETWEEN 300 AND 420; UPDATE ev SET c = c - 1 WHERE b = 's7';
+         DELETE FROM pair WHERE g = 4; UPDATE pair SET b = NULL, a = 3 WHERE g = 7;
+         DELETE FROM heap WHERE a = 3; UPDATE heap SET b = 's1' WHERE u < 60",
+    );
+    check(&mut x, 300, "pages and changes");
+    // a transaction's own changes over both
+    q(
+        &db,
+        "BEGIN; DELETE FROM ev WHERE id > 3600 OR a = 1; UPDATE ev SET a = 7, c = NULL WHERE d = 5; INSERT INTO ev VALUES (-9000, NULL, NULL, NULL, 0), (9000, 24, 's9', 0.5, 5), (601, 7, '', -0.25, 1);
+         DELETE FROM pair WHERE a = 2; UPDATE pair SET a = a + 1 WHERE b = 's3'; INSERT INTO pair VALUES (-1, -3, '', NULL, NULL), (-2, 16, 'zz', 0, 's0');
+         DELETE FROM heap WHERE b = 's5'; INSERT INTO heap VALUES (-1, NULL, 's11'), (-2, 19, NULL)",
+    );
+    check(&mut x, 300, "in a transaction");
+    q(&db, "ROLLBACK");
+    check(&mut x, 100, "after the rollback");
+    q(&db, "CHECKPOINT");
+    check(&mut x, 150, "pages again");
+}
+
+/// Where a key holds the order asked for, the rows are read in it and reading stops at the
+/// LIMIT; where none does, only the rows wanted are kept while the others are read.
+#[test]
+fn order_by_with_a_limit_reads_no_more_than_it_needs() {
+    let db = db();
+    q(&db, "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER NOT NULL, created INTEGER, amount REAL, note TEXT)");
+    q(&db, "BEGIN");
+    for n in 0..12_000i64 {
+        // created: 40 rows without one, the others two to a value; the rare note on the latest rows
+        let created = if n % 300 == 7 { N } else { i(n / 2) };
+        db.sql("INSERT INTO orders VALUES ($1, $2, $3, $4, $5)", &[i(n), i(n % 50), created, f((n * 37 % 1000) as f64 / 10.0), if n >= 11_990 { t("rare") } else { t("usual") }]).unwrap();
+    }
+    q(&db, "COMMIT; CREATE INDEX orders_created ON orders (created); CREATE INDEX orders_customer ON orders (customer, created)");
+    let steps = |sql: &str| -> String { q(&db, &format!("EXPLAIN {sql}")).into_iter().map(|r| format!("{:?}", r[0])).collect::<Vec<_>>().join("\n") };
+    let has = |sql: &str, parts: &[&str], not: &[&str]| {
+        let s = steps(sql);
+        for p in parts {
+            assert!(s.contains(p), "{sql}: no {p:?} in\n{s}");
+        }
+        for p in not {
+            assert!(!s.contains(p), "{sql}: {p:?} in\n{s}");
+        }
+    };
+    let ids = |sql: &str| -> Vec<i64> {
+        q(&db, sql)
+            .iter()
+            .map(|r| match r[0] {
+                Value::Int(v) => v,
+                _ => panic!("{sql}"),
+            })
+            .collect()
+    };
+
+    // a range of an index, in its order: fifty entries are read, not the 2,000 of the range
+    let range = "SELECT id, amount FROM orders WHERE created BETWEEN 1000 AND 1999 ORDER BY created";
+    has(&format!("{range} LIMIT 50"), &["orders: read by index orders_created (0 equal column(s) and a range)", "the order asked for: 50 read, nothing to sort"], &["sort:", "last entry"]);
+    assert_eq!(ids(&format!("{range} LIMIT 4")), vec![2000, 2001, 2002, 2003]);
+    has(&format!("{range} DESC LIMIT 50"), &["orders_created (0 equal column(s) and a range), from the last entry down", "50 read, nothing to sort"], &["sort:"]);
+    assert_eq!(ids(&format!("{range} DESC LIMIT 4")), vec![3999, 3998, 3997, 3996]);
+    assert_eq!(ids(&format!("{range} DESC LIMIT 3 OFFSET 2")), vec![3997, 3996, 3995]);
+    // the rows before an OFFSET are passed over in the index, their rows are not read; with a
+    // condition to check they are read, and no more than that
+    has(&format!("{range} LIMIT 20 OFFSET 1000"), &["the order asked for: 1000 passed over, 20 read, nothing to sort"], &["sort:"]);
+    assert_eq!(ids(&format!("{range} LIMIT 2 OFFSET 1000")), vec![3003, 3004]);
+    has("SELECT id FROM orders WHERE amount >= 0 ORDER BY id DESC LIMIT 5 OFFSET 300", &["in the order of the primary key, from the last entry down", "300 passed over, 5 read"], &["sort:"]);
+    assert_eq!(ids("SELECT id FROM orders WHERE amount >= 0 ORDER BY id DESC LIMIT 2 OFFSET 300"), vec![11699, 11698]);
+    assert_eq!(ids("SELECT id FROM orders LIMIT 2 OFFSET 11997"), vec![11997, 11998]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY id OFFSET 11998"), vec![11998, 11999]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY id LIMIT 5 OFFSET 20000"), Vec::<i64>::new());
+    // without a LIMIT every row of the range (seven of its 2,000 have no value), and still
+    // nothing to sort
+    has(range, &["1993 read, nothing to sort"], &["sort:"]);
+    // equal columns first, then the order: the latest of one customer
+    has("SELECT id FROM orders WHERE customer = 7 ORDER BY created DESC LIMIT 5", &["index orders_customer (1 equal column(s)), from the last entry down", "5 read, nothing to sort"], &["sort:"]);
+    assert_eq!(ids("SELECT id FROM orders WHERE customer = 7 ORDER BY created DESC LIMIT 3"), vec![11957, 11907, 11857]);
+    // ... and a column held to one value may be named in ORDER BY as well
+    has("SELECT id FROM orders WHERE customer = 7 ORDER BY customer, created LIMIT 5", &["5 read, nothing to sort"], &["sort:"]);
+    // a second key the index does not hold: the rows with the first value are read, and sorted
+    has("SELECT id FROM orders WHERE customer = 8 ORDER BY created, amount DESC LIMIT 5", &["ordered by the first 1 of 2 ORDER BY key(s): 6 read", "sort: 5 row(s)"], &[]);
+    // (customer 7 has forty rows without a value: they are one run, read to its end)
+    has("SELECT id FROM orders WHERE customer = 7 ORDER BY created, amount DESC LIMIT 5", &["ordered by the first 1 of 2 ORDER BY key(s): 41 read", "sort: the first 5 of 40 row(s) kept"], &[]);
+    assert_eq!(ids("SELECT id FROM orders WHERE customer = 7 ORDER BY created, amount DESC LIMIT 3"), vec![11107, 8107, 5107]);
+
+    // no condition: the primary key and an index give their order, from either end
+    has("SELECT id FROM orders ORDER BY id DESC LIMIT 3", &["orders: read in the order of the primary key, from the last entry down", "3 read, nothing to sort"], &["sort:", "full scan"]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY id DESC LIMIT 3"), vec![11999, 11998, 11997]);
+    has("SELECT id FROM orders ORDER BY created DESC LIMIT 10", &["orders: read in the order of index orders_created, from the last entry down", "10 read, nothing to sort"], &["sort:", "full scan"]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY created DESC LIMIT 3"), vec![11999, 11998, 11997]);
+    // NULLs at the other end than the index has them: they are read as a range of their own
+    has("SELECT id FROM orders ORDER BY created NULLS LAST LIMIT 3", &["read in the order of index orders_created", "3 read, nothing to sort"], &["sort:"]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY created NULLS LAST LIMIT 3"), vec![0, 1, 2]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY created LIMIT 3"), vec![7, 307, 607]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY created DESC NULLS FIRST LIMIT 3"), vec![11707, 11407, 11107]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY created NULLS LAST LIMIT 3 OFFSET 11958"), vec![11998, 11999, 7]);
+    // a condition that is no key is checked on the way
+    has("SELECT id FROM orders WHERE amount > 99.5 ORDER BY created LIMIT 5", &["read in the order of index orders_created", "nothing to sort"], &["sort:", "given up"]);
+    // ... unless it passes too few rows: then the table is read once, and five rows are kept
+    let rare = "SELECT id FROM orders WHERE note = 'rare' ORDER BY created LIMIT 5";
+    has(rare, &["read in the order of index orders_created", "given up after 1024 entries (only 0 row(s) of 5 found)", "orders: full scan (12000 rows)", "sort: the first 5 of 10 row(s) kept"], &[]);
+    assert_eq!(ids(rare), vec![11990, 11991, 11992, 11993, 11994]);
+    // more rows than following an index is worth, or no LIMIT at all
+    has("SELECT id FROM orders ORDER BY created LIMIT 5000", &["full scan (12000 rows)", "sort: the first 5000 of 12000 row(s) kept"], &["in the order of"]);
+    has("SELECT id FROM orders ORDER BY created", &["full scan (12000 rows)", "sort: 12000 row(s)"], &["in the order of"]);
+    // no key holds the order: every row is read, ten are kept
+    has("SELECT id FROM orders ORDER BY amount DESC, id LIMIT 10", &["full scan (12000 rows)", "sort: the first 10 of 12000 row(s) kept"], &[]);
+    assert_eq!(ids("SELECT id FROM orders ORDER BY amount DESC, id LIMIT 3"), vec![27, 1027, 2027]);
+    // joins and groups keep the first rows as well
+    has("SELECT customer, count(*) FROM orders GROUP BY customer ORDER BY 2 DESC, 1 LIMIT 3", &["sort: the first 3 of 50 row(s) kept"], &[]);
+    has("SELECT a.id FROM orders a JOIN orders b ON b.id = a.id + 1 WHERE a.id < 500 ORDER BY b.amount LIMIT 4", &["sort: the first 4 of 500 row(s) kept"], &[]);
+    // a LIMIT that cannot be reached is no trouble
+    assert_eq!(ids("SELECT id FROM orders WHERE customer = 7 ORDER BY amount LIMIT 9223372036854775807").len(), 240);
+}
+
 /// `?` for a parameter, as most drivers' users write it: the n-th of a text is its n-th value.
 #[test]
 fn question_marks_are_parameters_in_order() {

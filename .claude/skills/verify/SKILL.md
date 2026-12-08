@@ -78,6 +78,38 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   without `X-Qsql-Session` holding `BEGIN ... COMMIT`. Check `db.in_transaction` and that a
   later write works: only a transaction the caller opened may stay open, and the message
   must say what became of it.
+- ORDER BY along a key: on a table with an index on `created`, `EXPLAIN SELECT ... WHERE
+  created BETWEEN ? AND ? ORDER BY created LIMIT 50` must say `the rows come in the order
+  asked for: 50 read, nothing to sort` and have no `sort:` step; `ORDER BY created DESC`
+  adds `from the last entry down`; `LIMIT 20 OFFSET 1000` says `1000 passed over, 20
+  read`; `ORDER BY id DESC LIMIT 3` without a condition says `read in the order of the
+  primary key`; an order no key holds says `sort: the first 10 of N row(s) kept`. The
+  rows must be the ones the same query gives after `DROP INDEX`, in the same order: rows
+  equal in every ORDER BY value come by primary key, the greater first when the last key
+  is DESC. Check it with uncommitted changes in a transaction and over the server too (the
+  steps of EXPLAIN are the rows of the result there). A build without this (0.13.0) gives
+  the same rows for a query whose ORDER BY tells every row apart, and takes time in
+  proportion to the rows that pass: `harness/scripts/order_compare.py` shows both (a range
+  of an index with LIMIT 50: 0.04 ms against 1.5 ms; the latest 20 rows of 200,000 by
+  primary key: 0.011 ms against 72 ms; every row sorted by a column without an index:
+  170 ms against 240), and `qsql-at bench relational` its "index range + ORDER BY + LIMIT
+  50" line (some 23,000 a second against 700). A walk along an index that is given up
+  must stay cheap: `WHERE note = ? ORDER BY created DESC LIMIT 5` with no row that passes
+  says `given up after 2624 entries` on that table and takes what the table scan takes
+  (within 3 ms of 0.13.0); with LIMIT 1 it reads 13,056 entries and some 6 ms more.
+  `qsql-at sqlfuzz` against SQLite must stay at no difference.
+  The check that would have found a wrong answer: every ordered query compared with rows
+  kept and sorted outside the database (random conditions, keys, directions, NULL
+  placements, LIMIT and OFFSET; a table with a key, one without, one with a key of two
+  columns), with the rows in pages, in a transaction's uncommitted changes, after
+  ROLLBACK, committed over the pages, after the file is opened again (the server: killed
+  and started), after a checkpoint, with the indexes dropped (the same answers as with
+  them), under a `memory_budget` of 3 MB, and from four threads while a fifth writes.
+  0.13.0 fails it on rows equal in every key, and on nothing once the key is spelled out
+  in every ORDER BY; a file goes back and forth between the two builds with the same
+  answers. The price to watch is a lookup of one row by primary key: `SELECT amount FROM
+  o WHERE id = ?` measured 2% lower than 0.13.0 over ten alternating runs (146,700 against
+  149,900 a second through Python), which `bench relational` cannot show.
 - `docs/check_examples.py` runs every example of the documentation; for docs/server.md it
   starts `engine/target/release/qsql-server` unless `QSQL_SERVER_EXE` names another: set it
   to the build under test, or the examples run against whatever was built there last.

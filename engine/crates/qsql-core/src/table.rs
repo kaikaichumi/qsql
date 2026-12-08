@@ -18,7 +18,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::btree_map::Range;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -196,14 +195,17 @@ fn beyond(hi: Bound<&[u8]>, key: &[u8]) -> bool {
     }
 }
 
-/// Walk `base` in key order with the changes of `over` laid on top: an entry of `over`
-/// replaces the base entry with the same key, a None hides it.
-fn merge_scan(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: Range<'_, Vec<u8>, Option<Vec<u8>>>, f: &mut Emit<'_>) -> Result<()> {
+/// Walk `base` in key order (from the last key down when `rev`: `base` and `over` then come
+/// in that order) with the changes of `over` laid on top: an entry of `over` replaces the
+/// base entry with the same key, a None hides it.
+fn merge_scan<'o>(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: impl Iterator<Item = (&'o Vec<u8>, &'o Option<Vec<u8>>)>, rev: bool, f: &mut Emit<'_>) -> Result<()> {
     let mut over = over.peekable();
     let mut stopped = false;
     base(&mut |k, r| {
         while let Some((ok, ov)) = over.peek() {
-            match ok.as_slice().cmp(k) {
+            // where the change lies from the base entry, in the direction walked
+            let side = if rev { k.cmp(ok.as_slice()) } else { ok.as_slice().cmp(k) };
+            match side {
                 Ordering::Less => {
                     if let Some(v) = ov {
                         if !f(ok, RowRef::Full(v))? {
@@ -293,8 +295,14 @@ impl DiskMap {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.with(key, |row| Ok(row.full()?.into_owned()))
+    }
+
+    /// Call `f` with the entry of `key`, if there is one, as a scan would give it: nothing
+    /// is copied, and of a long row only the head is read until `f` asks for the rest.
+    pub fn with<T>(&self, key: &[u8], f: impl FnOnce(RowRef<'_>) -> Result<T>) -> Result<Option<T>> {
         if let Some(v) = self.delta.get(key) {
-            return Ok(v.clone());
+            return v.as_ref().map(|v| f(RowRef::Full(v))).transpose();
         }
         if self.leaves.is_empty() {
             return Ok(None);
@@ -305,10 +313,11 @@ impl DiskMap {
         if i < count(&page) {
             let e = entry(&page, i);
             if e.key == key {
-                return Ok(Some(match e.blob {
-                    Some(b) => self.store.read_blob(b)?,
-                    None => e.head.to_vec(),
-                }));
+                let row = match e.blob {
+                    Some(blob) => RowRef::Split { head: e.head, blob, store: &self.store },
+                    None => RowRef::Full(e.head),
+                };
+                return f(row).map(Some);
             }
         }
         Ok(None)
@@ -370,12 +379,61 @@ impl DiskMap {
         Ok(())
     }
 
+    /// The leaves from the last key of the range down.
+    fn scan_leaves_rev(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, f: &mut Emit<'_>) -> Result<()> {
+        if self.leaves.is_empty() {
+            return Ok(());
+        }
+        let start = match hi {
+            Bound::Unbounded => self.leaves.len() - 1,
+            Bound::Included(k) | Bound::Excluded(k) => self.leaf_of(k),
+        };
+        for li in (0..=start).rev() {
+            let leaf = &self.leaves[li];
+            let page = self.pages.page(leaf.page as usize)?;
+            let n = count(&page);
+            // in the leaf that holds the upper bound: from the first entry not below it down
+            let mut i = match hi {
+                Bound::Included(k) | Bound::Excluded(k) if li == start => (lower_bound(&page, k) + 1).min(n),
+                _ => n,
+            };
+            while i > 0 {
+                i -= 1;
+                let e = entry(&page, i);
+                if beyond(hi, e.key) {
+                    continue;
+                }
+                if below(lo, e.key) {
+                    return Ok(());
+                }
+                let row = match e.blob {
+                    Some(blob) => RowRef::Split { head: e.head, blob, store: &self.store },
+                    None => RowRef::Full(e.head),
+                };
+                if !f(e.key, row)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Call `f` with every entry in the range, in key order, until it returns false.
     pub fn scan(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, f: &mut Emit<'_>) -> Result<()> {
+        self.scan_dir(lo, hi, false, f)
+    }
+
+    /// `scan`, from the last key of the range down when `rev`.
+    pub fn scan_dir(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, rev: bool, f: &mut Emit<'_>) -> Result<()> {
         if !range_ok(lo, hi) {
             return Ok(());
         }
-        merge_scan(|g| self.scan_leaves(lo, hi, g), self.delta.range::<[u8], _>((lo, hi)), f)
+        let over = self.delta.range::<[u8], _>((lo, hi));
+        if rev {
+            merge_scan(|g| self.scan_leaves_rev(lo, hi, g), over.rev(), true, f)
+        } else {
+            merge_scan(|g| self.scan_leaves(lo, hi, g), over, false, f)
+        }
     }
 
     /// Write the delta into the leaves through the checkpoint.
@@ -1425,45 +1483,63 @@ impl<'a> View<'a> {
     }
 
     pub fn get(&self, table: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.with(table, key, |row| Ok(row.full()?.into_owned()))
+    }
+
+    /// Call `f` with the row of `key`, if there is one, as a scan would give it.
+    pub fn with<T>(&self, table: u32, key: &[u8], f: impl FnOnce(RowRef<'_>) -> Result<T>) -> Result<Option<T>> {
         if let Some(v) = self.over(table).and_then(|t| t.rows.get(key)) {
-            return Ok(v.clone());
+            return v.as_ref().map(|v| f(RowRef::Full(v))).transpose();
         }
         match self.base.data.get(&table) {
-            Some(d) => d.rows.get(key),
+            Some(d) => d.rows.with(key, f),
             None => Ok(None),
         }
     }
 
     /// Every row of the table in the key range, in key order, until `f` returns false.
     pub fn scan(&self, table: u32, lo: Bound<&[u8]>, hi: Bound<&[u8]>, f: &mut Emit<'_>) -> Result<()> {
+        self.scan_dir(table, lo, hi, false, f)
+    }
+
+    /// `scan`, from the last key of the range down when `rev`.
+    pub fn scan_dir(&self, table: u32, lo: Bound<&[u8]>, hi: Bound<&[u8]>, rev: bool, f: &mut Emit<'_>) -> Result<()> {
         if !range_ok(lo, hi) {
             return Ok(());
         }
-        let over = self.over(table).map_or(&EMPTY, |t| &t.rows);
-        merge_scan(
-            |g| match self.base.data.get(&table) {
-                Some(d) => d.rows.scan(lo, hi, g),
-                None => Ok(()),
-            },
-            over.range::<[u8], _>((lo, hi)),
-            f,
-        )
+        let over = self.over(table).map_or(&EMPTY, |t| &t.rows).range::<[u8], _>((lo, hi));
+        let base = |g: &mut Emit<'_>| match self.base.data.get(&table) {
+            Some(d) => d.rows.scan_dir(lo, hi, rev, g),
+            None => Ok(()),
+        };
+        if rev {
+            merge_scan(base, over.rev(), true, f)
+        } else {
+            merge_scan(base, over, false, f)
+        }
     }
 
     /// Every entry of the index in the key range (indexed values, then the primary key).
     pub fn index_scan(&self, table: u32, index: u32, lo: Bound<&[u8]>, hi: Bound<&[u8]>, f: &mut dyn FnMut(&[u8]) -> Result<bool>) -> Result<()> {
+        self.index_scan_dir(table, index, lo, hi, false, f)
+    }
+
+    /// `index_scan`, from the last entry of the range down when `rev`.
+    pub fn index_scan_dir(&self, table: u32, index: u32, lo: Bound<&[u8]>, hi: Bound<&[u8]>, rev: bool, f: &mut dyn FnMut(&[u8]) -> Result<bool>) -> Result<()> {
         if !range_ok(lo, hi) {
             return Ok(());
         }
-        let over = self.over(table).and_then(|t| t.indexes.get(&index)).unwrap_or(&EMPTY);
-        merge_scan(
-            |g| match self.base.data.get(&table).and_then(|d| d.indexes.get(&index)) {
-                Some(m) => m.scan(lo, hi, g),
-                None => Ok(()),
-            },
-            over.range::<[u8], _>((lo, hi)),
-            &mut |k, _| f(k),
-        )
+        let over = self.over(table).and_then(|t| t.indexes.get(&index)).unwrap_or(&EMPTY).range::<[u8], _>((lo, hi));
+        let base = |g: &mut Emit<'_>| match self.base.data.get(&table).and_then(|d| d.indexes.get(&index)) {
+            Some(m) => m.scan_dir(lo, hi, rev, g),
+            None => Ok(()),
+        };
+        let mut each = |k: &[u8], _: RowRef<'_>| f(k);
+        if rev {
+            merge_scan(base, over.rev(), true, &mut each)
+        } else {
+            merge_scan(base, over, false, &mut each)
+        }
     }
 
     /// Rows in the table (exact: the committed count plus the transaction's own changes).
@@ -1490,13 +1566,32 @@ mod tests {
         *x
     }
 
+    /// The range read forwards; read backwards it must be the same entries in reverse.
     fn all(m: &DiskMap, lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let mut out = Vec::new();
-        m.scan(lo, hi, &mut |k, r| {
-            out.push((k.to_vec(), r.full()?.into_owned()));
-            Ok(true)
-        })
-        .unwrap();
+        let read = |rev: bool| {
+            let mut out = Vec::new();
+            m.scan_dir(lo, hi, rev, &mut |k, r| {
+                out.push((k.to_vec(), r.full()?.into_owned()));
+                Ok(true)
+            })
+            .unwrap();
+            out
+        };
+        let out = read(false);
+        let mut back = read(true);
+        back.reverse();
+        assert_eq!(back, out, "read backwards");
+        // a scan that is told to stop gets nothing more
+        for rev in [false, true] {
+            let mut seen = 0;
+            m.scan_dir(lo, hi, rev, &mut |k, _| {
+                seen += 1;
+                assert_eq!(k, if rev { &out[out.len() - seen].0[..] } else { &out[seen - 1].0[..] });
+                Ok(seen < 3)
+            })
+            .unwrap();
+            assert_eq!(seen, out.len().min(3));
+        }
         out
     }
 
@@ -1537,6 +1632,17 @@ mod tests {
                 // reads see the delta before the checkpoint
                 let expect: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 assert_eq!(all(&m, Bound::Unbounded, Bound::Unbounded), expect, "round {round} before the checkpoint");
+                // single keys too: every one that was changed or deleted since the last
+                // checkpoint, and others
+                let mut y = x;
+                let probes: Vec<Vec<u8>> = m.delta.keys().cloned().chain((0..200).map(|_| format!("k{:06}", rand(&mut y) % 20_000).into_bytes())).collect();
+                for key in &probes {
+                    assert_eq!(m.get(key).unwrap(), model.get(key).cloned(), "round {round} before the checkpoint");
+                    // in place, a long row shows its head until the rest is asked for
+                    let head = m.with(key, |r| Ok(r.head().to_vec())).unwrap();
+                    assert_eq!(head.is_some(), model.contains_key(key), "round {round} before the checkpoint");
+                    assert!(head.is_none_or(|h| model[key].starts_with(&h)));
+                }
                 let mut cp = store.checkpoint();
                 m.flush(&mut cp).unwrap();
                 seq += 1;
@@ -1548,6 +1654,9 @@ mod tests {
                 for _ in 0..200 {
                     let key = format!("k{:06}", rand(&mut x) % 20_000).into_bytes();
                     assert_eq!(m.get(&key).unwrap(), model.get(&key).cloned());
+                    let head = m.with(&key, |r| Ok(r.head().to_vec())).unwrap();
+                    assert_eq!(head.is_some(), model.contains_key(&key));
+                    assert!(head.is_none_or(|h| model[&key].starts_with(&h)));
                     let hi = format!("k{:06}", rand(&mut x) % 20_000).into_bytes();
                     let (a, b) = if rand(&mut x) % 2 == 0 { (Bound::Included(&key[..]), Bound::Excluded(&hi[..])) } else { (Bound::Excluded(&key[..]), Bound::Included(&hi[..])) };
                     let got = all(&m, a, b);
