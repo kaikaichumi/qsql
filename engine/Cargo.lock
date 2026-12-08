@@ -629,6 +629,7 @@ version = "0.13.0"
 dependencies = [
  "qsql-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

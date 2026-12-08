@@ -143,7 +143,7 @@ print(db.execute("SELECT count(*) FROM items").scalar(), db.in_transaction)
 4 False
 ```
 
-也可以自己呼叫 `db.begin()`、`db.commit()`、`db.rollback()`。沒有交易時 `commit()` 與 `rollback()` 什麼都不做。
+也可以自己呼叫 `db.begin()`、`db.commit()`、`db.rollback()`。沒有交易時 `commit()` 與 `rollback()` 什麼都不做。自己 `begin()` 的交易要自己結束：中途丟出例外而沒有 `rollback()` 的話，交易會一直開著，別的執行緒的寫入會等到逾時。`with db.transaction()` 不會有這個問題，建議優先使用。
 
 提交可能失敗（例如同步的 embedding 模型連不上）。這時什麼都不會寫入：
 
@@ -153,6 +153,7 @@ print(db.execute("SELECT count(*) FROM items").scalar(), db.in_transaction)
 **一個連線可以給多個執行緒用，多個連線也可以連到同一個檔案。** 規則是：
 
 - 交易屬於開啟它的那個執行緒。
+- 執行緒結束時交易還開著的話，這筆交易會被取消（沒有提交的內容不會寫入），其他執行緒可以繼續寫入。還活著的執行緒不算，例如執行緒池裡等下一件工作的執行緒：它的交易會一直開著。
 - 別的執行緒的**寫入**會等它結束（最多 `busy_timeout` 秒，逾時丟 `BusyError`），絕不會混進別人的交易。
 - 有好幾個執行緒在等的時候，依開始等的先後輪到；一個不停寫入的執行緒不會讓其他執行緒一直等。
 - 別的執行緒的**查詢**不必等，讀到的是已提交的資料。

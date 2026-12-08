@@ -213,6 +213,136 @@ fn a_thread_that_writes_without_a_pause_does_not_overtake_the_threads_that_wait(
     db.check().unwrap();
 }
 
+/// A thread that ends inside its transaction is no longer there to end it, so the transaction
+/// is taken back and the other threads write on. It used to stay open until the process
+/// ended: every write of another thread waited for the busy timeout and failed.
+#[test]
+fn a_transaction_whose_thread_has_ended_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.qsql");
+    // a busy timeout no part of this test may come near
+    let db = create(&path, Some(Duration::from_secs(60)));
+    db.sql("INSERT INTO t VALUES (1, 'kept', '已經提交的一列')", &[]).unwrap();
+    let ids = |db: &Database| -> Vec<i64> {
+        db.sql("SELECT id FROM t ORDER BY id", &[]).unwrap().pop().unwrap().rows.into_iter().map(|r| if let Value::Int(n) = r[0] { n } else { panic!("{r:?}") }).collect()
+    };
+    let leave_open = |id: i64, panic: bool| {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.sql("BEGIN", &[]).unwrap();
+            db.sql("INSERT INTO t VALUES ($1, 'gone', '執行緒結束時還沒提交')", &[Value::Int(id)]).unwrap();
+            assert!(db.in_transaction());
+            if panic {
+                panic!("the thread fails inside its transaction (expected by the test)");
+            }
+        })
+        .join()
+    };
+
+    // a writer that comes after the thread has ended: nothing to wait for
+    leave_open(2, false).unwrap();
+    assert!(!db.in_transaction(), "the transaction was never this thread's");
+    let t = Instant::now();
+    db.sql("INSERT INTO t VALUES (3, 'kept', '執行緒結束之後才來的寫入')", &[]).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(ids(&db), vec![1, 3], "what the thread had not committed is not there");
+
+    // the same when the thread ends by a panic, and for a transaction of several statements
+    assert!(leave_open(4, true).is_err());
+    db.sql("BEGIN", &[]).unwrap();
+    db.sql("INSERT INTO t VALUES (5, 'kept', '下一筆交易')", &[]).unwrap();
+    db.sql("COMMIT", &[]).unwrap();
+    assert_eq!(ids(&db), vec![1, 3, 5]);
+
+    // writers that already wait when the thread ends: they go on, in the order they came.
+    // Each writes how many of them had written before it.
+    let (holding, held) = mpsc::channel::<()>();
+    let (let_go, end) = mpsc::channel::<()>();
+    let holder = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.sql("BEGIN", &[]).unwrap();
+            db.sql("INSERT INTO t VALUES (6, 'gone', '有人在等的時候結束')", &[]).unwrap();
+            holding.send(()).unwrap();
+            end.recv().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    const WAITERS: i64 = 4;
+    let waiters: Vec<_> = (0..WAITERS)
+        .map(|w| {
+            let db = db.clone();
+            let h = std::thread::spawn(move || {
+                let t = Instant::now();
+                db.sql("BEGIN", &[]).unwrap();
+                let before = count(&db, "SELECT count(*) FROM t WHERE who = 'waiter'");
+                db.sql("INSERT INTO t VALUES ($1, 'waiter', $2)", &[Value::Int(100 + w), Value::Text(format!("第 {before} 個"))]).unwrap();
+                db.sql("COMMIT", &[]).unwrap();
+                t.elapsed()
+            });
+            // so that they begin to wait in this order
+            std::thread::sleep(Duration::from_millis(60));
+            h
+        })
+        .collect();
+    assert!(waiters.iter().all(|w| !w.is_finished()), "the transaction is held: they wait");
+    let_go.send(()).unwrap();
+    holder.join().unwrap();
+    for w in waiters {
+        let waited = w.join().unwrap();
+        assert!(waited < Duration::from_secs(30), "{waited:?}");
+    }
+    let order: Vec<(i64, String)> = db
+        .sql("SELECT id, body FROM t WHERE who = 'waiter' ORDER BY id", &[])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (Value::Int(n), Value::Text(b)) => (*n, b.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(order, (0..WAITERS).map(|w| (100 + w, format!("第 {w} 個"))).collect::<Vec<_>>());
+    assert_eq!(ids(&db), vec![1, 3, 5, 100, 101, 102, 103]);
+
+    // a thread that lives keeps its transaction, however long it does nothing
+    let (holding, held) = mpsc::channel::<()>();
+    let (let_go, end) = mpsc::channel::<()>();
+    let idle = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.sql("BEGIN", &[]).unwrap();
+            db.sql("INSERT INTO t VALUES (7, 'kept', '活著的執行緒的交易')", &[]).unwrap();
+            holding.send(()).unwrap();
+            end.recv().unwrap();
+            db.sql("COMMIT", &[]).unwrap();
+        })
+    };
+    held.recv().unwrap();
+    let late = {
+        let db = db.clone();
+        std::thread::spawn(move || db.sql("INSERT INTO t VALUES (8, 'kept', '等活著的執行緒')", &[]).map(|_| ()).map_err(|e| e.to_string()))
+    };
+    // several looks for a thread that has ended
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!late.is_finished(), "the transaction of a living thread was taken from it");
+    let_go.send(()).unwrap();
+    idle.join().unwrap();
+    assert_eq!(late.join().unwrap(), Ok(()));
+    assert_eq!(ids(&db), vec![1, 3, 5, 7, 8, 100, 101, 102, 103]);
+
+    // the index holds what the table holds, now and after the file is opened again
+    let found = |db: &Database| db.sql("SELECT count(*) FROM (SELECT id FROM retrieve(ri, text => '執行緒') LIMIT 1000) x", &[]).unwrap().pop().unwrap().rows[0][0].clone();
+    assert_eq!(found(&db), Value::Int(3), "rows 3, 7 and 8 name a thread; those never committed are not found");
+    db.check().unwrap();
+    drop(db);
+    let db = Database::open_with(&path, Options { manual_embedding: true, ..Options::default() }).unwrap();
+    assert_eq!(ids(&db), vec![1, 3, 5, 7, 8, 100, 101, 102, 103]);
+    assert_eq!(found(&db), Value::Int(3));
+}
+
 /// A host with sessions of its own (the server) serves one session from several threads: it
 /// names the owner itself.
 #[test]

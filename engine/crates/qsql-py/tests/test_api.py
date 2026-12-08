@@ -4,6 +4,7 @@ that belong to their thread, the exceptions, one opener per file.
     pytest engine/crates/qsql-py/tests        # with the wheel installed
 """
 
+import concurrent.futures
 import json
 import subprocess
 import sys
@@ -320,6 +321,39 @@ def test_a_statement_waits_for_another_threads_transaction_and_gives_up(tmp_path
     assert seen["reads"] == 0 and seen["error"].startswith("the database is busy")
     db.commit()
     assert db.execute("SELECT id FROM t").rows == [(1,)]
+    db.close()
+
+
+def test_a_thread_that_ends_inside_its_transaction_does_not_keep_the_others_out(tmp_path):
+    # A transaction belongs to the thread that began it, and when that thread has ended nobody
+    # is left who could end the transaction: it is rolled back. It used to stay open, and
+    # every write of another thread failed as busy until the process ended.
+    db = qsql.connect(tmp_path / "gone.qsql", busy_timeout=2.0)
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+    def leaves_it_open(i, fails):
+        try:
+            db.begin()
+            db.execute("INSERT INTO t VALUES (?)", (i,))
+            if fails:
+                raise RuntimeError("something else went wrong before the commit")
+        except RuntimeError:
+            pass
+
+    for i, fails in ((1, False), (2, True)):
+        t = threading.Thread(target=leaves_it_open, args=(i, fails))
+        t.start()
+        t.join()
+        db.execute("INSERT INTO t VALUES (?)", (10 + i,))
+    assert not db.in_transaction
+    assert db.execute("SELECT id FROM t ORDER BY id").rows == [(11,), (12,)]
+    # a thread that is still there keeps its transaction, as before: here one of a pool
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(leaves_it_open, 3, False).result()
+        with pytest.raises(qsql.BusyError):
+            db.execute("INSERT INTO t VALUES (13)")
+        pool.submit(db.commit).result()
+    assert db.execute("SELECT id FROM t ORDER BY id").rows == [(3,), (11,), (12,)]
     db.close()
 
 

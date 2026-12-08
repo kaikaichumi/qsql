@@ -6,6 +6,9 @@
 //! ```text
 //! qsql-server --data-dir DIR [--host 127.0.0.1] [--port 7433] [--memory-budget BYTES]
 //!             [--log-retain BYTES] [--checkpoint-bytes BYTES]
+//!             [--session-timeout SECONDS]    a session that has sent nothing for this long
+//!                                            (60) loses its open transaction when another
+//!                                            session writes; 0: never
 //!             [--embedder NAME,DIM,URL]...   an embedding model served over http or https
 //!                                            in the OpenAI shape, for EMBED WITH 'NAME'.
 //!                                            NAME=MODEL asks the endpoint for MODEL. From
@@ -30,15 +33,16 @@
 //! POST /powercut      {"seed", "rounds", "crashes"}  -> the power-loss simulation's report
 //! ```
 //!
-//! Errors come back as {"error": "..."} with 400 (bad input), 404, 409 (another session holds
-//! the write transaction, or the database exists) or 500.
+//! Errors come back as {"error": "..."} with 400 (bad input, or the session's transaction was
+//! rolled back while it was away), 404, 409 (another session holds the write transaction, or
+//! the database exists) or 500.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qsql_core::{AttrType, Database, Embedder, Error, HttpEmbedder, HttpOptions, Options, Schema, StatsScope, Trust};
 use serde_json::{json, Value};
@@ -47,12 +51,45 @@ struct Slot {
     db: Arc<Database>,
     /// The session holding the open write transaction, if any.
     owner: Option<String>,
+    /// When that session's last request was answered.
+    seen: Instant,
+    /// Sessions whose transaction was rolled back while they were away, and how long they had
+    /// sent nothing by then (`Server::session_timeout`): each is told at its next request.
+    taken_back: VecDeque<(String, Duration)>,
 }
+
+impl Slot {
+    fn new(db: Arc<Database>) -> Self {
+        Slot { db, owner: None, seen: Instant::now(), taken_back: VecDeque::new() }
+    }
+}
+
+/// Sessions that are still to be told that their transaction was rolled back, per database;
+/// beyond that the ones away longest are forgotten (they may never come back).
+const TOLD_LATER: usize = 256;
+
+/// See `Server::session_timeout`.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Server {
     dir: PathBuf,
     options: Options,
     dbs: Mutex<HashMap<String, Arc<Mutex<Slot>>>>,
+    /// A session that holds the write transaction and has sent nothing for this long loses
+    /// it when another session writes: its transaction is rolled back and the other's
+    /// statement runs. A client that fails between BEGIN and COMMIT cannot end its
+    /// transaction and nobody else can; before this, every write to the database was
+    /// answered 409 from then on, until the server was started again. None: never.
+    session_timeout: Option<Duration>,
+}
+
+fn seconds(d: Duration) -> String {
+    let s = d.as_secs_f64();
+    if s < 10.0 {
+        format!("{s:.1} s")
+    } else {
+        format!("{s:.0} s")
+    }
 }
 
 struct Request {
@@ -109,7 +146,7 @@ impl Server {
             return Err(error(404, format!("no database {name}")));
         }
         let db = Database::open_with(&file, self.options.clone()).map_err(|e| error(status_of(&e), e.to_string()))?;
-        let slot = Arc::new(Mutex::new(Slot { db: Arc::new(db), owner: None }));
+        let slot = Arc::new(Mutex::new(Slot::new(Arc::new(db))));
         dbs.insert(name.to_string(), slot.clone());
         Ok(slot)
     }
@@ -147,7 +184,7 @@ impl Server {
         match Database::create_with(&file, schema, self.options.clone()) {
             Ok(db) => {
                 let st = db.status();
-                dbs.insert(name.to_string(), Arc::new(Mutex::new(Slot { db: Arc::new(db), owner: None })));
+                dbs.insert(name.to_string(), Arc::new(Mutex::new(Slot::new(Arc::new(db)))));
                 reply(201, json!({ "ok": true, "database": name, "format": st.format }))
             }
             Err(e) => error(status_of(&e), e.to_string()),
@@ -172,15 +209,44 @@ impl Server {
         let session = req.headers.get("x-qsql-session").cloned();
         // one request at a time per database; the write transaction belongs to one session
         let mut g = slot.lock().unwrap();
+        // A session whose transaction was rolled back while it was away is told so before
+        // anything of it runs: what it sends now was meant for that transaction, and would
+        // otherwise be a statement that commits by itself.
+        if let Some(at) = session.as_ref().and_then(|s| g.taken_back.iter().position(|(gone, _)| gone == s)) {
+            let (_, idle) = g.taken_back.remove(at).expect("found above");
+            return error(
+                400,
+                format!(
+                    "this session's transaction was rolled back: the session had sent nothing for {} when another session wrote (--session-timeout is {}). Nothing of that transaction was written, and this request was not run: begin again",
+                    seconds(idle),
+                    seconds(self.session_timeout.unwrap_or_default())
+                ),
+            );
+        }
         // To the engine a transaction belongs to the thread that began it. Here a session's
         // requests arrive on a thread each, and which session owns the transaction is kept
         // in `owner`: the server is one owner to the engine, whichever thread it runs on.
         qsql_core::acting_as(SERVER, || {
             // other sessions read the committed state; the owner also sees its own uncommitted rows
-            let outsider = g.db.in_transaction() && g.owner.is_some() && g.owner != session;
+            let mut outsider = g.db.in_transaction() && g.owner.is_some() && g.owner != session;
             if outsider {
                 match qsql_core::sql::writes(sql) {
-                    Ok(true) => return error(409, "another session holds the write transaction"),
+                    Ok(true) => {
+                        let idle = g.seen.elapsed();
+                        if !matches!(self.session_timeout, Some(t) if idle >= t) {
+                            return error(409, "another session holds the write transaction");
+                        }
+                        // the session that holds it is taken for gone (`session_timeout`)
+                        let _ = g.db.rollback();
+                        let gone = g.owner.take().unwrap_or_default();
+                        // told once, of the last time
+                        g.taken_back.retain(|(s, _)| *s != gone);
+                        if g.taken_back.len() >= TOLD_LATER {
+                            g.taken_back.pop_front();
+                        }
+                        g.taken_back.push_back((gone, idle));
+                        outsider = false;
+                    }
                     Ok(false) => {}
                     Err(e) => return error(400, e.to_string()),
                 }
@@ -206,6 +272,9 @@ impl Server {
             }
             // the session that opened the transaction owns it until it ends
             g.owner = if g.db.in_transaction() { g.owner.clone().or(session).or(Some("anonymous".into())) } else { None };
+            if !outsider {
+                g.seen = Instant::now();
+            }
             match result {
                 Ok(rows) => reply(200, json!({ "results": rows })),
                 Err(e) => error(status_of(&e), e.to_string()),
@@ -464,6 +533,7 @@ fn main() {
     let mut replica_of: Option<String> = None;
     let mut db_name: Option<String> = None;
     let mut pull_ms = 500u64;
+    let mut session_timeout = Some(SESSION_TIMEOUT);
     let mut options = Options::default();
     let mut i = 0;
     while i < args.len() {
@@ -481,6 +551,17 @@ fn main() {
             "--replica-of" => replica_of = Some(next(&mut i).trim_end_matches('/').to_string()),
             "--db" => db_name = Some(next(&mut i)),
             "--pull-ms" => pull_ms = next(&mut i).parse().expect("--pull-ms"),
+            "--session-timeout" => {
+                let given = next(&mut i);
+                session_timeout = match given.trim().parse::<f64>().ok().filter(|t| *t >= 0.0 && t.is_finite()) {
+                    // 0: never
+                    Some(t) => (t > 0.0).then(|| Duration::from_secs_f64(t)),
+                    None => {
+                        eprintln!("--session-timeout {given}: a number of seconds is expected, 0 for never");
+                        std::process::exit(2);
+                    }
+                };
+            }
             "--embedder" => {
                 let spec = next(&mut i);
                 let mut parts = spec.splitn(3, ',');
@@ -553,8 +634,8 @@ fn main() {
             }
         };
         // the replica also serves reads on its port, from the same open database
-        let server = Arc::new(Server { dir: dir.clone(), options, dbs: Mutex::new(HashMap::new()) });
-        server.dbs.lock().unwrap().insert(name.clone(), Arc::new(Mutex::new(Slot { db: db.clone(), owner: None })));
+        let server = Arc::new(Server { dir: dir.clone(), options, dbs: Mutex::new(HashMap::new()), session_timeout });
+        server.dbs.lock().unwrap().insert(name.clone(), Arc::new(Mutex::new(Slot::new(db.clone()))));
         let (h, p) = (host.clone(), port);
         std::thread::spawn(move || {
             if let Err(e) = serve(server, &h, p) {
@@ -563,7 +644,7 @@ fn main() {
         });
         std::process::exit(replicate(db, &name, &primary, pull_ms));
     }
-    let server = Arc::new(Server { dir, options, dbs: Mutex::new(HashMap::new()) });
+    let server = Arc::new(Server { dir, options, dbs: Mutex::new(HashMap::new()), session_timeout });
     if let Err(e) = serve(server, &host, port) {
         eprintln!("serve: {e}");
         std::process::exit(1);

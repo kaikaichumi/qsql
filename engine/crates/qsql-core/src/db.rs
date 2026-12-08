@@ -93,6 +93,9 @@ const QUERY_PAUSE_MAX: Duration = Duration::from_secs(30);
 const CATCH_UP: u64 = 4 * EMBED_BATCH as u64;
 /// Query texts whose vectors are remembered.
 const QUERY_CACHE: usize = 1024;
+/// The background thread waits this long before it looks for more chunks, once it has caught
+/// up with the writers (see `Core::embed_round`).
+const GATHER: Duration = Duration::from_millis(10);
 
 /// Committed log frames as (csn, payload), oldest first.
 pub type LogFrames = Vec<(u64, Vec<u8>)>;
@@ -124,6 +127,9 @@ pub struct Options {
 
 /// See `Options.busy_timeout`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A thread that waits for the write transaction looks this often whether the thread that
+/// holds it has ended (`Txn::abandoned`): a thread that ends wakes nobody.
+const LOOK_FOR_ABANDONED: Duration = Duration::from_millis(50);
 
 static OWNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 32);
 
@@ -132,6 +138,9 @@ thread_local! {
     static THREAD: u64 = OWNERS.fetch_add(1, Atomic::Relaxed);
     /// The owner this thread acts for (`acting_as`).
     static ACTING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Dropped when this thread ends: what a transaction it began looks at to tell that the
+    /// thread is no longer there to end it (`Txn::abandoned`).
+    static ALIVE: Arc<()> = Arc::new(());
 }
 
 /// Who the calling thread is to the write transaction: a transaction belongs to the thread
@@ -219,8 +228,22 @@ fn apply_steps(state: &mut State, steps: &[Step], csn: u64) -> Result<()> {
 pub(crate) struct Txn {
     /// See `me`.
     owner: u64,
+    /// The thread that began it (its `ALIVE`), when the transaction belongs to that thread.
+    /// None for the transaction of a host that names the owner itself (`acting_as`): any of
+    /// its threads may end that one.
+    thread: Option<Weak<()>>,
     ops: Vec<Op>,
     pub(crate) overlay: Overlay,
+}
+
+impl Txn {
+    /// Whether the thread this transaction belongs to has ended without ending it. Nobody is
+    /// left who could commit it or take it back, so it is taken back (`Core::end_abandoned`).
+    /// It used to stay: every write of another thread then waited for the busy timeout and
+    /// failed, until the process ended.
+    fn abandoned(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.strong_count() == 0)
+    }
 }
 
 fn encode<T: Serialize>(v: &T) -> Vec<u8> {
@@ -702,8 +725,19 @@ fn embed_worker(core: Weak<Core>, signal: Signal) {
         }
         loop {
             let Some(core) = core.upgrade() else { return };
-            let step = core.embed_step();
+            let step = core.embed_round();
             drop(core);
+            if signal.0.lock().unwrap().1 {
+                return;
+            }
+            let step = step.map(|(p, caught_up)| {
+                if caught_up {
+                    // what is written meanwhile goes to the model together, in one commit
+                    let (lock, cv) = &*signal;
+                    drop(cv.wait_timeout_while(lock.lock().unwrap(), GATHER, |s| !s.1).unwrap());
+                }
+                p
+            });
             if signal.0.lock().unwrap().1 {
                 return;
             }
@@ -907,8 +941,12 @@ impl Core {
     pub fn apply_log(&self, csn: u64, payload: &[u8]) -> Result<()> {
         self.check_poison()?;
         let _serial = self.commit_lock.lock();
-        if self.txn.lock().unwrap().is_some() {
-            return Err(Error::TransactionActive);
+        {
+            let mut txn = self.txn.lock().unwrap();
+            self.end_abandoned(&mut txn);
+            if txn.is_some() {
+                return Err(Error::TransactionActive);
+            }
         }
         let current = self.state.read().unwrap().csn;
         if csn != current + 1 {
@@ -1112,19 +1150,51 @@ impl Core {
     /// embeds something else in the same round, another chunk or `CANARY`. When it fails for
     /// everything, the chunks keep waiting.
     pub fn embed_step(&self) -> Result<EmbedProgress> {
+        self.embed_round().map(|(p, _)| p)
+    }
+
+    /// `embed_step`, and whether it caught up with the writers: it embedded something, less
+    /// than a batch for every index, and nothing else is under way.
+    ///
+    /// The background thread then waits `GATHER` before its next step. Without that, beside
+    /// writers that do not pause and with a model that answers within a millisecond it took
+    /// the one or two chunks written since its last step, some 600 times a second: a call to
+    /// the model and a commit each, and every one of those commits is a turn the writers
+    /// wait for (`FairLock`; eight clients of the server wrote 7% fewer rows than when the
+    /// background thread was simply overtaken). A model that takes 20 ms sets that pace by
+    /// itself.
+    ///
+    /// Not while a generation is being built or waits for its switch: a switch embeds what
+    /// is left itself only when that is little (`CATCH_UP`), so there the thread stays as
+    /// close behind the writers as it can.
+    fn embed_round(&self) -> Result<(EmbedProgress, bool)> {
         self.check_poison()?;
         let mut out = EmbedProgress::default();
         if self.read_only {
-            return Ok(out);
+            return Ok((out, false));
         }
         out.filled = self.fill_step()?;
-        let defs: Vec<Arc<RetrievalDef>> = self.state.read().unwrap().tables.catalog.retrievals.values().filter(|d| matches!(d.vectors, VectorSource::Model { .. })).cloned().collect();
+        let (defs, newer): (Vec<Arc<RetrievalDef>>, bool) = {
+            let st = self.state.read().unwrap();
+            let cat = &st.tables.catalog;
+            // a generation after the serving one of its index
+            let newer = cat.generations.values().any(|g| {
+                let serving = g.members.iter().find(|m| m.id == g.serving).map_or(0, |m| m.number);
+                g.members.iter().any(|m| m.number > serving)
+            });
+            (cat.retrievals.values().filter(|d| matches!(d.vectors, VectorSource::Model { .. })).cloned().collect(), newer)
+        };
         let mut active = Vec::new();
+        // every index got less than a batch: none has more waiting
+        let mut partial = true;
         for def in defs {
+            let before = out.embedded + out.failed;
             if self.embed_batch(&def, &mut out)? {
                 active.push(def.id);
             }
+            partial &= out.embedded + out.failed - before < EMBED_BATCH;
         }
+        let caught_up = partial && !newer && out.filled == 0 && !out.outage && out.embedded + out.failed > 0;
         let st = self.state.read().unwrap();
         for id in active {
             if let Ok(sp) = st.space(id) {
@@ -1132,7 +1202,7 @@ impl Core {
                 out.waiting += without - failed;
             }
         }
-        Ok(out)
+        Ok((out, caught_up))
     }
 
     /// Claim retrieval index `id` for embedding, after the thread that holds it (if any) has
@@ -1556,12 +1626,24 @@ impl Core {
 
     // ---- writes ----
 
+    /// Take back the transaction if the thread it belongs to has ended (`Txn::abandoned`), and
+    /// tell the threads that wait for it.
+    fn end_abandoned(&self, txn: &mut Option<Txn>) {
+        if txn.as_ref().is_some_and(Txn::abandoned) {
+            *txn = None;
+            self.txn_over.notify_all();
+        }
+    }
+
     pub fn begin(&self) -> Result<()> {
         self.check_poison()?;
         if self.read_only {
             return Err(Error::Invalid("this database is a read-only replica; commits arrive from its primary".into()));
         }
         let owner = me();
+        // a transaction of this thread ends with the thread (one that is ending already has
+        // ended); a host's own owner is not a thread
+        let thread = ACTING.with(|a| a.get()).is_none().then(|| ALIVE.try_with(Arc::downgrade).unwrap_or_default());
         // one writer at a time, in the order they asked: wait for the transactions of the
         // threads before this one to end
         let deadline = Instant::now() + self.busy_timeout;
@@ -1571,6 +1653,7 @@ impl Core {
             // a commit under way is applied before the next transaction looks at the catalog
             let serial = self.commit_lock.lock();
             let mut txn = self.txn.lock().unwrap();
+            self.end_abandoned(&mut txn);
             let mut line = self.txn_line.lock().unwrap();
             let first = match place {
                 Some(p) => line.1.front() == Some(&p),
@@ -1591,7 +1674,7 @@ impl Core {
                     }
                     drop(line);
                     let catalog = self.state.read().unwrap().tables.catalog.clone();
-                    *txn = Some(Txn { owner, ops: Vec::new(), overlay: Overlay::new(catalog) });
+                    *txn = Some(Txn { owner, thread, ops: Vec::new(), overlay: Overlay::new(catalog) });
                     return Ok(());
                 }
                 Some(t) if t.owner == owner => {
@@ -1614,7 +1697,19 @@ impl Core {
                     drop(line);
                     // the holder needs the commit lock to finish
                     drop(serial);
-                    drop(self.txn_over.wait_timeout(txn, left).unwrap());
+                    // Woken when the transaction ends, or to look whether the thread holding
+                    // it has: while that one lives and time is left there is nothing to do,
+                    // and the commit lock is not asked for.
+                    let mut txn = txn;
+                    loop {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        let (t, waited) = self.txn_over.wait_timeout(txn, left.min(LOOK_FOR_ABANDONED)).unwrap();
+                        txn = t;
+                        let held = txn.as_ref().is_some_and(|t| !t.abandoned());
+                        if !(waited.timed_out() && held && left > LOOK_FOR_ABANDONED) {
+                            break;
+                        }
+                    }
                 }
             }
         }

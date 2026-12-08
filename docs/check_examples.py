@@ -125,7 +125,7 @@ def run_file(path: Path, model_url: str, update: bool = False) -> str:
     try:
         if exe is not None:
             port = free_port()
-            command = [str(exe), "--data-dir", "server-data", "--port", str(port), "--embedder", f"local,8,{model_url}/v1/embeddings"]
+            command = [str(exe), "--data-dir", "server-data", "--port", str(port), "--embedder", f"local,8,{model_url}/v1/embeddings", "--session-timeout", "3"]
             server = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             swaps[SERVER] = f"http://127.0.0.1:{port}"
             for _ in range(100):

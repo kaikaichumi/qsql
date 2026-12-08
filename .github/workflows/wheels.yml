@@ -37,7 +37,7 @@ jobs:
           workspaces: engine
       - name: cargo test
         working-directory: engine
-        run: cargo test --release -p qsql-core
+        run: cargo test --release -p qsql-core -p qsql-server
       - name: build without TLS
         working-directory: engine
         run: cargo build --release -p qsql-core --no-default-features

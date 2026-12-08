@@ -26,6 +26,7 @@ qsql-server --data-dir data --port 7433
 | `--memory-budget 位元組` | 不限 | 每個資料庫的記憶體預算 |
 | `--checkpoint-bytes 位元組` | 64 MiB | 日誌累積多少就自動 checkpoint |
 | `--log-retain 位元組` | 0 | checkpoint 之後替副本保留多少日誌；有副本時一定要設 |
+| `--session-timeout 秒數` | 60 | 開著交易的 session 超過這麼久沒有送出請求，就視為已經消失：別的 session 要寫入時，它的交易會被取消。0 表示永遠不取消（見 [session 與交易](#session-與交易)） |
 | `--embedder 名稱,維度,網址` | | 註冊一個 HTTP embedding 端點，可以重複。`名稱=模型` 表示索引用「名稱」、送給端點的模型名稱是「模型」 |
 
 和 embedding 端點有關的環境變數：`QSQL_EMBEDDER_KEY`（以 Bearer 送出的金鑰）、`QSQL_EMBEDDER_CA`（`system`、`bundled` 或 PEM 檔的路徑）、`QSQL_EMBEDDER_TIMEOUT`（一次呼叫的秒數，預設 120）、`QSQL_EMBEDDER_QUERY_TIMEOUT`（查詢的問句那一次的秒數，預設 10）、`HTTPS_PROXY`／`NO_PROXY`。意思和 [embedding 模型](embedding.md)相同。
@@ -110,7 +111,7 @@ print(status, answer["results"][0]["rows"], answer["results"][0]["eligible"])
 
 | 狀態碼 | 意思 |
 |---|---|
-| 400 | 敘述或輸入有問題 |
+| 400 | 敘述或輸入有問題；或這個 session 的交易因為太久沒有請求，已經被取消 |
 | 404 | 沒有這個資料庫或路徑 |
 | 409 | 另一個 session 佔著寫入交易，或資料庫已存在 |
 | 500 | 檔案讀寫失敗 |
@@ -161,8 +162,38 @@ print(call("POST", "/db/kb/sql", {"sql": "SELECT count(*) FROM notes"})[1]["resu
 [[3]]
 ```
 
-- 帶標頭的 session 開了交易之後，如果沒有 `COMMIT` 或 `ROLLBACK` 就消失，交易會一直佔著；server 不會自己逾時。請確保用戶端在錯誤時送出 `ROLLBACK`。
 - 每個資料庫一次處理一個請求；不同的資料庫可以同時處理。
+
+### 開了交易就消失的 session
+
+用戶端在 `BEGIN` 之後、`COMMIT` 之前當掉，它的交易沒有人能結束。server 的處理方式：開著交易的 session 超過 `--session-timeout` 秒（預設 60）沒有送出任何請求，而別的 session 這時要寫入，就取消那筆交易，讓寫入進行。沒有人要寫入時，交易會一直留著。（這份文件的範例執行時，server 以 `--session-timeout 3` 啟動。）
+
+```python
+import time
+
+print(call("POST", "/db/kb/sql", {"sql": "BEGIN; INSERT INTO notes VALUES (5, '資訊', '沒有人會提交的一列')"}, session="s3")[0])
+time.sleep(3.5)                                # s3 的用戶端當掉了，沒有再送出請求
+
+# 超過逾時之後，別的 session 的寫入不再得到 409
+print(call("POST", "/db/kb/sql", {"sql": "INSERT INTO notes VALUES (6, '資訊', '別的 session 的寫入')"}, session="s2")[0])
+
+# s3 如果回來，第一個請求會被告知交易已經取消，這個請求不會執行
+status, answer = call("POST", "/db/kb/sql", {"sql": "INSERT INTO notes VALUES (7, '資訊', '以為還在交易裡'); COMMIT"}, session="s3")
+print(status, answer["error"].split(":")[0])
+print(call("POST", "/db/kb/sql", {"sql": "SELECT id FROM notes ORDER BY id"})[1]["results"][0]["rows"])
+```
+
+```output
+200
+200
+400 this session's transaction was rolled back
+[[1], [2], [3], [6]]
+```
+
+- 被取消的交易什麼都不會寫入。原本的 session 只會被告知一次，之後可以重新 `BEGIN`。
+- 只有那個 session 自己的請求算數（讀取也算）；別的 session 的請求不會讓它的交易留得更久。
+- 交易中間需要停頓比較久（例如等人操作）時，把 `--session-timeout` 設大，或設成 0 關掉；關掉之後，消失的 session 會一直佔著寫入交易，直到 server 重新啟動。
+- 用戶端在錯誤時仍然應該自己送出 `ROLLBACK`，別人才不必等到逾時。
 
 ## embedding 模型
 
