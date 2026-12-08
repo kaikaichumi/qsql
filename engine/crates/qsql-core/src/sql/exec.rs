@@ -1452,12 +1452,12 @@ impl<'a> Ctx<'a> {
                             // kept is the latest one, or after the worse rows were dropped the
                             // worst of those kept: either way none kept is beyond it in the
                             // leading keys.
-                            if out.rows.len() >= n && (plain || a.full || out.rows.last().is_none_or(|last| out.cmp_keys(last, &kept, a.sorted) != std::cmp::Ordering::Equal)) {
+                            if out.len() >= n && (plain || a.full || out.rows.last().is_none_or(|last| out.cmp_keys(last, &kept, a.sorted) != std::cmp::Ordering::Equal)) {
                                 return Ok(false);
                             }
                         }
                         out.push(kept);
-                        Ok(!(stop.is_some_and(|n| (plain || a.full) && out.rows.len() >= n)))
+                        Ok(!(stop.is_some_and(|n| (plain || a.full) && out.len() >= n)))
                     })?;
                     if gave_up {
                         self.note(|| format!("{}: given up after {read} entries (only {hits} row(s) of {wanted} found): too few rows pass the conditions for this to be the cheaper way", src.name));
@@ -1492,7 +1492,11 @@ impl<'a> Ctx<'a> {
                 None => rows,
             };
             out.keep = top;
-            out.rows.reserve(if top.is_some() { 0 } else { rows.len() });
+            if s.order.is_empty() {
+                out.bare.reserve(rows.len());
+            } else {
+                out.rows.reserve(if top.is_some() { 0 } else { rows.len() });
+            }
             for row in &rows {
                 let kept = out.make(self, row, env, &[])?;
                 out.push(kept);
@@ -2626,10 +2630,10 @@ fn along(def: &TableDef, index: Option<&IndexDef>, cols: &[u32], eq: usize, open
     Along { sorted, full, rev, nulls_apart }
 }
 
-/// A row on its way out of a block: the projected row, after it its ORDER BY values that
-/// are not select items, and what ends a tie: when the row arrived, or where its primary
-/// key lies in `Gather::pks` (the place above the low 16 bits, the length in them). Kept
-/// small: a sort moves these.
+/// A row on its way out of a block that orders its rows: the projected row, after it its
+/// ORDER BY values that are not select items, and what ends a tie: when the row arrived, or
+/// where its primary key lies in `Gather::pks` (the place above the low 16 bits, the length
+/// in them). Kept small: a sort moves these.
 struct Kept {
     row: Row,
     tie: u64,
@@ -2638,7 +2642,12 @@ struct Kept {
 /// The rows of a block as they are projected, and the order they leave in.
 struct Gather<'s> {
     s: &'s PSelect,
+    /// The rows of a block with an ORDER BY.
     rows: Vec<Kept>,
+    /// The rows of a block without one, as they leave: no tie to end, nothing to move, and
+    /// the vector is the result (turning `rows` into one costs a reallocation, which a
+    /// lookup of one row by its key would pay every time).
+    bare: Vec<Row>,
     /// The values of a projected row, and the ORDER BY values that follow them.
     width: usize,
     extra: usize,
@@ -2662,11 +2671,12 @@ struct Gather<'s> {
 impl<'s> Gather<'s> {
     fn new(s: &'s PSelect) -> Self {
         let extra = s.order.iter().filter(|o| matches!(o.key, OrderKey::Expr(_))).count();
-        Gather { s, rows: Vec::new(), width: s.items.len(), extra, seq: 0, taken: 0, by_key: false, tie_desc: false, pks: Vec::new(), keep: None, pruned: false, in_order: false }
+        Gather { s, rows: Vec::new(), bare: Vec::new(), width: s.items.len(), extra, seq: 0, taken: 0, by_key: false, tie_desc: false, pks: Vec::new(), keep: None, pruned: false, in_order: false }
     }
 
     fn restart(&mut self) {
         self.rows.clear();
+        self.bare.clear();
         self.pks.clear();
         self.seq = 0;
         self.taken = 0;
@@ -2734,8 +2744,17 @@ impl<'s> Gather<'s> {
         Ok(Kept { row: out, tie })
     }
 
+    /// Rows held.
+    fn len(&self) -> usize {
+        self.rows.len() + self.bare.len()
+    }
+
     fn push(&mut self, kept: Kept) {
         self.taken += 1;
+        if self.s.order.is_empty() {
+            self.bare.push(kept.row);
+            return;
+        }
         self.rows.push(kept);
         if let Some(n) = self.keep {
             // twice what is wanted, then the better half is kept: a pass over them per `n` rows
@@ -2763,6 +2782,14 @@ impl<'s> Gather<'s> {
     }
 
     fn finish(mut self) -> Vec<Row> {
+        if self.s.order.is_empty() {
+            let mut rows = std::mem::take(&mut self.bare);
+            if self.s.distinct {
+                let mut seen = HashSet::new();
+                rows.retain(|r| seen.insert(r.iter().map(HKey::of).collect::<Vec<_>>()));
+            }
+            return rows;
+        }
         let mut rows = std::mem::take(&mut self.rows);
         if self.s.distinct {
             let mut seen = HashSet::new();

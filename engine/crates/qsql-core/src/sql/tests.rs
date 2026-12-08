@@ -308,6 +308,21 @@ fn queries_join_group_order_and_nest() {
     assert_eq!(names("SELECT coalesce(boss, 0), nullif(dept, 1), typeof(salary), round(salary / 3, 1) FROM emp WHERE id = 2"), ["1 - real 26.7"]);
     assert_eq!(names("SELECT e.name FROM emp e WHERE e.salary = (SELECT max(s.salary) FROM emp s WHERE s.dept = e.dept) ORDER BY 1"), ["ann", "di"]);
     assert_eq!(names("SELECT d.name FROM dept d WHERE (SELECT count(*) FROM emp e WHERE e.dept = d.id) = 0"), ["empty"]);
+    // blocks without an ORDER BY give their rows as they read them (a table: by primary key)
+    assert_eq!(names("SELECT name FROM emp WHERE id = 3"), ["cy"]);
+    assert_eq!(names("SELECT name FROM emp WHERE id = 99"), Vec::<String>::new());
+    assert_eq!(names("SELECT name FROM emp LIMIT 2"), ["ann", "bo"]);
+    assert_eq!(names("SELECT name FROM emp LIMIT 2 OFFSET 3"), ["di", "ed"]);
+    assert_eq!(names("SELECT name FROM emp LIMIT 9 OFFSET 4"), ["ed"]);
+    assert_eq!(names("SELECT name FROM emp LIMIT 0"), Vec::<String>::new());
+    assert_eq!(names("SELECT name FROM emp WHERE salary < 100 LIMIT 2 OFFSET 1"), ["cy", "di"]);
+    assert_eq!(names("SELECT DISTINCT dept FROM emp"), ["1", "2", "-"]);
+    assert_eq!(names("SELECT DISTINCT dept FROM emp LIMIT 2"), ["1", "2"]);
+    assert_eq!(names("SELECT DISTINCT dept FROM emp LIMIT 5 OFFSET 2"), ["-"]);
+    assert_eq!(names("SELECT DISTINCT dept, salary >= 70 FROM emp WHERE dept IS NOT NULL"), ["1 true", "2 false", "2 true"]);
+    assert_eq!(names("SELECT dept, count(*) FROM emp GROUP BY dept"), ["1 2", "2 2", "- 1"]);
+    assert_eq!(names("SELECT DISTINCT d.name FROM emp e JOIN dept d ON d.id = e.dept"), ["eng", "ops"]);
+    assert_eq!(names("SELECT e.name FROM emp e JOIN dept d ON d.id = e.dept LIMIT 1 OFFSET 2"), ["cy"]);
     // a subquery that reaches its table through a key whose bound comes from the outer row
     assert_eq!(names("SELECT name, (SELECT count(*) FROM emp q WHERE q.id < e.id) FROM emp e ORDER BY id"), ["ann 0", "bo 1", "cy 2", "di 3", "ed 4"]);
     assert_eq!(names("SELECT name FROM emp e WHERE (SELECT max(q.id) FROM emp q WHERE q.id = e.boss) >= 3"), ["di"]);

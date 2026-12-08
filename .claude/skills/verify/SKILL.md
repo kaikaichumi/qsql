@@ -107,9 +107,17 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   them), under a `memory_budget` of 3 MB, and from four threads while a fifth writes.
   0.13.0 fails it on rows equal in every key, and on nothing once the key is spelled out
   in every ORDER BY; a file goes back and forth between the two builds with the same
-  answers. The price to watch is a lookup of one row by primary key: `SELECT amount FROM
-  o WHERE id = ?` measured 2% lower than 0.13.0 over ten alternating runs (146,700 against
-  149,900 a second through Python), which `bench relational` cannot show.
+  answers.
+- A slowdown of a few percent in a short query does not show in `bench relational`, and
+  hardly in time at all: two builds of the same source differed by 2 to 5% in lookups by
+  primary key (where the code lies in the program does that). A count told what time
+  could not: link the builds into one program (path dependencies on copies of
+  `qsql-core` with different version numbers; `#[global_allocator]` left in one copy,
+  which counts the calls) and compare the allocations and reallocations of one execution.
+  After the change above a block without ORDER BY had one reallocation more than 0.13.0
+  (3 against 2 for `SELECT amount FROM o WHERE id = ?`: 146,700 against 149,900 a second
+  through Python, the new build behind in nine runs of ten); it has 2 again, and no query
+  without ORDER BY may have more than 0.13.0 had.
 - `docs/check_examples.py` runs every example of the documentation; for docs/server.md it
   starts `engine/target/release/qsql-server` unless `QSQL_SERVER_EXE` names another: set it
   to the build under test, or the examples run against whatever was built there last.
