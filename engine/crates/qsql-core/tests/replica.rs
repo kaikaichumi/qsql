@@ -170,3 +170,62 @@ fn the_log_is_retained_only_within_the_limit() {
     let recent = primary.log_since(csn - 1).unwrap().expect("the newest frames are retained");
     assert_eq!(recent.len(), 1);
 }
+
+/// A compaction of the primary's file takes the log it keeps for its replicas along: a
+/// replica gets every frame it lacks afterwards, and nothing of that log holds the end of
+/// the file where it was.
+#[test]
+fn a_replica_follows_through_compactions_of_the_primary() {
+    let pio = Arc::new(SimIo::new());
+    let mut opts = options(&pio, false);
+    opts.log_retain_bytes = 3 << 20;
+    let primary = Database::create_with("primary.qsql", schema(), opts).unwrap();
+    primary.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, tag TEXT); CREATE INDEX notes_tag ON notes (tag)", &[]).unwrap();
+    commit_batch(&primary, 0, 50, 1);
+    notes(&primary, 0, 40);
+    primary.checkpoint().unwrap();
+    let rio = Arc::new(SimIo::from_image(pio.image()));
+    let replica = Database::open_with("replica.qsql", options(&rio, true)).unwrap();
+
+    // megabytes of rows, written over again and again through checkpoints
+    let long_rows = |round: i64| {
+        primary.begin().unwrap();
+        for i in 0..6 {
+            let body = "長文".repeat(15_000 + (round * 6 + i) as usize);
+            primary.sql("INSERT OR REPLACE INTO notes (id, body, tag) VALUES ($1, $2, $3)", &[Value::Int(1000 + (round * 6 + i) % 60), Value::Text(body), Value::Text(format!("tag{}", i % 4))]).unwrap();
+        }
+        primary.commit().unwrap();
+    };
+    for round in 0..12i64 {
+        commit_batch(&primary, 50 + round as u32 * 20, 70 + round as u32 * 20, 1);
+        long_rows(round);
+        notes(&primary, 40 + round * 30, 70 + round * 30);
+        follow(&primary, &replica);
+    }
+    same(&primary, &replica);
+    // rows go, and the replica is away for a megabyte of log and a compaction
+    primary.sql("DELETE FROM notes WHERE id % 3 > 0", &[]).unwrap();
+    long_rows(12);
+    long_rows(13);
+    let before = pio.image().len();
+    let freed = primary.vacuum().unwrap();
+    let s = primary.status().storage;
+    assert!(freed > 0 && pio.image().len() < before * 3 / 4, "{before} bytes before, {} after", pio.image().len());
+    assert!(s.pages - s.used_pages < 16 + s.pages / 8, "{} of {} pages free", s.pages - s.used_pages, s.pages);
+    let pulled = follow(&primary, &replica);
+    assert!(pulled >= 3, "{pulled} frames pulled");
+    same(&primary, &replica);
+
+    // both go on, each compacting its own file
+    commit_batch(&primary, 0, 30, 2);
+    notes(&primary, 400, 420);
+    primary.vacuum().unwrap();
+    let rbefore = rio.image().len();
+    replica.vacuum().unwrap();
+    assert!(rio.image().len() < rbefore, "the replica's file: {rbefore} bytes before, {} after", rio.image().len());
+    follow(&primary, &replica);
+    same(&primary, &replica);
+    commit_batch(&primary, 30, 40, 3);
+    follow(&primary, &replica);
+    same(&primary, &replica);
+}

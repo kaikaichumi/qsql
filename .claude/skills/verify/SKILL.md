@@ -108,6 +108,48 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   0.13.0 fails it on rows equal in every key, and on nothing once the key is spelled out
   in every ORDER BY; a file goes back and forth between the two builds with the same
   answers.
+- A file that gets smaller (`VACUUM`, `db.vacuum()`, and by itself when it is closed): a
+  table of some hundred rows of 30 KB, three quarters of them deleted, `checkpoint()`.
+  `db.vacuum()` returns exactly what `os.path.getsize` lost, more than half the file,
+  and that also without the `checkpoint()`: with the changes still in the log it writes
+  them into pages first, and what it returns is counted from before that (a build that
+  counted from after it said 7.7 MB for a file that lost 3.4, and 21 KB for a replica's
+  file that had got 1.7 MB longer; a file that comes out longer gives 0). A
+  second `VACUUM` in SQL gives one row `freed_bytes` of 0, and no `vacuum()` ever leaves
+  a file longer than it found it: try a new empty file, one with fifty short rows, one
+  filled once with nothing deleted, each several times in a row (a build before this was
+  settled left a new file one page longer, and a file of 4,000 rows nine pages longer the
+  second time: it wrote the blobs of pages that were merely not full again, every time).
+  What dies inside shared pages comes back too, by `VACUUM` only: rows of 2 to 6 KiB,
+  `vacuum()`, every second row deleted, close and open (few pages are free, the file has
+  not shrunk), `vacuum()`: more than a third smaller, and while it runs up to half as
+  large again (131 MB: 202 MB at most, then 81; killed there it stays at the larger size
+  until the next `vacuum()`). With a transaction open, its
+  uncommitted row is there afterwards and commits. A file opened with
+  `keep_free_pages=True` keeps its size when closed; without it a file of which a tenth
+  or more (and 1 MiB) is free is smaller after `close()`, and opening and closing it again
+  changes nothing. Sizes that held: `bench relational` leaves a file of 29.2 MB (61.5 MB
+  with 0.13.0, SQLite 22.7), its nine speeds within the noise of one build over three
+  alternating rounds; a file of 1.1 GB with every second row of 16 KB deleted closes in
+  1.5 s to 589 MB and `vacuum()` takes 1.4 s to 534 MB; a close with nothing to move
+  takes under 0.1 s. Kill the process at a dozen moments of a `vacuum()` (a child that
+  prints a line before it starts; the parent sleeps and kills): every time the file
+  opens, the sums over the table are the same, `check()` passes and the next `vacuum()`
+  reaches the size an undisturbed one does. The file format is 0.13.0's: a file this
+  build compacted must open in a program linked against the 0.13.0 engine (`check()`,
+  the same answers from a table, an index and `retrieve()`, a write and a checkpoint) and
+  come back to this build. A build without this: `VACUUM` is a syntax error and
+  `Connection` has no `vacuum`.
+  At the server: `VACUUM` is answered 200 with `freed_bytes` equal to what the file under
+  `--data-dir` lost, also while another session holds a transaction (no 409; that
+  transaction then commits). The server never closes a file in order (it is stopped by
+  ending the process), so nothing but `VACUUM` makes its files smaller; after a kill
+  the next server finds the small file whole. A primary with `--log-retain` and a
+  replica, each sent `VACUUM`: each file loses what `freed_bytes` says (the primary's
+  keeps the log it retains), the replica has the primary's rows again some 100 ms after
+  the next commit, and `SELECT check()` passes on both. Send it again after more commits
+  have arrived and no `CHECKPOINT`: compare `freed_bytes` with the length of the file
+  before and after every time, here above all.
 - A slowdown of a few percent in a short query does not show in `bench relational`, and
   hardly in time at all: two builds of the same source differed by 2 to 5% in lookups by
   primary key (where the code lies in the program does that). A count told what time

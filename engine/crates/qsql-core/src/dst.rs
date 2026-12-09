@@ -520,6 +520,11 @@ pub struct Report {
     pub crash_points: u64,
     pub commits: u64,
     pub checkpoints: u64,
+    /// Compactions (`VACUUM`) that ran to their end, the bytes the files lost by them, and
+    /// the power losses that came in the middle of one.
+    pub vacuums: u64,
+    pub vacuumed_bytes: u64,
+    pub vacuum_crashes: u64,
     /// Crashes after which the file held exactly the acknowledged commits, and those after
     /// which the unacknowledged commit in flight had landed whole.
     pub acked_only: u64,
@@ -590,6 +595,32 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
                     report.checkpoints += 1;
                 }
             }
+            // now and then the file is made as small as what it holds, and holds the same
+            if splitmix(&mut rng).is_multiple_of(5) {
+                let long = io.len().unwrap_or(0);
+                match db.vacuum() {
+                    Ok(bytes) => {
+                        report.vacuums += 1;
+                        report.vacuumed_bytes += bytes;
+                        report.violations.extend(verify(&db, &model, &format!("round {round} after a compaction")));
+                        // what it says is what the file lost, the changes that were in the log included
+                        let lost = long.saturating_sub(io.len().unwrap_or(0));
+                        if bytes != lost {
+                            report.violations.push(format!("round {round}: a compaction said {bytes} bytes, and the file of {long} lost {lost}"));
+                        }
+                        // a file that is as small as it gets is left as long as it is
+                        let small = io.len().unwrap_or(0);
+                        match db.vacuum() {
+                            Ok(_) if io.len().unwrap_or(0) > small => {
+                                report.violations.push(format!("round {round}: a compaction made a file of {small} bytes longer: {}", io.len().unwrap_or(0)))
+                            }
+                            Ok(_) => {}
+                            Err(e) => report.violations.push(format!("round {round}: a second compaction failed without a power loss: {e}")),
+                        }
+                    }
+                    Err(e) => report.violations.push(format!("round {round}: compaction failed without a power loss: {e}")),
+                }
+            }
             io.fail_after(1 + splitmix(&mut rng) % 25);
             let mut in_flight: Option<Vec<Step>> = None;
             let mut failed = false;
@@ -615,6 +646,27 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
                     match db.checkpoint() {
                         Ok(()) => report.checkpoints += 1,
                         Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if splitmix(&mut rng).is_multiple_of(6) {
+                    // a compaction makes more calls than a commit: the power goes somewhere
+                    // in it, or after it
+                    io.fail_after(1 + splitmix(&mut rng) % 400);
+                    match db.vacuum() {
+                        Ok(bytes) => {
+                            report.vacuums += 1;
+                            report.vacuumed_bytes += bytes;
+                            io.fail_after(1 + splitmix(&mut rng) % 25);
+                        }
+                        Err(e) => {
+                            if io.is_down() {
+                                report.vacuum_crashes += 1;
+                            } else {
+                                report.violations.push(format!("round {round}: compaction failed without a power loss: {e}"));
+                            }
                             failed = true;
                             break;
                         }
@@ -728,6 +780,10 @@ pub fn clean_reopen(seed: u64) -> Vec<String> {
             out.push("a clean close left log to replay".into());
         }
         out.extend(verify(&db, &model, "after reopen"));
+        if let Err(e) = db.vacuum() {
+            out.push(format!("compaction failed: {e}"));
+        }
+        out.extend(verify(&db, &model, "after a compaction"));
         let steps = random_txn(&mut rng, &model, &mut next_id);
         if db.begin().and_then(|_| stage(&db, &steps, &model)).and_then(|_| db.commit()).is_ok() {
             apply(&mut model, &steps);

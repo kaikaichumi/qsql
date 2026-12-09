@@ -146,6 +146,7 @@ def connect(
     analyzer: str = "zh_tw",
     busy_timeout: float = 5.0,
     background: bool = True,
+    keep_free_pages: bool = False,
 ) -> "Connection":
     """Open the database file at `path`, making it if it is not there (unless `create` is false).
 
@@ -157,6 +158,9 @@ def connect(
         it fails with BusyError.
     background: embed the chunks of ASYNC retrieval indexes, and build new generations, on
         a thread of the database. With False, `Connection.embed_pending()` does it when called.
+    keep_free_pages: leave the file at its size when it is closed. Without it a file of
+        which a tenth or more is free (and 1 MiB at least) is made smaller as it closes,
+        which moves what lies at its end: at most a few hundred MiB, a second or so.
 
     A file has one opener at a time among processes (the second gets BusyError; several
     programs share a database through qsql-server). Within this process, connecting to a
@@ -167,17 +171,17 @@ def connect(
     file = os.path.realpath(os.fspath(path))
     # one entry per file, however its name was written
     key = os.path.normcase(file)
-    options = {"memory_budget": memory_budget, "background": background}
+    options = {"memory_budget": memory_budget, "background": background, "keep_free_pages": keep_free_pages}
     with _open_lock:
         shared = _open.get(key)
         if shared is None:
             exists = os.path.exists(file) and os.path.getsize(file) > 0
             if exists:
-                db = Database.open(file, memory_budget=memory_budget, manual_embedding=not background, busy_timeout=busy_timeout)
+                db = Database.open(file, memory_budget=memory_budget, manual_embedding=not background, busy_timeout=busy_timeout, keep_free_pages=keep_free_pages)
             elif create:
                 # dimension 0: the file's own document space holds no vectors; tables and
                 # their retrieval indexes bring theirs
-                db = Database.create(file, 0, [], analyzer, "tenant", memory_budget=memory_budget, manual_embedding=not background, busy_timeout=busy_timeout)
+                db = Database.create(file, 0, [], analyzer, "tenant", memory_budget=memory_budget, manual_embedding=not background, busy_timeout=busy_timeout, keep_free_pages=keep_free_pages)
             else:
                 raise InvalidError(f"{os.fspath(path)} does not exist (and create is False)")
             shared = _open[key] = _Shared(db, options)
@@ -359,6 +363,18 @@ class Connection:
     def checkpoint(self) -> None:
         """Write a checkpoint now (also done automatically, and when the file is closed)."""
         self.raw.checkpoint()
+
+    def vacuum(self) -> int:
+        """Make the file as small as what it holds: the free pages that deleted and rewritten
+        rows and the log left behind are filled from the end of the file, which is then cut.
+        Pages of which only a part has died are written again as well, so the file may be
+        larger for a while before it gets smaller. Returns the bytes the file lost, as its
+        size before and after the call tells: 0 for a file that is as small as it gets, and
+        for one that came out longer because changes that were in the log only had to be
+        written into pages first. In SQL: ``VACUUM``. Other statements wait while
+        it runs, as for a checkpoint. A file of which a tenth or more is free is also made
+        smaller when it is closed (``connect(..., keep_free_pages=True)`` leaves it)."""
+        return self.raw.vacuum()
 
     def check(self) -> None:
         """Verify the indexes against the data; raises if something does not add up."""

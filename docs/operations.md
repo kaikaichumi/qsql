@@ -21,7 +21,7 @@ print(sorted(f for f in os.listdir(".") if f.startswith("ops")))
 
 - **一個檔案同時只能被一個行程開啟。** 第二個開啟者會得到 `BusyError`，不會有兩個行程互相覆寫。行程結束（包含當掉）時鎖定自動解除，不會留下要手動清的鎖定檔。
 - 多個程式要共用，用 [server 模式](server.md)。同一個行程裡的多個執行緒可以共用同一個連線，見 [Python 介面](python.md)。
-- 檔案不會自己縮小：刪除資料釋出的空間留在檔案裡，給之後的寫入重用。
+- 刪除或改寫資料釋出的空間先留在檔案裡，給之後的寫入重用；關閉檔案時或執行 `VACUUM` 時才還給檔案系統（見[檔案大小](#檔案大小)）。
 
 ## 提交與當機
 
@@ -38,6 +38,51 @@ checkpoint 會自動發生：日誌累積 64 MiB 時、設了記憶體預算而�
 ```python
 db.checkpoint()          # SQL 的寫法是 CHECKPOINT
 ```
+
+## 檔案大小
+
+刪除的列、改寫前的舊內容、checkpoint 整理過的日誌，佔用的空間都會釋出，但先留在檔案裡給之後的寫入重用。把這些空間還給檔案系統有兩個時機：
+
+- **關閉時自動做。** 最後一個連線關閉時，如果檔案有十分之一以上是空的（而且至少 1 MiB），引擎會把檔尾的內容搬進前面的空位，再把檔案截短。一次關閉最多搬大約 500 MiB，沒搬完的留給下一次。
+- **隨時自己要求。** `db.vacuum()` 一直做到沒有東西可搬為止，回傳檔案少了多少位元組（呼叫前後檔案長度的差，沒有變小就是 0）。SQL 的寫法是 `VACUUM`，結果是一列 `freed_bytes`。
+
+```python
+big = qsql.connect("size.qsql")
+big.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+big.executemany("INSERT INTO notes VALUES (?, ?)", [(i, "很長的一段文字" * 1500) for i in range(400)])
+big.execute("DELETE FROM notes WHERE id % 4 > 0")
+big.checkpoint()
+before = os.path.getsize("size.qsql")
+
+freed = big.vacuum()
+after = os.path.getsize("size.qsql")
+print(freed == before - after, after < before / 2)
+print(big.execute("SELECT count(*) FROM notes").scalar())
+print(big.execute("VACUUM").columns)
+big.close()
+```
+
+```output
+True True
+100
+['freed_bytes']
+```
+
+- 執行期間，其他的讀取與寫入會等它做完，和 checkpoint 一樣。時間和要搬的資料量成正比：1.1 GB、其中一半是空的檔案，`VACUUM` 花 1.4 秒，縮到 534 MB；同一個檔案改由關閉時處理是 1.5 秒，縮到 589 MB。沒有東西可搬時不到 0.1 秒。
+- 任何時間點當機或斷電都不會損壞資料：重新開啟時，檔案不是原來的樣子，就是縮小之後的樣子，內容相同。
+- 做完之後檔案裡還會留一點空位，是下一次 checkpoint 要用的，大約是檔案的百分之幾。對已經縮小過的檔案再做一次，檔案不會變，回傳 0。
+- `VACUUM` 還會整理「只死了一部分」的頁（很多小筆資料共用一頁，其中幾筆被刪除或改寫），這是關閉時的自動縮小不做的。整理期間檔案會暫時變大，做完才縮小，所以磁碟要留餘裕：每隔一列刪除的 131 MB 檔案，過程中最大到 202 MB（原來的一倍半），做完是 81 MB。
+- 剛寫入、還只在日誌裡的變更，`VACUUM` 會先寫進頁面（等於先做一次 checkpoint）。已經很小的檔案可能因此比呼叫前長一點，這時回傳 0。
+- 檔案格式沒有改變，縮小過的檔案 0.13.0 一樣可以開啟。
+- 不想在關閉時做這件事（例如檔案很大、內容一直在換、又希望關閉越快越好），開檔時加上 `keep_free_pages=True`：
+
+```python no-run
+db = qsql.connect("big.qsql", keep_free_pages=True)
+```
+
+- 行程開著不關的時候，檔案不會自己縮小。[server 模式](server.md)就是這種情況：請定期對資料庫送 `VACUUM`。
+
+`VACUUM`、`vacuum()` 與 `keep_free_pages` 是 0.13.0 之後才有的；0.13.0 的檔案只會長大。
 
 ## 備份
 
@@ -127,7 +172,7 @@ db.close()
 ## 已知的限制
 
 - 同時只有一個寫入交易。寫入會排隊，查詢可以並行。
-- 檔案不會縮小；沒有 `VACUUM`。
+- 檔案只在關閉時與執行 `VACUUM` 時縮小；一直開著的行程（包含 server）不會自己做，見[檔案大小](#檔案大小)。
 - 一筆交易的內容在提交前都在記憶體裡。對很大的資料表建檢索索引是一筆提交；大表建議先建一個小的索引再用 `ALTER RETRIEVAL INDEX ... REBUILD`（背景分批），或用 `ASYNC`。
 - server 沒有驗證與 TLS，也沒有自動的故障轉移。
 - SQL 不支援的部分見 [SQL 語法參考](sql.md)。

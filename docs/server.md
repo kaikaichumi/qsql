@@ -223,6 +223,21 @@ print(status, [dict(zip(last["columns"], row))["role"] for row in last["rows"]])
 
 模型沒有回應時，只給文字、沒有寫 `mode` 的查詢改用全文回答，那個敘述的結果會多一個 `fallback` 欄位說明原因；同步索引的寫入則失敗、什麼都不寫入（見 [embedding 模型](embedding.md)）。同一個資料庫的請求是一個接一個處理的，所以查詢等模型的時間有上限（`QSQL_EMBEDDER_QUERY_TIMEOUT`），而且模型沒有回應之後的一小段時間，查詢不會再去問它。同步索引的寫入則會等模型到 `QSQL_EMBEDDER_TIMEOUT` 為止，這段時間同一個資料庫的其他請求都在排隊：端點可能不回應時，把它設短，或改用 `ASYNC` 的索引。
 
+## 檔案大小
+
+刪除或改寫資料釋出的空間留在檔案裡重用。嵌入式用法在關閉檔案時會順便把檔案縮小，server 不會：它一直開著檔案，停止的方式是結束行程。要縮小請送 `VACUUM`，其他請求會等它做完（細節見[維運](operations.md#檔案大小)）。
+
+```python
+status, answer = call("POST", "/db/kb/sql", {"sql": "VACUUM"})
+print(status, answer["results"][0]["columns"])
+```
+
+```output
+200 ['freed_bytes']
+```
+
+副本的檔案是副本自己的：對副本送 `VACUUM`，縮小的是副本的檔案。
+
 ## 副本
 
 副本是另一個 `qsql-server` 行程，持續從主要的 server 拉日誌並套用。副本只能讀。

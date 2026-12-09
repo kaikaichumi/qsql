@@ -15,6 +15,8 @@ pub trait Io: Send + Sync {
     /// Make every write so far durable.
     fn sync(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
+    /// Cut the file to `len` bytes (it is longer). What lay beyond reads as zeros afterwards.
+    fn truncate(&self, len: u64) -> io::Result<()>;
 }
 
 pub struct FileIo {
@@ -152,6 +154,10 @@ impl Io for FileIo {
 
     fn len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
     }
 }
 
@@ -346,6 +352,28 @@ impl Io for SimIo {
         }
         let pending_end = g.pending.iter().map(|(o, d)| *o + d.len() as u64).max().unwrap_or(0);
         Ok((g.durable.len() as u64).max(pending_end))
+    }
+
+    /// The cut lands at once, also for the writes not yet synced. When the power goes at this
+    /// call, it has landed or it has not (every other call it is one, then the other).
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let power = self.power(&mut g);
+        if power.is_ok() || g.calls % 2 == 0 {
+            let len = len as usize;
+            if g.durable.len() > len {
+                g.durable.truncate(len);
+            }
+            g.pending.retain_mut(|(off, data)| {
+                let off = *off as usize;
+                if off >= len {
+                    return false;
+                }
+                data.truncate(len - off);
+                true
+            });
+        }
+        power
     }
 }
 

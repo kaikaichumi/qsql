@@ -365,6 +365,7 @@ pub enum Stmt {
     Commit,
     Rollback,
     Checkpoint,
+    Vacuum,
     Put { doc_id: String, version: i64, tenant: String, acl: Vec<String>, attrs: Vec<(String, Value)>, chunks: Vec<(u32, String, Expr)> },
     DeleteDoc(String),
     Grant(String, String),
@@ -397,7 +398,7 @@ pub enum Stmt {
 impl Stmt {
     /// Whether the statement writes or touches the write transaction.
     pub fn writes(&self) -> bool {
-        !matches!(self, Stmt::Query(_) | Stmt::Explain(_) | Stmt::WhyNot(..) | Stmt::WhyNotRow(..) | Stmt::Call(..) | Stmt::Checkpoint)
+        !matches!(self, Stmt::Query(_) | Stmt::Explain(_) | Stmt::WhyNot(..) | Stmt::WhyNotRow(..) | Stmt::Call(..) | Stmt::Checkpoint | Stmt::Vacuum)
     }
 }
 
@@ -1371,6 +1372,9 @@ impl Parser<'_> {
         if self.take_kw("CHECKPOINT") {
             return Ok(Stmt::Checkpoint);
         }
+        if self.take_kw("VACUUM") {
+            return Ok(Stmt::Vacuum);
+        }
         if self.take_kw("PUT") {
             return self.put_document(at);
         }
@@ -1619,7 +1623,7 @@ impl Parser<'_> {
         }
         Err(bad(
             at,
-            "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, EXPLAIN, WHY NOT, PUT DOCUMENT, DELETE DOCUMENT, GRANT, REVOKE, SET, BEGIN, COMMIT, ROLLBACK, CHECKPOINT)",
+            "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, EXPLAIN, WHY NOT, PUT DOCUMENT, DELETE DOCUMENT, GRANT, REVOKE, SET, BEGIN, COMMIT, ROLLBACK, CHECKPOINT, VACUUM)",
         ))
     }
 

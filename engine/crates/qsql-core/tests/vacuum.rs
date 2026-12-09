@@ -1,0 +1,434 @@
+//! Compaction: `VACUUM`, and the one a file gets as it closes. The free pages go back to the
+//! file system, the database answers as before, and a power loss at any point of it leaves
+//! the file as it was or as it was meant to be.
+
+use std::sync::Arc;
+
+use qsql_core::store::io::{Io, SimIo};
+use qsql_core::store::PAGE;
+use qsql_core::*;
+
+const DIM: usize = 8;
+
+fn schema() -> Schema {
+    Schema { dim: DIM, attrs: vec![("n".into(), AttrType::Int)], analyzer: "zh_tw".into(), stats_scope: StatsScope::Tenant }
+}
+
+fn options(io: &Arc<SimIo>, budget: Option<usize>, keep_free_pages: bool) -> Options {
+    let io: Arc<dyn Io> = io.clone();
+    Options { memory_budget: budget, io: Some(io), keep_free_pages, manual_embedding: true, ..Options::default() }
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn vector(seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1;
+    (0..DIM).map(|_| (splitmix(&mut s) % 2000) as f32 / 1000.0 - 1.0).collect()
+}
+
+const WORDS: [&str; 24] = [
+    "颱風", "停班", "停課", "所得稅", "申報", "期限", "加班費", "計算", "規定", "標準", "公告", "補助", "申請", "資格", "文件", "審核", "通過", "退件", "補件", "期滿", "alpha", "beta", "gamma", "delta",
+];
+
+/// `words` words drawn from `seed`: the first ones of the list far more often than the last.
+fn text(seed: u64, words: usize) -> String {
+    let mut s = seed | 1;
+    let mut out = String::new();
+    for _ in 0..words {
+        let r = splitmix(&mut s);
+        let w = ((r % 24) * ((r >> 8) % 24) / 24) as usize;
+        out.push_str(WORDS[w]);
+        out.push(' ');
+    }
+    out
+}
+
+/// A row of the table: one in nine has a body of several pages.
+fn row(i: i64, version: i64) -> Vec<Value> {
+    let seed = (i * 31 + version * 7919) as u64;
+    let words = if i % 9 == 4 { 2500 + (i % 7) as usize * 300 } else { 12 + (i % 23) as usize };
+    vec![
+        Value::Int(i),
+        Value::Text(format!("c{}", i % 5)),
+        Value::Int(i * 7 % 1000 + version),
+        Value::Text(text(seed + 1, 4)),
+        Value::Text(text(seed, words)),
+        Value::Vector(vector(seed)),
+    ]
+}
+
+fn insert(db: &Database, from: i64, to: i64, version: i64) {
+    db.begin().unwrap();
+    for i in from..to {
+        db.sql("INSERT OR REPLACE INTO docs VALUES ($1, $2, $3, $4, $5, $6)", &row(i, version)).unwrap();
+    }
+    db.commit().unwrap();
+}
+
+fn document(i: u32, version: i64) -> DocumentInput {
+    DocumentInput {
+        doc_id: format!("d{i}"),
+        version,
+        tenant: format!("t{}", i % 2),
+        acl: vec![format!("g{}", i % 3)],
+        attrs: vec![("n".into(), AttrValue::Int(i as i64))],
+        chunks: (0..1 + i % 3).map(|c| ChunkInput { ordinal: c, text: text((i * 13 + c) as u64 + version as u64 * 101, 30 + (i % 40) as usize), vector: vector((i * 3 + c) as u64) }).collect(),
+    }
+}
+
+fn documents(db: &Database, from: u32, to: u32, version: i64) {
+    db.begin().unwrap();
+    for i in from..to {
+        db.put_document(document(i, version)).unwrap();
+    }
+    db.commit().unwrap();
+}
+
+/// A database with every kind of thing a file holds, written over several checkpoints so
+/// that what one wrote lies between what the others freed: a table with short rows and
+/// rows of several pages and two indexes, a retrieval index over it with the rows' own
+/// vectors, one that cuts the rows into chunks, documents with vectors and access lists,
+/// and a commit larger than a log segment. `k` is its size: 10 for a thousand rows.
+fn build(db: &Database, k: i64) {
+    let d = k as u32 * 40;
+    db.sql(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, cat TEXT, n INTEGER, title TEXT, body TEXT, emb VECTOR(8)); CREATE INDEX docs_cat ON docs (cat, n); \
+         CREATE RETRIEVAL INDEX d_ri ON docs (title, body) VECTOR emb MODEL 'own' FILTER (n); \
+         CREATE RETRIEVAL INDEX d_lex ON docs (body) CHUNK 300 OVERLAP 30 FILTER (n) TENANT cat",
+        &[],
+    )
+    .unwrap();
+    for step in 0..7 {
+        insert(db, 1 + step * k * 10, 1 + (step + 1) * k * 10, 1);
+        if step % 2 == 0 {
+            db.checkpoint().unwrap();
+        }
+    }
+    documents(db, 0, d, 1);
+    db.begin().unwrap();
+    db.set_membership("u", &["g1".to_string(), "g2".to_string()]).unwrap();
+    db.commit().unwrap();
+    db.checkpoint().unwrap();
+    // one commit of several megabytes: the log gets a segment of that size
+    insert(db, 1 + k * 70, 1 + k * 100, 1);
+    db.checkpoint().unwrap();
+    // rows and documents go and change, here and there
+    db.sql("DELETE FROM docs WHERE id % 3 = 0", &[]).unwrap();
+    db.checkpoint().unwrap();
+    insert(db, k * 20, k * 32, 2);
+    db.begin().unwrap();
+    for i in (0..d).step_by(2) {
+        db.delete_document(&format!("d{i}")).unwrap();
+    }
+    db.commit().unwrap();
+    documents(db, d / 4, d / 4 + d / 8, 2);
+    db.sql("UPDATE docs SET n = n + 1 WHERE id % 5 = 1", &[]).unwrap();
+    db.checkpoint().unwrap();
+    db.sql("DELETE FROM docs WHERE id % 7 = 2", &[]).unwrap();
+    db.checkpoint().unwrap();
+}
+
+fn digest(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// What the database says, by every way of asking: the same before and after a compaction.
+fn answers(db: &Database) -> Vec<String> {
+    let rows = |sql: &str, params: &[Value]| format!("{:?}", db.sql(sql, params).unwrap_or_else(|e| panic!("{sql}: {e}")).pop().unwrap().rows);
+    let q = Value::Vector(vector(4242));
+    let mut out = vec![
+        rows("SELECT count(*), sum(n), sum(length(body)) FROM docs", &[]),
+        format!("{:x}", digest(&rows("SELECT id, cat, n, title, body, emb FROM docs ORDER BY id", &[]))),
+        rows("SELECT id FROM docs WHERE cat = 'c2' AND n BETWEEN 100 AND 900 ORDER BY n, id", &[]),
+        rows("SELECT id, ordinal, score FROM retrieve(d_lex, text => '颱風 所得稅 delta') LIMIT 20", &[]),
+        rows("SELECT id, score FROM retrieve(d_lex, text => 'gamma 期滿') WHERE n < 500 AND tenant = 'c1' LIMIT 20", &[]),
+        rows("SELECT id, score FROM retrieve(d_ri, text => '補件 退件 beta') LIMIT 20", &[]),
+        rows("SELECT id, score FROM retrieve(d_ri, vector => $1, model => 'own') LIMIT 20", std::slice::from_ref(&q)),
+        rows("SELECT id, score FROM retrieve(d_ri, text => '審核 通過', vector => $1, model => 'own') WHERE n > 300 LIMIT 20", std::slice::from_ref(&q)),
+    ];
+    for channel in ["base", "lexical", "dense"] {
+        let mut ids: Vec<String> = db.scan(channel).unwrap().into_iter().map(|r| r.0).collect();
+        ids.sort();
+        out.push(format!("{channel}: {} {:x}", ids.len(), digest(&ids.join(","))));
+    }
+    for (channel, principal) in [(Channel::Hybrid, Some("u")), (Channel::Lexical, None), (Channel::Dense, Some("u"))] {
+        let query = Query { channel, k: 10, principal: principal.map(String::from), text: Some("申請 資格 alpha".into()), vector: Some(vector(7)), filter: None, approx: None, fusion: None, window: None };
+        out.push(format!("{:?}", db.search(&query).unwrap().hits));
+    }
+    out.push(format!("{:?}", db.acl_pairs().unwrap().len()));
+    db.check().unwrap();
+    out
+}
+
+fn free_pages(db: &Database) -> u32 {
+    let s = db.status().storage;
+    s.pages - s.used_pages
+}
+
+#[test]
+fn vacuum_gives_the_free_pages_back_and_the_database_answers_as_before() {
+    for budget in [None, Some(4 << 20)] {
+        let io = Arc::new(SimIo::new());
+        let db = Database::create_with("v.qsql", schema(), options(&io, budget, true)).unwrap();
+        build(&db, 10);
+        let expected = answers(&db);
+        let (before, pages) = (io.image().len(), db.status().storage.pages);
+        assert!(free_pages(&db) > pages / 4, "{} of {pages} pages free before", free_pages(&db));
+
+        let freed = match db.sql("VACUUM", &[]).unwrap().pop().unwrap() {
+            r if r.columns == ["freed_bytes"] => match r.rows[0][0] {
+                Value::Int(n) => n as usize,
+                ref v => panic!("{v:?}"),
+            },
+            r => panic!("{:?}", r.columns),
+        };
+        let after = io.image().len();
+        let s = db.status().storage;
+        assert_eq!(freed, before - after);
+        assert!(after <= s.pages as usize * PAGE && after < before * 3 / 4, "budget {budget:?}: {before} bytes before, {after} after, {} pages", s.pages);
+        // what is left free is what a checkpoint needs beside what it replaces
+        assert!(free_pages(&db) < 16 + s.pages / 20, "budget {budget:?}: {} of {} pages free after", free_pages(&db), s.pages);
+        assert_eq!(answers(&db), expected, "budget {budget:?}");
+        // a second one finds next to nothing
+        assert!(db.vacuum().unwrap() <= 64 * PAGE as u64);
+        assert_eq!(answers(&db), expected);
+
+        // the database goes on: writes, a checkpoint, a close, and opening it again
+        insert(&db, 1000, 1100, 3);
+        documents(&db, 400, 450, 3);
+        db.sql("DELETE FROM docs WHERE id % 11 = 5", &[]).unwrap();
+        db.checkpoint().unwrap();
+        let expected = answers(&db);
+        drop(db);
+        for budget in [Some(4 << 20), None] {
+            let db = Database::open_with("v.qsql", options(&io, budget, true)).unwrap();
+            assert_eq!(db.status().storage.wal_bytes_since_checkpoint, 0);
+            assert_eq!(answers(&db), expected, "opened again with budget {budget:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_with_much_free_space_is_made_smaller_as_it_closes() {
+    let closed = |keep_free_pages: bool| {
+        let io = Arc::new(SimIo::new());
+        let db = Database::create_with("v.qsql", schema(), options(&io, None, keep_free_pages)).unwrap();
+        build(&db, 10);
+        let expected = answers(&db);
+        let open = io.image().len();
+        drop(db);
+        (io, expected, open)
+    };
+    let (kept, expected, open) = closed(true);
+    assert!(kept.image().len() >= open, "nothing is given back when the free pages are to stay");
+    let (io, same, _) = closed(false);
+    assert_eq!(same, expected);
+    let len = io.image().len();
+    assert!(len < kept.image().len() * 3 / 4, "{len} bytes closed, {} with the free pages kept", kept.image().len());
+    // both open again and say the same; the smaller one has little left to give back
+    for (io, small) in [(&kept, false), (&io, true)] {
+        let db = Database::open_with("v.qsql", options(io, None, true)).unwrap();
+        assert_eq!(answers(&db), expected);
+        if small {
+            let s = db.status().storage;
+            assert!(s.pages - s.used_pages < 64 + s.pages / 20, "{} of {} pages free", s.pages - s.used_pages, s.pages);
+        }
+    }
+}
+
+/// A compaction never leaves a file longer than it found it. Where nothing is free there is
+/// nothing to do: a checkpoint writes its snapshot beside the one before it, which in a
+/// file without a free page is beyond its end. And once a file is as small as it gets, more
+/// compactions leave it as it is.
+#[test]
+fn a_compaction_never_makes_a_file_longer() {
+    // a new file, one with a few rows, one filled once with nothing deleted since
+    for rows in [0i64, 50, 4000] {
+        let io = Arc::new(SimIo::new());
+        let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+        db.sql("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        db.begin().unwrap();
+        for i in 0..rows {
+            db.sql("INSERT INTO t VALUES ($1, $2)", &[Value::Int(i), Value::Text("短短的一列".repeat(1 + (i % 400) as usize))]).unwrap();
+        }
+        db.commit().unwrap();
+        db.checkpoint().unwrap();
+        let mut len = io.image().len();
+        for round in 0..6 {
+            let freed = db.vacuum().unwrap() as usize;
+            let after = io.image().len();
+            assert!(after <= len, "{rows} rows, compaction {round}: {len} bytes before, {after} after");
+            assert_eq!(freed, len - after, "{rows} rows, compaction {round}");
+            len = after;
+        }
+        // with commits in the log: they go to pages first, and the file is not longer than
+        // a checkpoint alone would have left it
+        db.sql("INSERT INTO t VALUES (-1, 'one more')", &[]).unwrap();
+        db.vacuum().unwrap();
+        let with_row = io.image().len();
+        assert!(with_row <= len + 4 * PAGE, "{rows} rows: {len} bytes, {with_row} with one more row");
+        assert_eq!(db.vacuum().unwrap(), 0, "{rows} rows");
+        assert_eq!(io.image().len(), with_row, "{rows} rows");
+        db.check().unwrap();
+    }
+    // after a compaction that had much to do, the next ones change nothing
+    let io = Arc::new(SimIo::new());
+    let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+    build(&db, 3);
+    let expected = answers(&db);
+    assert!(db.vacuum().unwrap() > 0);
+    let len = io.image().len();
+    for round in 0..6 {
+        assert_eq!(db.vacuum().unwrap(), 0, "compaction {round} after the first");
+        assert_eq!(io.image().len(), len, "compaction {round} after the first");
+    }
+    assert_eq!(answers(&db), expected);
+}
+
+/// Rows too long for a leaf lie as small blobs in pages they share. Every second one
+/// deleted leaves no page free, only pages half dead: moving the end of the file down, as a
+/// file gets it when it closes, gains nothing there. `VACUUM` writes what lives in such pages
+/// again, and the file gets smaller. Pages that are not full for another reason (three such
+/// blobs do not fit where two lie) are left alone, by this one and the next.
+#[test]
+fn what_died_in_shared_pages_comes_back() {
+    for budget in [None, Some(4 << 20)] {
+        let io = Arc::new(SimIo::new());
+        let db = Database::create_with("v.qsql", schema(), options(&io, budget, false)).unwrap();
+        db.sql("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        let mut seed = 11u64;
+        for start in (0..4000i64).step_by(500) {
+            db.begin().unwrap();
+            for i in start..start + 500 {
+                // 2.1 to 6 KiB: beside the leaf, several to a shared page
+                let body = "共用頁裡的一列".repeat(100 + (splitmix(&mut seed) % 190) as usize);
+                db.sql("INSERT INTO t VALUES ($1, $2)", &[Value::Int(i), Value::Text(body)]).unwrap();
+            }
+            db.commit().unwrap();
+        }
+        // the file is as small as it gets, and then every second row goes
+        db.vacuum().unwrap();
+        db.sql("DELETE FROM t WHERE id % 2 = 1", &[]).unwrap();
+        let sums = |db: &Database| db.sql("SELECT count(*), sum(id), sum(length(body)) FROM t", &[]).unwrap().pop().unwrap().rows;
+        let held = sums(&db);
+        // closing gives the free pages back, and leaves the half dead ones as they are
+        drop(db);
+        let closed = io.image().len();
+        let db = Database::open_with("v.qsql", options(&io, budget, true)).unwrap();
+        let st = db.status().storage;
+        assert!(free_pages(&db) < st.pages / 8, "budget {budget:?}: {} of {} pages free after closing", free_pages(&db), st.pages);
+
+        let freed = db.vacuum().unwrap() as usize;
+        let after = io.image().len();
+        assert_eq!(freed, closed - after, "budget {budget:?}");
+        assert!(after < closed * 3 / 4, "budget {budget:?}: {closed} bytes closed, {after} after VACUUM");
+        assert_eq!(sums(&db), held, "budget {budget:?}");
+        db.check().unwrap();
+        for round in 0..3 {
+            assert_eq!(db.vacuum().unwrap(), 0, "budget {budget:?}, compaction {round} after the first");
+            assert_eq!(io.image().len(), after, "budget {budget:?}, compaction {round} after the first");
+        }
+        drop(db);
+        let db = Database::open_with("v.qsql", options(&io, budget, true)).unwrap();
+        assert_eq!(sums(&db), held, "budget {budget:?}, reopened");
+        db.check().unwrap();
+    }
+}
+
+/// What a compaction returns is what the file lost by it, as its length before and after
+/// tells, also when changes lay in the log only: those go to pages first, which takes room,
+/// and what is counted starts before that. A file that came out longer gives 0.
+#[test]
+fn a_compaction_says_what_the_file_lost_with_changes_in_the_log_too() {
+    for retain in [0u64, 8 << 20] {
+        let io = Arc::new(SimIo::new());
+        let db = Database::create_with("v.qsql", schema(), Options { log_retain_bytes: retain, ..options(&io, None, true) }).unwrap();
+        db.sql("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        let mut seed = 5u64;
+        db.begin().unwrap();
+        for i in 0..2000i64 {
+            let body = "共用頁裡的一列".repeat(100 + (splitmix(&mut seed) % 190) as usize);
+            db.sql("INSERT INTO t VALUES ($1, $2)", &[Value::Int(i), Value::Text(body)]).unwrap();
+        }
+        db.commit().unwrap();
+        db.vacuum().unwrap();
+        let said = |db: &Database, what: &str| {
+            let before = io.image().len();
+            let freed = db.vacuum().unwrap() as usize;
+            let after = io.image().len();
+            assert_eq!(freed, before.saturating_sub(after), "log kept {retain}, {what}: {before} bytes before, {after} after");
+            (before, after)
+        };
+        // every second row deleted, and no checkpoint since
+        db.sql("DELETE FROM t WHERE id % 2 = 1", &[]).unwrap();
+        let (before, after) = said(&db, "rows deleted");
+        assert!(after < before, "log kept {retain}: {before} bytes before, {after} after");
+        // rows that need pages a small file does not have
+        db.begin().unwrap();
+        for i in 10_000..10_040i64 {
+            db.sql("INSERT INTO t VALUES ($1, $2)", &[Value::Int(i), Value::Text("跨頁的一列".repeat(2000))]).unwrap();
+        }
+        db.commit().unwrap();
+        let (before, after) = said(&db, "rows written");
+        assert!(after > before, "log kept {retain}: {before} bytes before, {after} after");
+        said(&db, "nothing since");
+        // and a few rows written again
+        db.sql("UPDATE t SET body = body || '改' WHERE id % 50 = 0", &[]).unwrap();
+        said(&db, "rows written again");
+        assert_eq!(db.vacuum().unwrap(), 0, "log kept {retain}");
+        db.check().unwrap();
+    }
+}
+
+/// The power goes at one I/O call after another of a compaction (at every one of them, or,
+/// were there more than some 250, at every one of the first and last forty and every few
+/// between). The file opens, holds what it held, and a compaction
+/// then runs to its end.
+#[test]
+fn a_power_loss_anywhere_in_a_compaction_loses_nothing() {
+    let io = Arc::new(SimIo::new());
+    let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+    build(&db, 3);
+    let expected = answers(&db);
+    let image = io.image();
+    // how many calls the whole of it makes
+    let calls = {
+        let before = io.calls();
+        db.vacuum().unwrap();
+        io.calls() - before
+    };
+    let small = io.image().len();
+    drop(db);
+    assert!(calls > 100, "{calls} calls");
+    let step = (calls / 250).max(1);
+    let points: Vec<u64> = (1..=calls).filter(|k| *k <= 40 || *k + 40 > calls || k % step == 0).collect();
+    let (mut whole, mut cut) = (0, 0);
+    for &k in &points {
+        let io = Arc::new(SimIo::from_image(image.clone()));
+        let db = Database::open_with("v.qsql", options(&io, None, true)).unwrap();
+        io.fail_after(k);
+        let r = db.vacuum();
+        assert!(r.is_err() && io.is_down(), "call {k} of {calls}: {r:?}");
+        drop(db);
+        io.crash(k * 7919);
+        let db = Database::open_with("v.qsql", options(&io, if k % 2 == 0 { Some(4 << 20) } else { None }, true)).unwrap_or_else(|e| panic!("after a power loss at call {k}: {e}"));
+        assert_eq!(answers(&db), expected, "after a power loss at call {k} of {calls}");
+        if io.image().len() < image.len() {
+            cut += 1;
+        } else {
+            whole += 1;
+        }
+        // and the next one gets there
+        db.vacuum().unwrap_or_else(|e| panic!("a compaction after a power loss at call {k}: {e}"));
+        assert_eq!(answers(&db), expected, "compacted after a power loss at call {k}");
+        let len = io.image().len();
+        assert!(len <= small + small / 10, "after a power loss at call {k}: {len} bytes, {small} without one");
+    }
+    assert!(whole > 0 && cut > 0, "{whole} power losses left the file whole, {cut} left it shorter");
+}

@@ -626,6 +626,11 @@ impl Ivf {
                 let _ = p.cache.set(Arc::new(body));
             }
         }
+        if cp.compacting() {
+            for p in self.parts.iter_mut().flatten() {
+                p.blob = cp.settle_blob(p.blob)?;
+            }
+        }
         Ok(())
     }
 

@@ -353,6 +353,8 @@ impl DocTable {
             slots_blob.to_words(&mut row[5..9]);
             row[9] = d.slots.len() as u32;
         }
+        // while compacting: the names and slot lists that lie at the end of the file
+        self.rows.settle_blobs(cp, &[0, 5], |_| true)?;
         self.names.flush(cp)?;
         self.rows.flush(cp)
     }
@@ -824,6 +826,9 @@ impl Space {
             }
         }
         drop(runs);
+        if cp.compacting() {
+            self.settle_blobs(cp)?;
+        }
         {
             let _p = span(P::CpTermRows);
             self.term_rows.flush(cp)?;
@@ -904,6 +909,24 @@ impl Space {
         };
         let extra = SpaceExtra { novec: bytes(&self.novec)?, failed: bytes(&self.failed)?, last_error: self.last_error.clone() };
         Ok((snap, extra))
+    }
+
+    /// While compacting: the chunks, the runs of the terms and the group lists that lie at the
+    /// end of the file are written lower down and their rows changed to say where (the
+    /// documents' names and the partitions of the vector index move in their own flush).
+    /// Called once the changed terms are in their rows, before the rows are written.
+    fn settle_blobs(&mut self, cp: &mut Checkpoint<'_>) -> Result<()> {
+        self.slots.settle_blobs(cp, &[6], |_| true)?;
+        // a term of few postings has them in its row, where the addresses of the others are
+        let moved = self.term_rows.settle_blobs(cp, &[0, 6, 11], |row| !crate::lexical::row_is_inline(row))?;
+        if moved > 0 {
+            // what queries keep of a term says where its runs were
+            *self.warm.get_mut().unwrap() = Warm::default();
+        }
+        for g in 0..self.group_blobs.len() {
+            self.group_blobs[g] = cp.settle_blob(self.group_blobs[g])?;
+        }
+        Ok(())
     }
 
     /// Give everything the space holds in the file back to the store: its index was dropped.

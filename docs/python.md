@@ -24,6 +24,7 @@ db = qsql.connect("app.qsql")
 | `analyzer` | `"zh_tw"` | 新檔案預設的斷詞方式（檢索索引可以各自指定） |
 | `busy_timeout` | `5.0` | 等待其他執行緒的寫入交易最多幾秒，超過就丟 `BusyError` |
 | `background` | `True` | 是否由資料庫自己的執行緒補算 `ASYNC` 索引的向量、建置新世代。設成 `False` 時由您呼叫 `embed_pending()` |
+| `keep_free_pages` | `False` | 設成 `True` 時，關閉檔案不會順便把它縮小。見[維運](operations.md#檔案大小) |
 
 **一個檔案同時只能被一個行程開啟。** 第二個行程開啟時會得到 `BusyError`。多個程式要共用一個資料庫，請用 [server 模式](server.md)。
 
@@ -196,6 +197,7 @@ print(db.execute("SELECT count(*) FROM items WHERE price = 1.0").scalar())
 | 方法 | 說明 |
 |---|---|
 | `checkpoint()` | 立刻寫一個 checkpoint |
+| `vacuum()` | 把檔案裡空出來的空間還給檔案系統，回傳檔案少了多少位元組。見[維運](operations.md#檔案大小) |
 | `check()` | 檢查索引與資料是否一致，不一致就丟例外 |
 | `status()` | 資料庫的狀態（`dict`）：格式、大小、記憶體用量 |
 | `raw` | 這個連線背後的底層物件 `qsql.Database`（文件介面與驗收測試用的介面） |

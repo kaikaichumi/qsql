@@ -400,6 +400,7 @@ EXPLAIN 查詢
 | `SELECT analyzers()`、`SELECT analyze('zh_tw', '文字')` | 可用的斷詞方式；一段文字斷出來的詞 |
 | `SELECT check()` | 檢查索引與資料是否一致 |
 | `CHECKPOINT` | 立刻寫一個 checkpoint |
+| `VACUUM` | 把檔案裡空出來的空間還給檔案系統，結果是一列 `freed_bytes`（檔案少了多少位元組）。見[維運](operations.md#檔案大小) |
 
 ```sql
 SELECT analyze('zh_tw', '颱風假')
@@ -438,7 +439,7 @@ users 5 ['id'] ['users_email_key', 'users_age']
 | `LIKE ... ESCAPE`、`GLOB`、正規表示式 | |
 | JSON 運算子（`->`、`->>`）、向量運算子（`<->`） | `json_extract()`、`vector_distance()` |
 | `EXCEPT ALL`、`INTERSECT ALL` | |
-| `CREATE VIEW`、`CREATE TRIGGER`、`TRUNCATE`、`VACUUM` | `TRUNCATE` 用 `DELETE FROM 表` |
+| `CREATE VIEW`、`CREATE TRIGGER`、`TRUNCATE` | `TRUNCATE` 用 `DELETE FROM 表` |
 | 系統函式放在 `FROM` 裡 | 用 Python 的 `db.retrieval_indexes()`、`db.status()` 取得後再處理 |
 
 不支援的寫法會得到錯誤訊息，不會被悄悄忽略：

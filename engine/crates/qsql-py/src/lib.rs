@@ -232,8 +232,9 @@ impl PyDatabase {
     /// `dim` 0 makes a database whose documents have no vectors (tables and retrieval
     /// indexes over them bring their own). `manual_embedding` leaves chunks that wait for an
     /// asynchronous model to `embed_pending()` instead of a background thread.
+    /// `keep_free_pages` leaves the file at its size when it is closed (see `vacuum`).
     #[staticmethod]
-    #[pyo3(signature = (path, dim, attrs, analyzer = "zh_tw", stats_scope = "tenant", memory_budget = None, checkpoint_bytes = None, manual_embedding = false, busy_timeout = None))]
+    #[pyo3(signature = (path, dim, attrs, analyzer = "zh_tw", stats_scope = "tenant", memory_budget = None, checkpoint_bytes = None, manual_embedding = false, busy_timeout = None, keep_free_pages = false))]
     #[allow(clippy::too_many_arguments)]
     fn create(
         path: &str,
@@ -245,22 +246,23 @@ impl PyDatabase {
         checkpoint_bytes: Option<u64>,
         manual_embedding: bool,
         busy_timeout: Option<f64>,
+        keep_free_pages: bool,
     ) -> PyResult<Self> {
         let attrs = attrs
             .into_iter()
             .map(|(name, kind)| Ok((name, AttrType::parse(&kind).map_err(err)?)))
             .collect::<PyResult<Vec<_>>>()?;
         let schema = Schema { dim, attrs, analyzer: analyzer.to_string(), stats_scope: StatsScope::parse(stats_scope).map_err(err)? };
-        let options = Options { memory_budget, checkpoint_bytes, io: None, manual_embedding, busy_timeout: seconds(busy_timeout)?, ..Options::default() };
+        let options = Options { memory_budget, checkpoint_bytes, io: None, manual_embedding, busy_timeout: seconds(busy_timeout)?, keep_free_pages, ..Options::default() };
         Ok(track(Database::create_with(path, schema, options).map_err(err)?))
     }
 
     /// Open a database file. `busy_timeout` (seconds, default 5) is how long a statement
     /// waits for the write transaction of another thread before it fails as busy.
     #[staticmethod]
-    #[pyo3(signature = (path, memory_budget = None, checkpoint_bytes = None, manual_embedding = false, busy_timeout = None))]
-    fn open(py: Python<'_>, path: &str, memory_budget: Option<usize>, checkpoint_bytes: Option<u64>, manual_embedding: bool, busy_timeout: Option<f64>) -> PyResult<Self> {
-        let options = Options { memory_budget, checkpoint_bytes, io: None, manual_embedding, busy_timeout: seconds(busy_timeout)?, ..Options::default() };
+    #[pyo3(signature = (path, memory_budget = None, checkpoint_bytes = None, manual_embedding = false, busy_timeout = None, keep_free_pages = false))]
+    fn open(py: Python<'_>, path: &str, memory_budget: Option<usize>, checkpoint_bytes: Option<u64>, manual_embedding: bool, busy_timeout: Option<f64>, keep_free_pages: bool) -> PyResult<Self> {
+        let options = Options { memory_budget, checkpoint_bytes, io: None, manual_embedding, busy_timeout: seconds(busy_timeout)?, keep_free_pages, ..Options::default() };
         Ok(track(py.detach(|| Database::open_with(path, options)).map_err(err)?))
     }
 
@@ -367,6 +369,11 @@ impl PyDatabase {
     /// Write a checkpoint now (also done automatically and on close).
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.inner.checkpoint()).map_err(err)
+    }
+
+    /// Make the file as small as what it holds; returns the bytes it lost.
+    fn vacuum(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.inner.vacuum()).map_err(err)
     }
 
     /// Run SQL (see qsql_core::sql); `params` binds $1, $2, ...: None, bool, int, float, str,

@@ -44,7 +44,7 @@ use crate::retrieval::{self, Embedder};
 use crate::state::{Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
 use crate::table::{Fill, Overlay, RetrievalDef, TableOp, VectorSource, View};
 use crate::store::io::{FileIo, Io};
-use crate::store::{Store, StoreStats, PAGE};
+use crate::store::{SparsePages, Store, StoreStats, PAGE};
 use crate::text::Analyzer;
 
 /// The format of the files this engine writes. E12 (0.12.0) changed nothing in the file: it
@@ -67,6 +67,17 @@ const UNMEASURED: &str =
     "this kind of approximate search has not been measured yet, so it is answered exactly while background searches measure it";
 /// Log bytes between automatic checkpoints.
 const CHECKPOINT_BYTES: u64 = 64 << 20;
+/// A file is made smaller as it closes when at least this share of its pages is free, and
+/// at least `CLOSE_FREE_MIN` pages (1 MiB); at most `CLOSE_MOVE_MAX` pages (256 MiB) are moved
+/// at a time for it, so that closing stays a matter of a second. `VACUUM` has no such limits.
+const CLOSE_FREE_SHARE: f64 = 0.1;
+const CLOSE_FREE_MIN: u32 = 64;
+const CLOSE_MOVE_MAX: u32 = 16 * 1024;
+/// The most compacting checkpoints a `VACUUM` runs (it stops when one finds nothing to do).
+const VACUUM_PASSES: usize = 8;
+/// With fewer free pages than this and no room for a checkpoint's own snapshot and directory,
+/// a compaction has nothing to gain.
+const CHECKPOINT_PAGES_MIN: u32 = 4;
 /// Under a budget, a checkpoint also runs when the memory-only changes exceed this share of it.
 const DIRTY_SHARE: f64 = 0.25;
 /// The page pool never gets less than this.
@@ -123,6 +134,9 @@ pub struct Options {
     /// How long a thread waits for the write transaction another thread holds before its
     /// statement fails as busy (default 5 seconds).
     pub busy_timeout: Option<Duration>,
+    /// Leave the free pages in the file when it is closed (see `Core::vacuum`); by default a
+    /// file of which a quarter or more is free is made smaller as it closes.
+    pub keep_free_pages: bool,
 }
 
 /// See `Options.busy_timeout`.
@@ -552,6 +566,7 @@ pub struct Core {
     recent: Mutex<RecentDecisions>,
     memory_budget: Option<usize>,
     checkpoint_bytes: u64,
+    keep_free_pages: bool,
     read_only: bool,
     checkpoint_errors: Mutex<u64>,
     /// Set when the in-memory state may no longer match the log (a failure while applying a
@@ -600,9 +615,17 @@ impl Drop for Core {
         // the log since the last checkpoint, and the last measurements, so the next open is
         // fast and starts calibrated
         if !self.poisoned.load(Atomic::SeqCst) {
-            let unsaved = self.state.read().map(|st| st.spaces().any(|(_, sp)| sp.calib.lock().map(|c| c.unsaved > 0).unwrap_or(false))).unwrap_or(false);
-            if self.store.wal_bytes_since_checkpoint() > 0 || unsaved {
+            if self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
                 let _ = self.checkpoint();
+            }
+            // what the log and the pages written over left free goes back to the file system
+            let s = self.store.stats();
+            let free = s.pages - s.used_pages.min(s.pages);
+            if !self.keep_free_pages && free >= CLOSE_FREE_MIN && free as f64 >= CLOSE_FREE_SHARE * s.pages as f64 {
+                let _serial = self.commit_lock.lock();
+                // the log kept for replicas ends with the session
+                self.store.set_log_retention(0);
+                let _ = self.compact_locked(2, Some(CLOSE_MOVE_MAX), false);
             }
         }
     }
@@ -787,6 +810,7 @@ impl Core {
             recent: Mutex::new(RecentDecisions::default()),
             memory_budget: options.memory_budget,
             checkpoint_bytes: options.checkpoint_bytes.unwrap_or(CHECKPOINT_BYTES),
+            keep_free_pages: options.keep_free_pages,
             read_only: options.read_only,
             checkpoint_errors: Mutex::new(0),
             poisoned: AtomicBool::new(false),
@@ -2058,6 +2082,80 @@ impl Core {
         self.store.release(released);
         if self.memory_budget.is_some() {
             self.store.set_pool_budget(pool_pages(self.memory_budget, st.resident_bytes()) * PAGE);
+        }
+        Ok(())
+    }
+
+    /// Make the file as small as what it holds (SQL: `VACUUM`): what lies at its end is moved
+    /// into the free pages before it, and the file is cut there. Pages become free when rows
+    /// are deleted or written again, and when a checkpoint has passed the log; they are used
+    /// again by later writes, and without this the file never gets smaller. Nothing changes
+    /// for readers and writers except that they wait while it runs, as for a checkpoint; a
+    /// crash at any point leaves the file as it was or as it was meant to be. Shared pages
+    /// of which only a part has died are written again too (`Store::sparse_pages`), for
+    /// which the file may get longer before it gets shorter.
+    ///
+    /// Returns the bytes the file lost by the call, as whoever looks at its length before
+    /// and after finds them: 0 for a file that is as small as it gets, which is left as it
+    /// is, and 0 as well for one that got longer, which happens when changes that were in
+    /// the log only had to be written into pages first and no free ones took them.
+    pub fn vacuum(&self) -> Result<u64> {
+        self.check_poison()?;
+        let _serial = self.commit_lock.lock();
+        let before = self.store.file_len()?;
+        // what is in memory only goes to the file first; the pages it replaces become free
+        if self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
+            self.checkpoint_locked()?;
+        }
+        self.compact_locked(VACUUM_PASSES, None, true)?;
+        Ok(before.saturating_sub(self.store.file_len()?))
+    }
+
+    /// Whether a space holds measurements of its queries that no checkpoint has written.
+    fn unsaved_measurements(&self) -> bool {
+        self.state.read().map(|st| st.spaces().any(|(_, sp)| sp.calib.lock().map(|c| c.unsaved > 0).unwrap_or(false))).unwrap_or(false)
+    }
+
+    /// Checkpoints that move the end of the file down, until one finds nothing to move or
+    /// next to nothing is free (a checkpoint cannot use the pages it frees itself, so the
+    /// first can leave some for the second); at most `max_pages` moved in each. With
+    /// `repack` the first also writes the small blobs of shared pages again in which much
+    /// has died (`Store::sparse_pages`).
+    ///
+    /// Each of them is a checkpoint, with a snapshot and a directory written beside the ones
+    /// before: where no free pages take those, the file would get longer by them. So none
+    /// is made that has no room for them and nothing to gain: in a file without free pages,
+    /// and after one that moved nothing (the next would write them beyond the end, the one
+    /// after that back again, and the last of the passes would decide how the file is left).
+    fn compact_locked(&self, passes: usize, max_pages: Option<u32>, repack: bool) -> Result<()> {
+        let mut stuck = 0;
+        let mut idle = false;
+        for pass in 0..passes {
+            let s = self.store.stats();
+            let (pages, free) = (s.pages, s.pages - s.used_pages.min(s.pages));
+            // shared pages in which blobs have died are written again, once
+            let sparse = if repack && pass == 0 { self.store.sparse_pages() } else { SparsePages::default() };
+            if !self.store.checkpoint_room() && (idle || (pass == 0 && free < CHECKPOINT_PAGES_MIN && sparse.is_empty())) {
+                break;
+            }
+            let mut st = self.state.write().unwrap();
+            let mut cp = self.store.compaction(max_pages, stuck, sparse);
+            let bytes = st.checkpoint(&mut cp)?;
+            let released = cp.finish(&bytes, st.csn)?;
+            let (moved, was_stuck) = (released.moved(), stuck);
+            stuck = released.stuck();
+            self.store.release(released);
+            drop(st);
+            self.store.pack_kept_log()?;
+            self.store.truncate_tail()?;
+            let s = self.store.stats();
+            // nothing moved, nothing new that could, and the file as long as it was: that was
+            // it. As the file closes, a megabyte of free pages is not worth another round
+            idle = moved == 0 && stuck == was_stuck;
+            let little = max_pages.is_some() && s.pages - s.used_pages.min(s.pages) < CLOSE_FREE_MIN;
+            if (idle && s.pages == pages) || little {
+                break;
+            }
         }
         Ok(())
     }

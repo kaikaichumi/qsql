@@ -500,7 +500,48 @@ impl DiskMap {
                 }
             }
         }
+        if cp.compacting() {
+            self.settle_blobs(cp)?;
+            // a leaf that is gone keeps its page for the next split: not through a compaction
+            for &page in &self.free {
+                self.pages.drop_page(page as usize, cp);
+            }
+        }
         self.pages.flush(cp)
+    }
+
+    /// While compacting: the long rows kept at the end of the file are written lower down,
+    /// and the leaves that name them with their new addresses.
+    fn settle_blobs(&mut self, cp: &mut Checkpoint<'_>) -> Result<()> {
+        let mut unwritten = 0;
+        for li in 0..self.leaves.len() {
+            let at = self.leaves[li].page as usize;
+            let entries = {
+                let page = self.pages.page(at)?;
+                if !(0..count(&page)).any(|i| entry(&page, i).blob.is_some_and(|b| cp.unsettled(b))) {
+                    continue;
+                }
+                decode_leaf(&page)
+            };
+            let mut entries = entries;
+            let mut changed = false;
+            for e in &mut entries {
+                if let Some(old) = e.blob {
+                    let new = cp.settle_blob(old)?;
+                    changed |= new != old;
+                    e.blob = Some(new);
+                }
+            }
+            if changed {
+                self.pages.set(at, &encode_leaf(&entries))?;
+                unwritten += 1;
+                if unwritten == crate::paged::SETTLE_FLUSH {
+                    self.pages.flush(cp)?;
+                    unwritten = 0;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn page_for(&mut self, buf: &[u8]) -> Result<u32> {
@@ -523,7 +564,9 @@ impl DiskMap {
     fn place(&mut self, at: Option<usize>, mut entries: Vec<Stored>, appended: bool) -> Result<()> {
         let Some(i) = at else {
             let mut leaves = Vec::new();
-            for piece in pieces(entries, FILL) {
+            // the first entries of a map come sorted and all at once (a table loaded in one go,
+            // an index made over a table): their leaves are filled
+            for piece in pieces(entries, PAGE - 64) {
                 let page = self.page_for(&encode_leaf(&piece))?;
                 leaves.push(Leaf { first: piece[0].key.clone(), page, count: piece.len() as u32 });
             }
@@ -1672,5 +1715,43 @@ mod tests {
             let expect: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             assert_eq!(all(&m2, Bound::Unbounded, Bound::Unbounded), expect);
         }
+    }
+
+    /// A table loaded in one go, or an index made over one: the leaves of the first
+    /// checkpoint are full. Entries that come between them later split a leaf as before.
+    #[test]
+    fn the_first_leaves_of_a_map_are_full() {
+        let io: Arc<SimIo> = Arc::new(SimIo::new());
+        let store = Arc::new(Store::create(io, 64).unwrap());
+        let mut m = DiskMap::new(store.clone(), true);
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let row = |i: u32| (format!("k{:06}", i * 2).into_bytes(), vec![i as u8; 90]);
+        for i in 0..20_000 {
+            let (k, v) = row(i);
+            m.put(k.clone(), v.clone());
+            model.insert(k, v);
+        }
+        let checkpoint = |m: &mut DiskMap, seq: u64| {
+            let mut cp = store.checkpoint();
+            m.flush(&mut cp).unwrap();
+            let rel = cp.finish(&postcard::to_allocvec(&m.meta()).unwrap(), seq).unwrap();
+            store.release(rel);
+        };
+        checkpoint(&mut m, 1);
+        // an entry: its offset, the five bytes before the key, the key and the row
+        let bytes: usize = 20_000 * (2 + 5 + 7 + 90);
+        let full = bytes.div_ceil(PAGE - 64 - 104);
+        assert!(m.leaf_count() <= full, "{} leaves for {bytes} bytes; {full} when they are full", m.leaf_count());
+        assert_eq!(all(&m, Bound::Unbounded, Bound::Unbounded).len(), 20_000);
+        // rows between the others: every leaf they reach is split, and nothing is lost
+        for i in (0..20_000).step_by(40) {
+            let key = format!("k{:06}", i * 2 + 1).into_bytes();
+            m.put(key.clone(), vec![7; 90]);
+            model.insert(key, vec![7; 90]);
+        }
+        checkpoint(&mut m, 2);
+        let expect: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(all(&m, Bound::Unbounded, Bound::Unbounded), expect);
+        assert!(m.leaf_count() > full && m.leaf_count() <= full * 2 + 1, "{} leaves after the splits", m.leaf_count());
     }
 }

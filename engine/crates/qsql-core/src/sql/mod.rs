@@ -15,7 +15,7 @@
 //! [WITH c AS (SELECT ...)] SELECT [DISTINCT] ... FROM a [JOIN b ON ...] [LEFT JOIN c ON ...]
 //!     [WHERE ...] [GROUP BY ...] [HAVING ...] [UNION [ALL] | EXCEPT | INTERSECT SELECT ...]
 //!     [ORDER BY ... [DESC] [NULLS FIRST|LAST]] [LIMIT n | FETCH FIRST n ROWS ONLY] [OFFSET m]
-//! BEGIN | COMMIT | ROLLBACK | CHECKPOINT
+//! BEGIN | COMMIT | ROLLBACK | CHECKPOINT | VACUUM
 //!
 //! -- retrieval indexes over tables: every row is a document the engine chunks, analyzes and
 //! -- (with a model) embeds in the transaction that writes the row
@@ -155,6 +155,7 @@ fn execute(db: &Database, stmt: &Stmt, params: &[Value], own: bool) -> Result<Ro
         Stmt::Commit => Ok(Rows::one(&["csn"], vec![Value::Int(db.commit()? as i64)])),
         Stmt::Rollback => db.rollback().map(ok),
         Stmt::Checkpoint => db.checkpoint().map(ok),
+        Stmt::Vacuum => Ok(Rows::one(&["freed_bytes"], vec![Value::Int(db.vacuum()? as i64)])),
         Stmt::Put { doc_id, version, tenant, acl, attrs, chunks } => {
             let vector = |e: &Expr| -> Result<Vec<f32>> {
                 match e {

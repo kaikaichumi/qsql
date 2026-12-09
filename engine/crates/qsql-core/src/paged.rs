@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::store::{Checkpoint, PageBuf, Pod, Store, PAGE};
+use crate::store::{BlobRef, Checkpoint, PageBuf, Pod, Store, PAGE};
 
 /// What a checkpoint records about the array: rows, row length, and each page's location
 /// (0 for a page never written).
@@ -54,6 +54,9 @@ impl<T: Pod> Deref for Row<'_, T> {
 
 /// Pages read together by `page_seq` when they are consecutive on disk (256 KiB).
 const READ_AHEAD: u32 = 16;
+/// While the blobs an array's rows name are moved (`settle_blobs`), the changed pages are
+/// written every time there are this many: under a memory budget they are not all held.
+pub const SETTLE_FLUSH: usize = 256;
 
 static ZERO: [u64; PAGE / 8] = [0; PAGE / 8];
 
@@ -246,7 +249,26 @@ impl<T: Pod> PagedArray<T> {
                 s.mem = OnceLock::new();
             }
         }
+        if cp.compacting() {
+            // the pages written before, where they lie at the end of the file
+            for s in &mut self.slots {
+                if s.disk != 0 {
+                    s.disk = cp.settle_page(s.disk)?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Give page `p` back to the store; it reads as zeros until it is written again.
+    pub fn drop_page(&mut self, p: usize, cp: &mut Checkpoint<'_>) {
+        let s = &mut self.slots[p];
+        if s.disk != 0 {
+            cp.release_pages(s.disk, 1);
+            s.disk = 0;
+        }
+        s.mem = OnceLock::new();
+        s.dirty = false;
     }
 
     /// Give every page back to the store (the array is being dropped) and empty the array.
@@ -264,6 +286,54 @@ impl<T: Pod> PagedArray<T> {
     #[cfg(test)]
     pub fn dirty_pages(&self) -> usize {
         self.slots.iter().filter(|s| s.dirty).count()
+    }
+}
+
+impl PagedArray<u32> {
+    /// While compacting: the blobs whose addresses stand at the words `at` of the rows that
+    /// `holds` them are written lower down where they lie at the end of the file, and the
+    /// rows say where. Returns how many moved.
+    pub fn settle_blobs(&mut self, cp: &mut Checkpoint<'_>, at: &[usize], holds: impl Fn(&[u32]) -> bool) -> Result<u64> {
+        if !cp.compacting() {
+            return Ok(0);
+        }
+        let (per, w) = (self.per_page, self.row);
+        let (mut moved, mut unwritten) = (0u64, 0usize);
+        for p in 0..self.slots.len() {
+            let n = per.min(self.rows - p * per);
+            let mut changed: Vec<(usize, usize, BlobRef)> = Vec::new();
+            {
+                let page = self.page_seq(p)?;
+                for i in 0..n {
+                    let row = &page[i * w..(i + 1) * w];
+                    if !holds(row) {
+                        continue;
+                    }
+                    for &a in at {
+                        let old = BlobRef::from_words(&row[a..a + 4]);
+                        if cp.unsettled(old) {
+                            let new = cp.settle_blob(old)?;
+                            if new != old {
+                                changed.push((p * per + i, a, new));
+                            }
+                        }
+                    }
+                }
+            }
+            if changed.is_empty() {
+                continue;
+            }
+            moved += changed.len() as u64;
+            for (i, a, new) in changed {
+                new.to_words(&mut self.row_mut(i)?[a..a + 4]);
+            }
+            unwritten += 1;
+            if unwritten == SETTLE_FLUSH {
+                self.flush(cp)?;
+                unwritten = 0;
+            }
+        }
+        Ok(moved)
     }
 }
 

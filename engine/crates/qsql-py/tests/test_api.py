@@ -386,6 +386,81 @@ def test_one_opener_per_file(tmp_path):
         qsql.connect(tmp_path / "missing.qsql", create=False)
 
 
+def test_a_file_gives_back_the_room_of_rows_that_are_gone(tmp_path):
+    path = tmp_path / "v.qsql"
+
+    def fill(db, start):
+        db.executemany("INSERT INTO notes VALUES (?, ?)", [(i, "長文" * 2000 + str(i)) for i in range(start, start + 400)])
+        db.checkpoint()
+        db.execute("DELETE FROM notes WHERE id % 5 > 0")
+        db.checkpoint()
+
+    def sums(db):
+        return db.execute("SELECT count(*), sum(id), sum(length(body)) FROM notes").rows
+
+    # as it was: the file keeps its size
+    with qsql.connect(path, keep_free_pages=True) as db:
+        db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        fill(db, 0)
+        full, held = path.stat().st_size, sums(db)
+        assert held[0][0] == 80
+    assert path.stat().st_size == full
+
+    with qsql.connect(path, keep_free_pages=True) as db:
+        # asked for: with a transaction open, whose rows stay what they are
+        with db.transaction():
+            db.execute("INSERT INTO notes VALUES (-1, 'not yet committed')")
+            freed = db.vacuum()
+            assert freed == full - path.stat().st_size and freed > full // 2
+            assert sums(db)[0][0] == 81
+        assert db.execute("SELECT body FROM notes WHERE id = -1").rows == [("not yet committed",)]
+        db.execute("DELETE FROM notes WHERE id = -1")
+        assert sums(db) == held
+        db.check()
+        # in SQL, and there is next to nothing left to give back
+        again = db.execute("VACUUM")
+        assert again.columns == ["freed_bytes"] and again.rows[0][0] < 1 << 20
+        small = path.stat().st_size
+        fill(db, 1000)
+        grown, held = path.stat().st_size, sums(db)
+        assert grown > 2 * small
+    assert path.stat().st_size == grown
+
+    # and by itself when the file is closed
+    with qsql.connect(path) as db:
+        assert sums(db) == held
+    closed = path.stat().st_size
+    assert closed < grown * 2 // 3
+    with qsql.connect(path) as db:
+        assert sums(db) == held
+        db.check()
+    assert path.stat().st_size == closed
+
+
+def test_vacuum_leaves_a_file_that_has_nothing_to_give_as_it_is(tmp_path):
+    path = tmp_path / "full.qsql"
+    with qsql.connect(path, keep_free_pages=True) as db:
+        # a new file, then one with rows and nothing deleted: never longer afterwards
+        for rows in (0, 60, 600):
+            if rows:
+                db.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)")
+                db.executemany("INSERT OR REPLACE INTO notes VALUES (?, ?)", [(i, "一列文字" * (1 + i % 300)) for i in range(rows)])
+            db.checkpoint()
+            size = path.stat().st_size
+            for _ in range(4):
+                freed = db.vacuum()
+                assert path.stat().st_size <= size and freed == size - path.stat().st_size
+                size = path.stat().st_size
+            assert db.vacuum() == 0 and db.execute("VACUUM").rows == [(0,)] and path.stat().st_size == size
+        assert db.execute("SELECT count(*) FROM notes").scalar() == 600
+        # with changes that no checkpoint has written yet: what it says is what the file lost
+        for change in ("DELETE FROM notes WHERE id % 2 = 0", "UPDATE notes SET body = body || body WHERE id % 3 = 0", "DELETE FROM notes WHERE id < 500"):
+            db.execute(change)
+            size = path.stat().st_size
+            assert db.vacuum() == max(0, size - path.stat().st_size), change
+        db.check()
+
+
 def test_a_cursor_for_code_that_wants_one(db):
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
     cur = db.cursor()
