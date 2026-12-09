@@ -7,7 +7,7 @@ print(qsql.__version__, qsql.FORMAT)
 ```
 
 ```output
-0.13.0 qsql-e11/1
+0.14.0 qsql-e14/1
 ```
 
 ## 開啟：`qsql.connect`

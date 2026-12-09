@@ -73,7 +73,7 @@ print(call("POST", "/db/kb", {"dim": 0}))
 ```
 
 ```output
-(201, {'database': 'kb', 'format': 'qsql-e11/1', 'ok': True})
+(201, {'database': 'kb', 'format': 'qsql-e14/1', 'ok': True})
 ```
 
 執行 SQL。`sql` 可以有多個敘述，`params` 是參數的清單；回應的 `results` 每個敘述一項：
@@ -252,6 +252,7 @@ qsql-server --data-dir replica --port 7434 --replica-of http://127.0.0.1:7433 --
 ```
 
 - 副本不需要 embedding 模型：向量隨日誌一起過來。
+- 副本與主要 server 請用同一個版本的 `qsql-server`。副本是從主要 server 的檔案複本開始的，而 0.14.0 寫過的檔案，0.13.0 以前的版本打不開。升級時兩邊都換成新版，再重新複製一份檔案給副本。
 - 副本落後太多、主要 server 已經不保留那段日誌時，副本會結束並要求重新複製檔案。主要 server 重新啟動之後也是如此（保留的日誌只在執行期間有效）。
 - 副本與主要 server 之間是純 http。
 - 沒有自動的故障轉移。

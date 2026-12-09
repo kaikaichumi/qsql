@@ -135,11 +135,14 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   takes under 0.1 s. Kill the process at a dozen moments of a `vacuum()` (a child that
   prints a line before it starts; the parent sleeps and kills): every time the file
   opens, the sums over the table are the same, `check()` passes and the next `vacuum()`
-  reaches the size an undisturbed one does. The file format is 0.13.0's: a file this
-  build compacted must open in a program linked against the 0.13.0 engine (`check()`,
-  the same answers from a table, an index and `retrieve()`, a write and a checkpoint) and
-  come back to this build. A build without this: `VACUUM` is a syntax error and
-  `Connection` has no `vacuum`.
+  reaches the size an undisturbed one does. One `vacuum()` settles the file: a second one
+  right after it returns 0, at every size (the first build with `VACUUM` gave 3 pages
+  more the second time, and some files went back and forth between two lengths). A file
+  a killed process left (commits in the log, no checkpoint), opened and `vacuum()` at
+  once: it works and the answers are the same (that first build said `corrupt record blob
+  ... checksum mismatch` and the connection was of no use afterwards; the file itself was
+  untouched). A build without any of this: `VACUUM` is a syntax error and `Connection`
+  has no `vacuum`.
   At the server: `VACUUM` is answered 200 with `freed_bytes` equal to what the file under
   `--data-dir` lost, also while another session holds a transaction (no 409; that
   transaction then commits). The server never closes a file in order (it is stopped by
@@ -150,6 +153,32 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   the next commit, and `SELECT check()` passes on both. Send it again after more commits
   have arrived and no `CHECKPOINT`: compare `freed_bytes` with the length of the file
   before and after every time, here above all.
+- A file of an earlier version (0.14.0 changed the format to `qsql-e14/1`: long rows keep
+  only their rest in the blob, the rows of the terms lie in arrays by size, a chunk's term
+  list is delta varints). `engine/crates/qsql-core/tests/data/e11_clean.qsql` is a file
+  the engine of 0.13.0 wrote (`make/make_e11_fixture.rs` beside it printed what 0.13.0
+  answered; the Python test of this flow holds the answers), `e11_log.qsql` the same left
+  without a checkpoint. For a larger one, link a program against `engine/crates/qsql-core`
+  of `git archive v0.13.0` (a `CARGO_TARGET_DIR` of its own). With a copy of such a file:
+  opened with `keep_free_pages=True`, read and closed, it is the same bytes (0.13.0 still
+  opens it); `status()["storage"]["older_layouts"]` is `True`; `vacuum()` returns what
+  the file lost, `older_layouts` is `False`, every answer is what it was (text, vector,
+  hybrid with their scores, sums over a table with long rows), the next `vacuum()` gives
+  0, and after closing and opening it is the same again; then write to it. Sizes that
+  held: 20,000 passages with vectors of 1024 and a retrieval index, 491.5 MB as 0.13.0
+  left it, 297.8 MB after 1.2 s of `vacuum()` and 615.6 MB at most on the way (a file
+  without free pages: 359.3 to 292.8, 505.0 on the way); made by this build 293.9 MB
+  (text and index alone 99.9, 180.1 with 0.13.0); building it and querying it take what
+  they took (alternate the builds). Kill the process during that `vacuum()` at a dozen
+  moments: the file opens, answers the same, says `older_layouts` `True` or `False` (eight
+  and four of twelve on the 491.5 MB file), and the next `vacuum()` leaves `False` and the
+  size an undisturbed one reaches. The other way round must fail and say why: a
+  program linked against 0.13.0 on a file this build has written gives `this file's
+  snapshot format is version 14; this Qsql reads up to version 11` and leaves the file
+  byte for byte. At the server: `VACUUM` over HTTP does the same to a file under
+  `--data-dir`, and a replica started from a copy of the primary's file has to be the
+  same version. Files of a few pages come out some pages longer in the new layouts (five
+  arrays with a page each that is not full): compare sizes on files of megabytes.
 - A slowdown of a few percent in a short query does not show in `bench relational`, and
   hardly in time at all: two builds of the same source differed by 2 to 5% in lookups by
   primary key (where the code lies in the program does that). A count told what time
@@ -217,8 +246,8 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   fails with "failed to remove file ... qsql-server.exe" while a probe has that server
   running, and replaces the program the flows were driven with.
 - The Python tests (`engine/crates/qsql-py/tests`) skip docs/server.md when no server is
-  built beside them, which is the case in an export: set `QSQL_SERVER_EXE`, and 21 pass
-  instead of 20 with one skipped.
+  built beside them, which is the case in an export: set `QSQL_SERVER_EXE`, and 24 pass
+  instead of 23 with one skipped.
 - The harness tests need the harness's own environment (`harness/.venv`). To run them
   against the build under test without installing into it: copy the installed `qsql`
   folder alone into an empty directory, put that directory and the export's `harness/src`

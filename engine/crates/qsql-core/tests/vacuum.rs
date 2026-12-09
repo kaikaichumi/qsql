@@ -291,6 +291,207 @@ fn a_compaction_never_makes_a_file_longer() {
     assert_eq!(answers(&db), expected);
 }
 
+/// One compaction is enough, whatever lies where: the ones after it find nothing to do and
+/// leave the file at its length. Databases of many sizes, with their spaces laid out as now
+/// and as before E14, so that the log and the blobs of several pages come to lie at many
+/// places relative to the end the file can have. (The first build with `VACUUM` passed this
+/// for the sizes its tests had. What takes several pages in a row was measured there by a
+/// line that the compaction itself had moved down to make room for it: a log that had just
+/// got into that room lay above the line, counted as without a place again, and kept the
+/// line down. The passes went round until they were used up, the snapshot written behind
+/// the log at one of two places in turn, and the next `VACUUM` found the file three pages
+/// longer than it had to be.)
+#[test]
+fn one_compaction_is_enough_at_every_size() {
+    for k in 1..=7 {
+        for before_e14 in [false, true] {
+            let io = Arc::new(SimIo::new());
+            let what = format!("size {k}, layouts of before E14: {before_e14}");
+            let db = Database::create_with("v.qsql", schema(), Options { layouts_before_e14: before_e14, ..options(&io, None, true) }).unwrap();
+            build(&db, k);
+            let expected = answers(&db);
+            let before = io.image().len();
+            let freed = db.vacuum().unwrap() as usize;
+            let len = io.image().len();
+            assert!(freed > 0 && freed == before - len, "{what}: {before} bytes, {len} after a compaction that said {freed}");
+            for round in 0..4 {
+                assert_eq!((db.vacuum().unwrap(), io.image().len()), (0, len), "{what}: compaction {round} after the first");
+            }
+            let s = db.status().storage;
+            assert!(s.pages - s.used_pages < 90 + s.pages / 20, "{what}: {} of {} pages free", s.pages - s.used_pages, s.pages);
+            assert_eq!(answers(&db), expected, "{what}");
+            db.check().unwrap();
+        }
+    }
+}
+
+/// A file that was not closed in order is opened with commits in its log, and compacted
+/// before anything else is done: what the log held is written first, the database answers
+/// as before, and so does the file when it is opened again. The same for a file whose
+/// process ended without closing it and that is merely opened and closed: the log is in a
+/// checkpoint afterwards and the next open has nothing to replay. (The first build with
+/// `VACUUM` took such a file for checkpointed. Its compaction wrote what the log held, went
+/// on to move what lay at the end of the file, and read from pages it had not written yet.)
+#[test]
+fn a_file_opened_with_a_log_is_compacted_like_any_other() {
+    for before_e14 in [false, true] {
+        // (a budget under which a commit of this size is not followed by a checkpoint)
+        for budget in [None, Some(256 << 20)] {
+            let what = format!("layouts of before E14: {before_e14}, budget {budget:?}");
+            let opts = |io: &Arc<SimIo>| Options { layouts_before_e14: before_e14, ..options(io, budget, true) };
+            let io = Arc::new(SimIo::new());
+            let db = Database::create_with("v.qsql", schema(), opts(&io)).unwrap();
+            build(&db, 2);
+            // rows, long rows, documents and deletions that only the log holds
+            insert(&db, 300, 340, 5);
+            documents(&db, 500, 520, 3);
+            db.sql("DELETE FROM docs WHERE id % 11 = 3", &[]).unwrap();
+            db.begin().unwrap();
+            db.delete_document("d3").unwrap();
+            db.commit().unwrap();
+            let expected = answers(&db);
+            assert!(db.status().storage.wal_bytes_since_checkpoint > 0, "{what}");
+            // the process ends here: nothing is closed
+            std::mem::forget(db);
+            let image = io.image();
+
+            let io = Arc::new(SimIo::from_image(image.clone()));
+            let db = Database::open_with("v.qsql", opts(&io)).unwrap();
+            assert!(db.status().storage.wal_bytes_since_checkpoint > 0, "{what}: a log was replayed");
+            assert_eq!(answers(&db), expected, "{what}");
+            db.vacuum().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(db.status().storage.wal_bytes_since_checkpoint, 0, "{what}");
+            assert_eq!(answers(&db), expected, "{what}: after the compaction");
+            let len = io.image().len();
+            assert_eq!((db.vacuum().unwrap(), io.image().len()), (0, len), "{what}");
+            drop(db);
+            let db = Database::open_with("v.qsql", opts(&io)).unwrap();
+            assert_eq!(db.status().storage.wal_bytes_since_checkpoint, 0, "{what}");
+            assert_eq!(answers(&db), expected, "{what}: opened again");
+            drop(db);
+
+            // opened and closed, nothing else
+            let io = Arc::new(SimIo::from_image(image));
+            drop(Database::open_with("v.qsql", opts(&io)).unwrap());
+            let db = Database::open_with("v.qsql", opts(&io)).unwrap();
+            assert_eq!(db.status().storage.wal_bytes_since_checkpoint, 0, "{what}: the close before wrote no checkpoint");
+            assert_eq!(answers(&db), expected, "{what}: opened, closed and opened");
+        }
+    }
+}
+
+/// A file as a version before 0.14.0 left it: the rows of the terms in one array, every
+/// chunk's blob with a frequency beside each term, long rows whole in their blobs. This
+/// version reads it as it is, and what it makes there (here a second retrieval index) is
+/// laid out as now, beside the rest. `VACUUM` writes all of it as now: the file answers the
+/// same, says that nothing of the older kind is left, and is smaller than the same file
+/// compacted by a program that leaves the layouts alone. With and without a memory budget.
+#[test]
+fn a_compaction_writes_a_file_of_before_e14_in_the_layouts_of_now() {
+    let older = |io: &Arc<SimIo>, budget| Options { layouts_before_e14: true, ..options(io, budget, true) };
+    let io = Arc::new(SimIo::new());
+    {
+        let db = Database::create_with("v.qsql", schema(), older(&io, None)).unwrap();
+        build(&db, 4);
+        assert!(db.status().storage.older_layouts);
+    }
+    let image = io.image();
+    // compacted as it is
+    let kept = {
+        let io = Arc::new(SimIo::from_image(image.clone()));
+        let db = Database::open_with("v.qsql", older(&io, None)).unwrap();
+        db.vacuum().unwrap();
+        assert!(db.status().storage.older_layouts);
+        drop(db);
+        io.image().len()
+    };
+    for budget in [None, Some(3 << 20)] {
+        let io = Arc::new(SimIo::from_image(image.clone()));
+        let db = Database::open_with("v.qsql", options(&io, budget, true)).unwrap();
+        assert!(db.status().storage.older_layouts, "{budget:?}");
+        let expected = answers(&db);
+        // an index made now lies beside the older ones, and a row changed now beside the
+        // rows that lie whole in their blobs
+        db.sql("CREATE RETRIEVAL INDEX d_new ON docs (title) FILTER (n)", &[]).unwrap();
+        insert(&db, 5, 15, 3);
+        let top = |db: &Database| db.sql("SELECT id, score FROM retrieve(d_new, text => '颱風 申報') LIMIT 20", &[]).unwrap().pop().unwrap().rows;
+        let (mixed, new_index) = (answers(&db), top(&db));
+        assert!(mixed != expected && !new_index.is_empty());
+        db.checkpoint().unwrap();
+        assert!(db.status().storage.older_layouts, "{budget:?}: a checkpoint alone leaves the layouts");
+        let before = io.image().len();
+        let freed = db.vacuum().unwrap() as usize;
+        let len = io.image().len();
+        assert_eq!(freed, before - len, "{budget:?}");
+        assert!(!db.status().storage.older_layouts, "{budget:?}");
+        assert_eq!((answers(&db), top(&db)), (mixed.clone(), new_index.clone()), "{budget:?}");
+        db.check().unwrap();
+        // the same after the file was closed, and the compactions that follow find nothing
+        drop(db);
+        let db = Database::open_with("v.qsql", options(&io, budget, true)).unwrap();
+        assert!(!db.status().storage.older_layouts, "{budget:?}");
+        assert_eq!((answers(&db), top(&db)), (mixed.clone(), new_index.clone()), "{budget:?}");
+        assert_eq!((db.vacuum().unwrap(), io.image().len()), (0, len), "{budget:?}");
+        db.check().unwrap();
+        // changes go on as in any file
+        insert(&db, 20, 30, 4);
+        db.sql("DELETE FROM docs WHERE id % 4 = 1", &[]).unwrap();
+        db.checkpoint().unwrap();
+        db.check().unwrap();
+        // with an index and rows more than the file had when it was compacted as it was
+        assert!(len * 20 < kept * 19, "{budget:?}: {len} bytes in the layouts of now, {kept} as it was");
+    }
+}
+
+/// The power goes at one I/O call after another of the compaction that writes a file of
+/// before 0.14.0 in the layouts of now. The file opens, holds what it held in the one kind
+/// of layout or the other, and a compaction then finishes the work.
+#[test]
+fn a_power_loss_while_the_layouts_are_brought_up_loses_nothing() {
+    let io = Arc::new(SimIo::new());
+    {
+        let db = Database::create_with("v.qsql", schema(), Options { layouts_before_e14: true, ..options(&io, None, true) }).unwrap();
+        build(&db, 2);
+    }
+    let image = io.image();
+    let (expected, calls, small) = {
+        let io = Arc::new(SimIo::from_image(image.clone()));
+        let db = Database::open_with("v.qsql", options(&io, None, true)).unwrap();
+        let expected = answers(&db);
+        let before = io.calls();
+        db.vacuum().unwrap();
+        (expected, io.calls() - before, io.image().len())
+    };
+    assert!(calls > 100, "{calls} calls");
+    let step = (calls / 200).max(1);
+    let points: Vec<u64> = (1..=calls).filter(|k| *k <= 60 || *k + 30 > calls || k % step == 0).collect();
+    let (mut older, mut newer) = (0, 0);
+    for &k in &points {
+        let io = Arc::new(SimIo::from_image(image.clone()));
+        let db = Database::open_with("v.qsql", options(&io, if k % 3 == 0 { Some(3 << 20) } else { None }, true)).unwrap();
+        io.fail_after(k);
+        let r = db.vacuum();
+        assert!(r.is_err() && io.is_down(), "call {k} of {calls}: {r:?}");
+        // nothing is asked of a database whose compaction failed while it was writing the layouts
+        drop(db);
+        io.crash(k * 104_729);
+        let db = Database::open_with("v.qsql", options(&io, if k % 2 == 0 { Some(4 << 20) } else { None }, true)).unwrap_or_else(|e| panic!("after a power loss at call {k}: {e}"));
+        assert_eq!(answers(&db), expected, "after a power loss at call {k} of {calls}");
+        db.check().unwrap_or_else(|e| panic!("after a power loss at call {k}: {e}"));
+        if db.status().storage.older_layouts {
+            older += 1;
+        } else {
+            newer += 1;
+        }
+        db.vacuum().unwrap_or_else(|e| panic!("a compaction after a power loss at call {k}: {e}"));
+        assert!(!db.status().storage.older_layouts, "after a power loss at call {k}");
+        assert_eq!(answers(&db), expected, "compacted after a power loss at call {k}");
+        let len = io.image().len();
+        assert!(len <= small + small / 10, "after a power loss at call {k}: {len} bytes, {small} without one");
+    }
+    assert!(older > 0 && newer > 0, "{older} power losses left the file in the older layouts, {newer} in those of now");
+}
+
 /// Rows too long for a leaf lie as small blobs in pages they share. Every second one
 /// deleted leaves no page free, only pages half dead: moving the end of the file down, as a
 /// file gets it when it closes, gains nothing there. `VACUUM` writes what lives in such pages

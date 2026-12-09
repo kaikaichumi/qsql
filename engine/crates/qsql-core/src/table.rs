@@ -7,8 +7,10 @@
 //! leaves' first keys are resident, plus the entries changed since the last checkpoint (the
 //! delta). A checkpoint rewrites the leaves the delta touches, splitting a leaf that outgrows
 //! its page and merging one that shrinks. A row longer than `INLINE_MAX` bytes keeps its head
-//! in the leaf and the whole row in a blob, so a scan that needs only the leading columns
-//! never reads the long tail.
+//! in the leaf and the rest in a blob, so a scan that needs only the leading columns never
+//! reads the long tail. (Before E14 the blob held the whole row, the head a second time:
+//! such entries are read as they are until their row is written again, or a `VACUUM` writes
+//! all of them the new way: `DiskMap::rest_only`.)
 //!
 //! A write transaction never touches these maps: its changes live in an `Overlay` (row images
 //! and index entries relative to the committed maps, plus a working copy of the catalog) that
@@ -33,8 +35,13 @@ use crate::value::{decode_one, decode_row, decode_row_into, encode_key, encode_k
 pub const MAX_KEY: usize = 2048;
 /// A row up to this many bytes is stored whole in its leaf.
 const INLINE_MAX: usize = 2000;
-/// A longer row keeps this many leading bytes in the leaf; the whole row is a blob.
+/// A longer row keeps this many leading bytes in the leaf; the rest is a blob.
 const HEAD: usize = 1000;
+/// An entry's flags: the row is all in the leaf, or continues in a blob that holds all of
+/// it (as written before E14) or what comes after the head.
+const IN_LEAF: u8 = 0;
+const BLOB_WHOLE: u8 = 1;
+const BLOB_REST: u8 = 2;
 /// A leaf that has to be split is filled to this many bytes.
 const FILL: usize = PAGE * 3 / 4;
 /// A leaf smaller than this after a rewrite is merged into its right neighbour when both fit.
@@ -42,10 +49,11 @@ const MERGE_BELOW: usize = PAGE / 4;
 
 // ---- the ordered map ----
 
-/// A row as a scan sees it: whole, or the head of a long row with the address of all of it.
+/// A row as a scan sees it: whole, or the head of a long row with the address of the blob
+/// that holds the rest of it (`rest`) or all of it.
 pub enum RowRef<'a> {
     Full(&'a [u8]),
-    Split { head: &'a [u8], blob: BlobRef, store: &'a Store },
+    Split { head: &'a [u8], blob: BlobRef, rest: bool, store: &'a Store },
 }
 
 impl<'a> RowRef<'a> {
@@ -59,7 +67,13 @@ impl<'a> RowRef<'a> {
     pub fn full(&self) -> Result<Cow<'a, [u8]>> {
         match self {
             RowRef::Full(b) => Ok(Cow::Borrowed(b)),
-            RowRef::Split { blob, store, .. } => Ok(Cow::Owned(store.read_blob(*blob)?)),
+            RowRef::Split { blob, store, rest: false, .. } => Ok(Cow::Owned(store.read_blob(*blob)?)),
+            RowRef::Split { head, blob, store, rest: true } => {
+                let mut row = Vec::with_capacity(head.len() + blob.len as usize);
+                row.extend_from_slice(head);
+                row.extend_from_slice(&store.read_blob(*blob)?);
+                Ok(Cow::Owned(row))
+            }
         }
     }
 }
@@ -87,6 +101,8 @@ struct Stored {
     key: Vec<u8>,
     head: Vec<u8>,
     blob: Option<BlobRef>,
+    /// The blob holds what comes after the head, not the whole row.
+    rest: bool,
 }
 
 impl Stored {
@@ -99,6 +115,16 @@ struct EntryRef<'a> {
     key: &'a [u8],
     head: &'a [u8],
     blob: Option<BlobRef>,
+    rest: bool,
+}
+
+impl<'a> EntryRef<'a> {
+    fn row(&self, store: &'a Store) -> RowRef<'a> {
+        match self.blob {
+            Some(blob) => RowRef::Split { head: self.head, blob, rest: self.rest, store },
+            None => RowRef::Full(self.head),
+        }
+    }
 }
 
 fn count(page: &[u8]) -> usize {
@@ -106,12 +132,13 @@ fn count(page: &[u8]) -> usize {
 }
 
 /// Leaf layout: entry count (u16), one u16 offset per entry, then the entries in key order:
-/// key length (u16), flags (u8, 1 = the row continues in a blob), inline length (u16), the
-/// key, the inline bytes and, if flagged, the blob address (16 bytes).
+/// key length (u16), flags (u8: `IN_LEAF`, `BLOB_WHOLE` or `BLOB_REST`), inline length (u16),
+/// the key, the inline bytes and, if the row continues in a blob, its address (16 bytes).
 fn entry(page: &[u8], i: usize) -> EntryRef<'_> {
     let off = u16::from_le_bytes([page[2 + 2 * i], page[3 + 2 * i]]) as usize;
     let klen = u16::from_le_bytes([page[off], page[off + 1]]) as usize;
-    let split = page[off + 2] == 1;
+    let flags = page[off + 2];
+    let split = flags == BLOB_WHOLE || flags == BLOB_REST;
     let ilen = u16::from_le_bytes([page[off + 3], page[off + 4]]) as usize;
     let key = &page[off + 5..off + 5 + klen];
     let head = &page[off + 5 + klen..off + 5 + klen + ilen];
@@ -120,7 +147,7 @@ fn entry(page: &[u8], i: usize) -> EntryRef<'_> {
         let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
         BlobRef { page: w(0), off: w(1), len: w(2), crc: w(3) }
     });
-    EntryRef { key, head, blob }
+    EntryRef { key, head, blob, rest: flags == BLOB_REST }
 }
 
 fn encode_leaf(entries: &[Stored]) -> Vec<u8> {
@@ -130,7 +157,11 @@ fn encode_leaf(entries: &[Stored]) -> Vec<u8> {
     for (i, e) in entries.iter().enumerate() {
         out[2 + 2 * i..4 + 2 * i].copy_from_slice(&(pos as u16).to_le_bytes());
         out[pos..pos + 2].copy_from_slice(&(e.key.len() as u16).to_le_bytes());
-        out[pos + 2] = e.blob.is_some() as u8;
+        out[pos + 2] = match (e.blob.is_some(), e.rest) {
+            (false, _) => IN_LEAF,
+            (true, false) => BLOB_WHOLE,
+            (true, true) => BLOB_REST,
+        };
         out[pos + 3..pos + 5].copy_from_slice(&(e.head.len() as u16).to_le_bytes());
         pos += 5;
         out[pos..pos + e.key.len()].copy_from_slice(&e.key);
@@ -152,7 +183,7 @@ fn decode_leaf(page: &[u8]) -> Vec<Stored> {
     (0..count(page))
         .map(|i| {
             let e = entry(page, i);
-            Stored { key: e.key.to_vec(), head: e.head.to_vec(), blob: e.blob }
+            Stored { key: e.key.to_vec(), head: e.head.to_vec(), blob: e.blob, rest: e.rest }
         })
         .collect()
 }
@@ -253,11 +284,14 @@ pub struct DiskMap {
     /// Entries put (Some) or deleted (None) since the last checkpoint.
     delta: Delta,
     delta_bytes: usize,
+    /// Write long rows as before E14, the whole row in the blob: for the tests of reading
+    /// such entries, which the files of earlier versions hold.
+    whole: bool,
 }
 
 impl DiskMap {
     pub fn new(store: Arc<Store>, keep: bool) -> Self {
-        DiskMap { pages: PagedArray::new(store.clone(), PAGE, keep), store, leaves: Vec::new(), free: Vec::new(), delta: BTreeMap::new(), delta_bytes: 0 }
+        DiskMap { pages: PagedArray::new(store.clone(), PAGE, keep), store, leaves: Vec::new(), free: Vec::new(), delta: BTreeMap::new(), delta_bytes: 0, whole: false }
     }
 
     pub fn restore(store: Arc<Store>, meta: &MapMeta, keep: bool) -> Self {
@@ -268,6 +302,7 @@ impl DiskMap {
             free: meta.free.clone(),
             delta: BTreeMap::new(),
             delta_bytes: 0,
+            whole: false,
         }
     }
 
@@ -313,11 +348,7 @@ impl DiskMap {
         if i < count(&page) {
             let e = entry(&page, i);
             if e.key == key {
-                let row = match e.blob {
-                    Some(blob) => RowRef::Split { head: e.head, blob, store: &self.store },
-                    None => RowRef::Full(e.head),
-                };
-                return f(row).map(Some);
+                return f(e.row(&self.store)).map(Some);
             }
         }
         Ok(None)
@@ -367,11 +398,7 @@ impl DiskMap {
                 if beyond(hi, e.key) {
                     return Ok(());
                 }
-                let row = match e.blob {
-                    Some(blob) => RowRef::Split { head: e.head, blob, store: &self.store },
-                    None => RowRef::Full(e.head),
-                };
-                if !f(e.key, row)? {
+                if !f(e.key, e.row(&self.store))? {
                     return Ok(());
                 }
             }
@@ -406,11 +433,7 @@ impl DiskMap {
                 if below(lo, e.key) {
                     return Ok(());
                 }
-                let row = match e.blob {
-                    Some(blob) => RowRef::Split { head: e.head, blob, store: &self.store },
-                    None => RowRef::Full(e.head),
-                };
-                if !f(e.key, row)? {
+                if !f(e.key, e.row(&self.store))? {
                     return Ok(());
                 }
             }
@@ -436,17 +459,66 @@ impl DiskMap {
         }
     }
 
+    /// Long rows written before E14 lie whole in their blobs, their first `HEAD` bytes in the
+    /// leaf a second time. Write the blobs of such rows again without those bytes, within
+    /// this checkpoint (the old blobs go with it), and say so in the leaves, whose entries
+    /// keep their size. Returns how many rows that were. Rows changed since the last
+    /// checkpoint are left to `flush`, which is to follow in the same checkpoint.
+    pub fn rest_only(&mut self, cp: &mut Checkpoint<'_>) -> Result<u64> {
+        let mut changed = 0u64;
+        let mut todo: Vec<(usize, usize, BlobRef)> = Vec::new();
+        for l in 0..self.leaves.len() {
+            let p = self.leaves[l].page as usize;
+            {
+                let page = self.pages.page(p)?;
+                for i in 0..count(&page) {
+                    let off = u16::from_le_bytes([page[2 + 2 * i], page[3 + 2 * i]]) as usize;
+                    if page[off + 2] == BLOB_WHOLE {
+                        let e = entry(&page, i);
+                        // what was changed since the last checkpoint is written by `flush`
+                        if !self.delta.contains_key(e.key) {
+                            todo.push((off, e.head.len(), e.blob.expect("an entry with a blob")));
+                        }
+                    }
+                }
+            }
+            if todo.is_empty() {
+                continue;
+            }
+            for (off, head, blob) in todo.drain(..) {
+                let row = self.store.read_blob(blob)?;
+                let rest = row.get(head..).filter(|r| !r.is_empty()).ok_or_else(|| corrupt(format!("a long row of {} bytes with {head} of them in its leaf", row.len())))?;
+                let new = cp.blob(rest)?;
+                cp.release_blob(blob);
+                let page = self.pages.row_mut(p)?;
+                let klen = u16::from_le_bytes([page[off], page[off + 1]]) as usize;
+                let at = off + 5 + klen + head;
+                page[off + 2] = BLOB_REST;
+                for (j, w) in [new.page, new.off, new.len, new.crc].into_iter().enumerate() {
+                    page[at + j * 4..at + j * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                changed += 1;
+            }
+            // not all of a large table in memory before the first page of it is written
+            if l % 256 == 255 {
+                self.pages.flush(cp)?;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Write the delta into the leaves through the checkpoint.
     pub fn flush(&mut self, cp: &mut Checkpoint<'_>) -> Result<()> {
         if !self.delta.is_empty() {
             let delta = std::mem::take(&mut self.delta);
             self.delta_bytes = 0;
+            let whole = self.whole;
             let store_new = |cp: &mut Checkpoint<'_>, key: Vec<u8>, value: Vec<u8>| -> Result<Stored> {
                 if value.len() > INLINE_MAX {
-                    let blob = cp.blob(&value)?;
-                    Ok(Stored { key, head: value[..HEAD].to_vec(), blob: Some(blob) })
+                    let blob = cp.blob(if whole { &value } else { &value[HEAD..] })?;
+                    Ok(Stored { key, head: value[..HEAD].to_vec(), blob: Some(blob), rest: !whole })
                 } else {
-                    Ok(Stored { key, head: value, blob: None })
+                    Ok(Stored { key, head: value, blob: None, rest: false })
                 }
             };
             if self.leaves.is_empty() {
@@ -1100,6 +1172,8 @@ pub struct Tables {
     dropped: Vec<DiskMap>,
     store: Arc<Store>,
     keep: bool,
+    /// Write long rows as before E14 (`DiskMap::whole`): for tests.
+    pub whole_rows: bool,
 }
 
 fn corrupt(what: impl Into<String>) -> Error {
@@ -1108,7 +1182,7 @@ fn corrupt(what: impl Into<String>) -> Error {
 
 impl Tables {
     pub fn new(store: Arc<Store>, keep: bool) -> Self {
-        Tables { catalog: Catalog::default(), data: HashMap::new(), dropped: Vec::new(), store, keep }
+        Tables { catalog: Catalog::default(), data: HashMap::new(), dropped: Vec::new(), store, keep, whole_rows: false }
     }
 
     pub fn restore(store: Arc<Store>, meta: TablesMeta, keep: bool) -> Self {
@@ -1127,6 +1201,18 @@ impl Tables {
         t
     }
 
+    /// `DiskMap::rest_only` for every table and index.
+    pub fn rest_only(&mut self, cp: &mut Checkpoint<'_>) -> Result<u64> {
+        let mut changed = 0;
+        for data in self.data.values_mut() {
+            changed += data.rows.rest_only(cp)?;
+            for map in data.indexes.values_mut() {
+                changed += map.rest_only(cp)?;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Write every changed leaf through the checkpoint, release what was dropped, and return
     /// what the checkpoint records.
     pub fn checkpoint(&mut self, cp: &mut Checkpoint<'_>) -> Result<TablesMeta> {
@@ -1136,6 +1222,7 @@ impl Tables {
         let mut tables = Vec::with_capacity(self.data.len());
         for def in self.catalog.tables.values() {
             let data = self.data.get_mut(&def.id).ok_or_else(|| corrupt(format!("table {} has no data", def.name)))?;
+            data.rows.whole = self.whole_rows;
             data.rows.flush(cp)?;
             let mut indexes = Vec::with_capacity(def.indexes.len());
             for ix in &def.indexes {
@@ -1157,7 +1244,7 @@ impl Tables {
             let (pages, entries, blobs) = data.rows.storage()?;
             out.push((format!("table {}: rows", def.name), pages * PAGE as u64, entries));
             if blobs > 0 {
-                out.push((format!("table {}: long rows kept whole beside their leaf", def.name), blobs, 0));
+                out.push((format!("table {}: what long rows keep beside their leaf", def.name), blobs, 0));
             }
             for ix in &def.indexes {
                 if let Some(map) = data.indexes.get(&ix.id) {
@@ -1638,9 +1725,11 @@ mod tests {
         out
     }
 
+    /// Also with long rows as the versions before E14 wrote them (the whole row in its blob)
+    /// for the first rounds, and as now from then on: the leaves then hold both kinds.
     #[test]
     fn map_matches_a_model_through_checkpoints_splits_merges_and_reopen() {
-        for keep in [true, false] {
+        for (keep, old_first) in [(true, false), (false, false), (true, true), (false, true)] {
             let io: Arc<SimIo> = Arc::new(SimIo::new());
             let store = Arc::new(Store::create(io.clone(), 64).unwrap());
             let mut m = DiskMap::new(store.clone(), keep);
@@ -1649,6 +1738,7 @@ mod tests {
             let mut seq = 0u64;
             let mut most_leaves = 0;
             for round in 0..14 {
+                m.whole = old_first && round < 5;
                 // grow for eight rounds, then delete most of it
                 if round >= 8 {
                     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
@@ -1694,6 +1784,30 @@ mod tests {
                 assert_eq!(m.delta_bytes(), 0);
                 assert_eq!(all(&m, Bound::Unbounded, Bound::Unbounded), expect, "round {round}");
                 most_leaves = most_leaves.max(m.leaf_count());
+                // what the leaves hold of each kind, and what the blobs take: a row's head is
+                // in its leaf only
+                let (mut whole, mut rest, mut blob_bytes, mut long_bytes) = (0, 0, 0usize, 0usize);
+                for leaf in &m.leaves {
+                    let page = m.pages.page(leaf.page as usize).unwrap();
+                    for i in 0..count(&page) {
+                        let e = entry(&page, i);
+                        if let Some(b) = e.blob {
+                            let row = &model[e.key];
+                            assert_eq!(b.len as usize, if e.rest { row.len() - HEAD } else { row.len() });
+                            if e.rest {
+                                rest += 1;
+                            } else {
+                                whole += 1;
+                            }
+                            blob_bytes += b.len as usize;
+                            long_bytes += row.len();
+                        }
+                    }
+                }
+                assert_eq!(blob_bytes, long_bytes - rest * HEAD, "round {round}");
+                if round == 7 {
+                    assert!(rest > 100 && (whole > 50) == old_first && (whole == 0) != old_first, "{whole} rows whole in their blob, of {rest} the rest");
+                }
                 for _ in 0..200 {
                     let key = format!("k{:06}", rand(&mut x) % 20_000).into_bytes();
                     assert_eq!(m.get(&key).unwrap(), model.get(&key).cloned());
@@ -1709,6 +1823,32 @@ mod tests {
             }
             assert!(most_leaves > 20, "{most_leaves} leaves at most");
             assert!(m.leaf_count() < most_leaves / 8, "{} leaves left of {most_leaves} for {} entries", m.leaf_count(), model.len());
+            // the rows that lie whole in their blobs written as now, with changes that no
+            // checkpoint has written yet beside them: the same rows, none of them whole
+            let whole = |m: &DiskMap| {
+                let mut n = 0;
+                for leaf in &m.leaves {
+                    let page = m.pages.page(leaf.page as usize).unwrap();
+                    n += (0..count(&page)).filter(|&i| entry(&page, i).blob.is_some_and(|_| !entry(&page, i).rest)).count();
+                }
+                n as u64
+            };
+            let before = whole(&m);
+            assert_eq!(before > 0, old_first, "{before} rows whole in their blobs");
+            for i in 0..40u64 {
+                let key = format!("k{:06}", i * 499).into_bytes();
+                let value: Vec<u8> = (0..(i % 4) * 1500).map(|j| (j as u8) ^ (i as u8)).collect();
+                m.put(key.clone(), value.clone());
+                model.insert(key, value);
+            }
+            let mut cp = store.checkpoint();
+            assert_eq!(m.rest_only(&mut cp).unwrap(), before);
+            m.flush(&mut cp).unwrap();
+            let rel = cp.finish(&postcard::to_allocvec(&m.meta()).unwrap(), seq + 1).unwrap();
+            store.release(rel);
+            assert_eq!(whole(&m), 0);
+            let expect: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(all(&m, Bound::Unbounded, Bound::Unbounded), expect, "after the rows whole in their blobs were written as now");
             let store2 = Arc::new(Store::open(io, 64).unwrap());
             let meta: MapMeta = postcard::from_bytes(&store2.read_blob(store2.snapshot()).unwrap()).unwrap();
             let m2 = DiskMap::restore(store2, &meta, keep);

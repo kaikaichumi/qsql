@@ -34,9 +34,10 @@ use crate::error::{Error, Result};
 use crate::filter::{Columns, Filter, TENANT};
 use crate::hash::FastMap;
 use crate::int8::{Quantized, Sidecar};
-use crate::lexical::{self, Index, LexStats, Loaded, Posting, Postings, ScopeStats, EMPTY_ROW, MAX_LEN, MAX_TF, META_ROW};
+use crate::lexical::{self, get_varint, put_varint, Index, LexStats, Loaded, Posting, Postings, ScopeStats, MAX_LEN, MAX_TF};
 use crate::model::{AttrType, AttrValue, FusionProfile, Hit, Schema, StatsScope};
 use crate::paged::{PagedArray, PagedMeta};
+use crate::termrows::{SizedMeta, TermRows};
 use crate::prof::{span, P};
 use crate::store::{BlobRef, Checkpoint, Pod, Store};
 use crate::table::{Generations, RetrievalDef, TableOp, Tables, TablesMeta};
@@ -56,8 +57,12 @@ const SNAPSHOT_MAGIC: [u8; 4] = [0xFF, b'Q', b'S', b'N'];
 /// posting runs it points to may be in the forms E9 writes (see `lexical`), which earlier
 /// versions cannot read.
 /// E10 likewise: long posting runs may be in blocks. E11 added the generations of the
-/// retrieval indexes to the head.
-const SNAPSHOT_VERSION: u8 = 11;
+/// retrieval indexes to the head. E14 (there is no 12 or 13: those versions changed nothing
+/// in the file) added the layout of each space, the names of what a reader has to know
+/// beyond this version, and tells that a table's long rows may lie as E14 writes them (see
+/// `table`).
+const SNAPSHOT_VERSION: u8 = 14;
+const SNAPSHOT_E14: u8 = 14;
 const SNAPSHOT_E11: u8 = 11;
 const SNAPSHOT_E8: u8 = 8;
 /// E7's: one space, then the tables.
@@ -200,6 +205,62 @@ enum ColumnMeta {
 struct ChunkBlob {
     terms: Vec<(u32, u32)>,
     text: String,
+}
+
+impl ChunkBlob {
+    /// As a space of `layout` writes it. Before E14: every term with its frequency in the
+    /// order of the text (postcard), then the text. Of the list only the terms are ever
+    /// read, to take the chunk's postings out again; since E14 they stand in ascending
+    /// order, each as the difference to the one before, and take half the room (968 bytes
+    /// a passage before, of whose text 800).
+    fn encode(&self, layout: Layout) -> Result<Vec<u8>> {
+        if layout.chunk_blobs == 0 {
+            return postcard::to_allocvec(self).map_err(|e| Error::Storage(e.to_string()));
+        }
+        let mut ids: Vec<u32> = self.terms.iter().map(|&(t, _)| t).collect();
+        ids.sort_unstable();
+        let mut out = Vec::with_capacity(ids.len() * 2 + self.text.len() + 5);
+        put_varint(&mut out, ids.len() as u32);
+        let mut last = 0;
+        for t in ids {
+            put_varint(&mut out, t - last);
+            last = t;
+        }
+        out.extend_from_slice(self.text.as_bytes());
+        Ok(out)
+    }
+
+    fn decode(bytes: &[u8], layout: Layout) -> Option<ChunkBlob> {
+        if layout.chunk_blobs == 0 {
+            return postcard::from_bytes(bytes).ok();
+        }
+        let mut at = 0;
+        let n = get_varint(bytes, &mut at)? as usize;
+        let mut terms = Vec::with_capacity(n.min(bytes.len()));
+        let mut last = 0u32;
+        for _ in 0..n {
+            last = last.checked_add(get_varint(bytes, &mut at)?)?;
+            terms.push((last, 0));
+        }
+        Some(ChunkBlob { terms, text: String::from_utf8(bytes[at..].to_vec()).ok()? })
+    }
+}
+
+/// How a space writes what E14 changed. A space keeps the layout it was made with until a
+/// `VACUUM` writes it in the layout of now (`Space::to_layout`): one of a file written before
+/// E14 is read and written as it is, and what is made in that file afterwards (a retrieval
+/// index, a generation of one) is written the new way from the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layout {
+    /// How a chunk's blob is written (`ChunkBlob::encode`): 0 as before E14.
+    chunk_blobs: u8,
+    /// The rows of the terms by size (`termrows`), not in one array of whole rows.
+    sized_term_rows: bool,
+}
+
+impl Layout {
+    pub const BEFORE_E14: Layout = Layout { chunk_blobs: 0, sized_term_rows: false };
+    pub const E14: Layout = Layout { chunk_blobs: 1, sized_term_rows: true };
 }
 
 /// A chunk slot's row, decoded.
@@ -412,6 +473,15 @@ pub struct SpaceExtra {
     last_error: Option<String>,
 }
 
+/// What E14 added to a space's snapshot.
+#[derive(Default, Serialize, Deserialize)]
+pub struct SpaceExtra14 {
+    layout: Layout,
+    /// The rows of the terms where the layout keeps them by size (`Snapshot.term_rows` is
+    /// empty then).
+    term_rows: Option<SizedMeta>,
+}
+
 /// What a snapshot starts with since E8: the spaces that follow and the retrieval indexes.
 #[derive(Serialize, Deserialize)]
 struct Head {
@@ -427,9 +497,26 @@ struct Head11 {
     generations: Vec<(String, Generations)>,
 }
 
+/// The same since E14, with the names of what a program has to know to read this file that
+/// the version alone does not say: none so far. A program that meets a name it does not
+/// know refuses the file, so a later layout needs no new version, and a file that does not
+/// use it stays readable by the programs of before.
+#[derive(Serialize, Deserialize)]
+struct Head14 {
+    spaces: Vec<u32>,
+    retrievals: Vec<RetrievalDef>,
+    generations: Vec<(String, Generations)>,
+    needs: Vec<String>,
+    /// The tables may hold long rows as they were written before E14, whole in their blobs
+    /// (`table`): the file was written by such a version and has not been through a
+    /// `VACUUM` since.
+    whole_rows: bool,
+}
+
 /// A snapshot of any readable version, decoded.
 pub struct Decoded {
-    spaces: Vec<(u32, Snapshot, SpaceExtra)>,
+    whole_rows: bool,
+    spaces: Vec<(u32, Snapshot, SpaceExtra, SpaceExtra14)>,
     tables: TablesMeta,
     retrievals: Vec<RetrievalDef>,
     generations: Vec<(String, Generations)>,
@@ -474,7 +561,9 @@ pub struct Space {
     // lexical
     terms: DiskDict,
     /// Per term id: its row (see `lexical::META_ROW`).
-    term_rows: PagedArray<u32>,
+    term_rows: TermRows,
+    /// How this space writes what E14 changed.
+    layout: Layout,
     /// Terms changed since the last checkpoint.
     open: FastMap<u32, Postings>,
     /// The changes of the commit being applied, as (term, posting) in the order they were
@@ -632,7 +721,7 @@ impl Columns for Space {
 }
 
 impl Space {
-    pub fn new(schema: Schema, ann_seed: u64, store: Arc<Store>, keep: bool) -> Result<Self> {
+    pub fn new(schema: Schema, ann_seed: u64, store: Arc<Store>, keep: bool, layout: Layout) -> Result<Self> {
         let columns = schema
             .attrs
             .iter()
@@ -671,7 +760,8 @@ impl Space {
             live_docs: 0,
             empty_token_chunks: 0,
             terms: DiskDict::new(store.clone(), keep),
-            term_rows: PagedArray::new(store.clone(), META_ROW, keep),
+            term_rows: TermRows::new(&store, keep, layout.sized_term_rows),
+            layout,
             open: FastMap::default(),
             pending: Vec::new(),
             pending_scratch: Vec::new(),
@@ -704,8 +794,14 @@ impl Space {
     }
 
     /// The state a checkpoint recorded.
-    pub fn restore(s: Snapshot, x: SpaceExtra, store: Arc<Store>, keep: bool) -> Result<Self> {
-        let mut st = Space::new(s.schema, s.ann_seed, store.clone(), keep)?;
+    pub fn restore(s: Snapshot, x: SpaceExtra, x14: SpaceExtra14, store: Arc<Store>, keep: bool) -> Result<Self> {
+        if x14.layout.chunk_blobs > Layout::E14.chunk_blobs {
+            return Err(Error::Invalid("this file holds chunks written by a newer Qsql; open it with the version that wrote it, or a newer one".into()));
+        }
+        if x14.layout.sized_term_rows != x14.term_rows.as_ref().is_some_and(TermRows::valid) {
+            return Err(Error::Corrupt("snapshot".into(), "the rows of the terms are not as the space's layout has them".into()));
+        }
+        let mut st = Space::new(s.schema, s.ann_seed, store.clone(), keep, x14.layout)?;
         let width = st.width();
         st.csn = s.csn;
         st.docs = DocTable::restore(store.clone(), &s.docs, keep)?;
@@ -730,7 +826,7 @@ impl Space {
         st.live_docs = s.live_docs;
         st.empty_token_chunks = s.empty_token_chunks;
         st.terms = DiskDict::restore(store.clone(), &s.terms, keep);
-        st.term_rows = PagedArray::restore(store.clone(), &s.term_rows, keep);
+        st.term_rows = TermRows::restore(&store, &s.term_rows, x14.term_rows.as_ref(), keep);
         st.scope_ids = s.scopes.into_iter().collect();
         st.stats = s.stats;
         st.acl_sets = s.acl_sets;
@@ -787,9 +883,45 @@ impl Space {
         Ok(st)
     }
 
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Bring a space laid out as before E14 to `layout`, within this checkpoint, which then
+    /// records it so: the rows of the terms go into arrays by their size, and every chunk's
+    /// blob is written again in the shorter form (the old ones go with the checkpoint). The
+    /// runs of the terms, the vectors and everything else stay where they are. Under a
+    /// memory budget what has been rewritten is written out as it goes.
+    pub fn to_layout(&mut self, cp: &mut Checkpoint<'_>, layout: Layout) -> Result<()> {
+        if self.layout == layout {
+            return Ok(());
+        }
+        if layout.sized_term_rows && !self.term_rows.sized() {
+            let store = self.store.clone();
+            self.term_rows.to_sized(cp, &store, self.keep)?;
+        }
+        if layout.chunk_blobs != self.layout.chunk_blobs {
+            let per_page = self.slots.rows_per_page();
+            for s in 0..self.slots.rows() {
+                let r = BlobRef::from_words(&self.slots.row(s)?[6..10]);
+                if !r.is_none() {
+                    let blob = ChunkBlob::decode(&self.store.read_blob(r)?, self.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))?;
+                    let new = cp.blob(&blob.encode(layout)?)?;
+                    new.to_words(&mut self.slots.row_mut(s)?[6..10]);
+                    cp.release_blob(r);
+                }
+                if !self.keep && (s + 1) % (per_page * 64) == 0 {
+                    self.slots.flush_below(cp, (s + 1) / per_page)?;
+                }
+            }
+        }
+        self.layout = layout;
+        Ok(())
+    }
+
     /// Write every changed page, run, body, row and chunk through the checkpoint and return
     /// what the checkpoint records of the rest. Freed slots become reusable.
-    pub fn checkpoint(&mut self, cp: &mut Checkpoint<'_>) -> Result<(Snapshot, SpaceExtra)> {
+    pub fn checkpoint(&mut self, cp: &mut Checkpoint<'_>) -> Result<(Snapshot, SpaceExtra, SpaceExtra14)> {
         let calibration: Saved = self.calib.lock().unwrap().export();
         let fusion_profile = self.profile.as_ref().map(|(j, _)| j.clone());
         self.vectors.flush(cp)?;
@@ -802,8 +934,7 @@ impl Space {
         fresh.sort_by_key(|(s, _)| *s);
         for (s, blob) in fresh {
             if self.alive.get(s as usize) {
-                let bytes = postcard::to_allocvec(&blob).map_err(|e| Error::Storage(e.to_string()))?;
-                let r = cp.blob(&bytes)?;
+                let r = cp.blob(&blob.encode(self.layout)?)?;
                 r.to_words(&mut self.slots.row_mut(s as usize)?[6..10]);
             }
         }
@@ -818,7 +949,7 @@ impl Space {
         for t in changed {
             let mut p = open.remove(&t).expect("listed above");
             p.flush(&self.store, cp)?;
-            p.to_row(self.term_rows.row_mut(t as usize)?);
+            self.term_rows.update(t as usize, |row| p.to_row(row))?;
             // a term queries ask for stays decoded for them (E12): before, the first query
             // after a checkpoint read every changed term of its own again
             if let Some(l) = p.at_rest(!self.keep) {
@@ -863,6 +994,7 @@ impl Space {
             self.group_dirty[g] = false;
         }
         self.free.append(&mut self.free_pending);
+        let (term_rows, sized_term_rows) = self.term_rows.meta();
         let snap = Snapshot {
             schema: self.schema.clone(),
             csn: self.csn,
@@ -889,7 +1021,7 @@ impl Space {
             live_docs: self.live_docs,
             empty_token_chunks: self.empty_token_chunks,
             terms: self.terms.meta(),
-            term_rows: self.term_rows.meta(),
+            term_rows,
             scopes: self.scope_ids.iter().map(|(s, &i)| (s.clone(), i)).collect(),
             stats: self.stats.clone(),
             acl_sets: self.acl_sets.clone(),
@@ -908,7 +1040,7 @@ impl Space {
             Ok(out)
         };
         let extra = SpaceExtra { novec: bytes(&self.novec)?, failed: bytes(&self.failed)?, last_error: self.last_error.clone() };
-        Ok((snap, extra))
+        Ok((snap, extra, SpaceExtra14 { layout: self.layout, term_rows: sized_term_rows }))
     }
 
     /// While compacting: the chunks, the runs of the terms and the group lists that lie at the
@@ -917,8 +1049,7 @@ impl Space {
     /// Called once the changed terms are in their rows, before the rows are written.
     fn settle_blobs(&mut self, cp: &mut Checkpoint<'_>) -> Result<()> {
         self.slots.settle_blobs(cp, &[6], |_| true)?;
-        // a term of few postings has them in its row, where the addresses of the others are
-        let moved = self.term_rows.settle_blobs(cp, &[0, 6, 11], |row| !crate::lexical::row_is_inline(row))?;
+        let moved = self.term_rows.settle_blobs(cp)?;
         if moved > 0 {
             // what queries keep of a term says where its runs were
             *self.warm.get_mut().unwrap() = Warm::default();
@@ -1191,7 +1322,7 @@ impl Space {
         if r.is_none() {
             return Ok(ChunkBlob { terms: Vec::new(), text: String::new() });
         }
-        postcard::from_bytes(&self.store.read_blob(r)?).map_err(|e| Error::Corrupt(format!("chunk blob of slot {s}"), e.to_string()))
+        ChunkBlob::decode(&self.store.read_blob(r)?, self.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))
     }
 
     /// The text of a live chunk.
@@ -1204,7 +1335,7 @@ impl Space {
         let before = self.terms.len();
         let t = self.terms.intern(term.as_bytes())?;
         if t as usize == before {
-            self.term_rows.push(&EMPTY_ROW)?;
+            self.term_rows.push_empty()?;
         }
         Ok(t)
     }
@@ -1233,7 +1364,7 @@ impl Space {
             }
             if !self.open.contains_key(&t) && lexical::row_is_inline(&self.term_rows.row(t as usize)?) {
                 let asked = self.warm.get_mut().unwrap().take(t).is_some();
-                if let Some(mut grown) = lexical::apply_inline(self.term_rows.row_mut(t as usize)?, &group, &mut scratch) {
+                if let Some(mut grown) = self.term_rows.update(t as usize, |row| lexical::apply_inline(row, &group, &mut scratch))? {
                     if asked {
                         grown.set_hot();
                     }
@@ -2122,6 +2253,13 @@ pub struct State {
     keep: bool,
     /// See `set_warm_cap`.
     warm_cap: usize,
+    /// How the spaces made from here on are written.
+    layout: Layout,
+    /// See `Head14::whole_rows`.
+    whole_rows: bool,
+    /// The next checkpoint brings what is laid out as before E14 to the layouts of now
+    /// (`bring_up`).
+    bring_up: bool,
 }
 
 fn serialized<T: Serialize>(v: &T) -> Result<Vec<u8>> {
@@ -2129,10 +2267,13 @@ fn serialized<T: Serialize>(v: &T) -> Result<Vec<u8>> {
 }
 
 impl State {
-    pub fn new(schema: Schema, ann_seed: u64, store: Arc<Store>, keep: bool) -> Result<Self> {
+    pub fn new(schema: Schema, ann_seed: u64, store: Arc<Store>, keep: bool, layout: Layout) -> Result<Self> {
         let mut spaces = BTreeMap::new();
-        spaces.insert(0, Space::new(schema, ann_seed, store.clone(), keep)?);
-        Ok(State { csn: 0, spaces, dropped: Vec::new(), tables: Tables::new(store.clone(), keep), members: Arc::new(Members::new()), ann_seed, store, keep, warm_cap: WARM_DEFAULT })
+        spaces.insert(0, Space::new(schema, ann_seed, store.clone(), keep, layout)?);
+        let mut tables = Tables::new(store.clone(), keep);
+        // a program that lays out what it makes as before E14 writes long rows as then, too
+        tables.whole_rows = layout == Layout::BEFORE_E14;
+        Ok(State { csn: 0, spaces, dropped: Vec::new(), tables, members: Arc::new(Members::new()), ann_seed, store, keep, warm_cap: WARM_DEFAULT, layout, whole_rows: layout == Layout::BEFORE_E14, bring_up: false })
     }
 
     /// A snapshot as written by this version, by E7 (one space, then the tables) or by E5.5
@@ -2142,30 +2283,37 @@ impl State {
         let corrupt = |e: postcard::Error| Error::Corrupt("snapshot".into(), e.to_string());
         let Some(body) = bytes.strip_prefix(&SNAPSHOT_MAGIC[..]) else {
             let snap: Snapshot = postcard::from_bytes(bytes).map_err(corrupt)?;
-            return Ok(Decoded { spaces: vec![(0, snap, SpaceExtra::default())], tables: TablesMeta::default(), retrievals: Vec::new(), generations: Vec::new() });
+            return Ok(Decoded { whole_rows: true, spaces: vec![(0, snap, SpaceExtra::default(), SpaceExtra14::default())], tables: TablesMeta::default(), retrievals: Vec::new(), generations: Vec::new() });
         };
         match body.first() {
             Some(&SNAPSHOT_E7) => {
                 let (snap, rest): (Snapshot, &[u8]) = postcard::take_from_bytes(&body[1..]).map_err(corrupt)?;
                 let tables = postcard::from_bytes(rest).map_err(corrupt)?;
-                Ok(Decoded { spaces: vec![(0, snap, SpaceExtra::default())], tables, retrievals: Vec::new(), generations: Vec::new() })
+                Ok(Decoded { whole_rows: true, spaces: vec![(0, snap, SpaceExtra::default(), SpaceExtra14::default())], tables, retrievals: Vec::new(), generations: Vec::new() })
             }
             Some(&v) if (SNAPSHOT_E8..=SNAPSHOT_VERSION).contains(&v) => {
-                let (head, mut rest): (Head11, &[u8]) = if v >= SNAPSHOT_E11 {
+                let (head, mut rest): (Head14, &[u8]) = if v >= SNAPSHOT_E14 {
                     postcard::take_from_bytes(&body[1..]).map_err(corrupt)?
+                } else if v >= SNAPSHOT_E11 {
+                    let (h, rest): (Head11, &[u8]) = postcard::take_from_bytes(&body[1..]).map_err(corrupt)?;
+                    (Head14 { spaces: h.spaces, retrievals: h.retrievals, generations: h.generations, needs: Vec::new(), whole_rows: true }, rest)
                 } else {
                     let (h, rest): (Head, &[u8]) = postcard::take_from_bytes(&body[1..]).map_err(corrupt)?;
-                    (Head11 { spaces: h.spaces, retrievals: h.retrievals, generations: Vec::new() }, rest)
+                    (Head14 { spaces: h.spaces, retrievals: h.retrievals, generations: Vec::new(), needs: Vec::new(), whole_rows: true }, rest)
                 };
+                if let Some(name) = head.needs.first() {
+                    return Err(Error::Invalid(format!("this file uses \"{name}\", which this Qsql does not know. Open it with the version that wrote it, or a newer one")));
+                }
                 let mut spaces = Vec::with_capacity(head.spaces.len());
                 for id in head.spaces {
                     let (snap, r): (Snapshot, &[u8]) = postcard::take_from_bytes(rest).map_err(corrupt)?;
                     let (extra, r): (SpaceExtra, &[u8]) = postcard::take_from_bytes(r).map_err(corrupt)?;
+                    let (extra14, r): (SpaceExtra14, &[u8]) = if v >= SNAPSHOT_E14 { postcard::take_from_bytes(r).map_err(corrupt)? } else { (SpaceExtra14::default(), r) };
                     rest = r;
-                    spaces.push((id, snap, extra));
+                    spaces.push((id, snap, extra, extra14));
                 }
                 let tables = postcard::from_bytes(rest).map_err(corrupt)?;
-                Ok(Decoded { spaces, tables, retrievals: head.retrievals, generations: head.generations })
+                Ok(Decoded { whole_rows: head.whole_rows, spaces, tables, retrievals: head.retrievals, generations: head.generations })
             }
             Some(v) => Err(Error::Invalid(format!("this file's snapshot format is version {v}; this Qsql reads up to version {SNAPSHOT_VERSION}. Open it with the version that wrote it, or a newer one"))),
             None => Err(Error::Corrupt("snapshot".into(), "truncated".into())),
@@ -2173,10 +2321,10 @@ impl State {
     }
 
     /// The state a checkpoint recorded.
-    pub fn restore(d: Decoded, store: Arc<Store>, keep: bool) -> Result<Self> {
+    pub fn restore(d: Decoded, store: Arc<Store>, keep: bool, layout: Layout) -> Result<Self> {
         let mut spaces = BTreeMap::new();
-        for (id, snap, extra) in d.spaces {
-            let mut sp = Space::restore(snap, extra, store.clone(), keep)?;
+        for (id, snap, extra, extra14) in d.spaces {
+            let mut sp = Space::restore(snap, extra, extra14, store.clone(), keep)?;
             sp.id = id;
             spaces.insert(id, sp);
         }
@@ -2187,6 +2335,7 @@ impl State {
             sp.csn = csn;
         }
         let mut tables = Tables::restore(store.clone(), d.tables, keep);
+        tables.whole_rows = layout == Layout::BEFORE_E14;
         for def in d.retrievals {
             if !spaces.contains_key(&def.id) || tables.catalog.by_id(def.table).is_none() {
                 return Err(Error::Corrupt("snapshot".into(), format!("retrieval index {} without its space or table", def.name)));
@@ -2199,7 +2348,23 @@ impl State {
             }
             tables.catalog.generations.insert(name, g);
         }
-        Ok(State { csn, spaces, dropped: Vec::new(), tables, members, ann_seed, store, keep, warm_cap: WARM_DEFAULT })
+        Ok(State { csn, spaces, dropped: Vec::new(), tables, members, ann_seed, store, keep, warm_cap: WARM_DEFAULT, layout, whole_rows: d.whole_rows || layout == Layout::BEFORE_E14, bring_up: false })
+    }
+
+    /// Whether the file holds something laid out as before E14: a space (the documents', a
+    /// retrieval index, a generation of one) that was made by such a version, or possibly
+    /// long rows of a table.
+    pub fn older_layouts(&self) -> bool {
+        self.whole_rows || self.spaces.values().any(|sp| sp.layout() != Layout::E14)
+    }
+
+    /// Have the next checkpoint write what is laid out as before E14 the way it is written
+    /// now (`VACUUM` does). Returns whether there is something of the kind. If that
+    /// checkpoint fails, what is in memory is no longer what the file holds in every part,
+    /// and no other checkpoint may follow it.
+    pub fn bring_up(&mut self) -> bool {
+        self.bring_up = self.layout == Layout::E14 && self.older_layouts();
+        self.bring_up
     }
 
     /// Write every changed page, run, body, row and chunk of every space and table through
@@ -2209,23 +2374,33 @@ impl State {
         for mut sp in self.dropped.drain(..) {
             sp.release(cp)?;
         }
-        let head = Head11 {
+        if std::mem::take(&mut self.bring_up) {
+            self.tables.rest_only(cp)?;
+            self.whole_rows = false;
+            for sp in self.spaces.values_mut() {
+                sp.to_layout(cp, Layout::E14)?;
+            }
+        }
+        let head = Head14 {
             spaces: self.spaces.keys().copied().collect(),
             retrievals: self.tables.catalog.retrievals.values().map(|d| (**d).clone()).collect(),
             generations: self.tables.catalog.generations.iter().map(|(n, g)| (n.clone(), g.clone())).collect(),
+            needs: Vec::new(),
+            whole_rows: self.whole_rows,
         };
         let mut out = SNAPSHOT_MAGIC.to_vec();
         out.push(SNAPSHOT_VERSION);
         out.extend(serialized(&head)?);
         for (id, sp) in &mut self.spaces {
             sp.csn = self.csn;
-            let (mut snap, extra) = sp.checkpoint(cp)?;
+            let (mut snap, extra, extra14) = sp.checkpoint(cp)?;
             if *id != 0 {
                 // the memberships are the database's: written once, with the document space
                 snap.members.clear();
             }
             out.extend(serialized(&snap)?);
             out.extend(serialized(&extra)?);
+            out.extend(serialized(&extra14)?);
         }
         let _p = span(P::CpTables);
         out.extend(serialized(&self.tables.checkpoint(cp)?)?);
@@ -2310,7 +2485,7 @@ impl State {
         match op {
             TableOp::CreateRetrieval(def) | TableOp::CreateGeneration { def, .. } => {
                 let table = self.tables.catalog.by_id(def.table).cloned().ok_or_else(|| Error::Corrupt("tables".into(), format!("retrieval index {} on a missing table", def.name)))?;
-                let mut sp = Space::new(def.schema(&table)?, self.ann_seed, self.store.clone(), self.keep)?;
+                let mut sp = Space::new(def.schema(&table)?, self.ann_seed, self.store.clone(), self.keep, self.layout)?;
                 sp.members = self.members.clone();
                 sp.csn = self.csn;
                 sp.id = def.id;
@@ -2434,14 +2609,18 @@ mod tests {
         PreparedDoc { doc_id: format!("d{i:04}"), version, tenant: format!("t{}", i % 3), acl: vec![], attrs: vec![], chunks }
     }
 
-    fn checkpoint(st: &mut Space) -> (Snapshot, SpaceExtra) {
+    fn checkpoint(st: &mut Space) -> (Snapshot, SpaceExtra, SpaceExtra14) {
         let store = st.store.clone();
         let mut cp = store.checkpoint();
-        let (snap, extra) = st.checkpoint(&mut cp).unwrap();
+        let (snap, extra, extra14) = st.checkpoint(&mut cp).unwrap();
         let rel = cp.finish(&serialized(&snap).unwrap(), st.csn).unwrap();
         store.release(rel);
-        (snap, extra)
+        (snap, extra, extra14)
     }
+
+    /// Both ways of keeping loaded pages, and both layouts: the one of before E14 is what
+    /// the spaces of older files go on with.
+    const WAYS: [(bool, Layout); 4] = [(true, Layout::E14), (false, Layout::E14), (true, Layout::BEFORE_E14), (false, Layout::BEFORE_E14)];
 
     #[test]
     fn a_snapshot_from_a_newer_version_is_refused_by_name() {
@@ -2451,7 +2630,7 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a snapshot of an unknown version decoded"),
         };
-        assert!(e.contains("version 13") && e.contains("reads up to version 11"), "{e}");
+        assert!(e.contains("version 16") && e.contains("reads up to version 14"), "{e}");
         assert!(State::decode_snapshot(&SNAPSHOT_MAGIC).is_err());
     }
 
@@ -2471,8 +2650,8 @@ mod tests {
     fn exact_top_k_matches_the_full_ranking() {
         let dim = 1024;
         let schema = Schema { dim, attrs: vec![], analyzer: "zh_tw".into(), stats_scope: StatsScope::Tenant };
-        for keep in [true, false] {
-            let mut st = Space::new(schema.clone(), 1, store(), keep).unwrap();
+        for (keep, layout) in WAYS {
+            let mut st = Space::new(schema.clone(), 1, store(), keep, layout).unwrap();
             let mut x = 3u64;
             let unif = |x: &mut u64| (rand(x) >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
             // clustered vectors with exact duplicates, so ties and tiny distances occur; large
@@ -2508,8 +2687,8 @@ mod tests {
     #[test]
     fn bm25_matches_the_per_posting_formula_bit_for_bit() {
         let schema = Schema { dim: 2, attrs: vec![], analyzer: "zh_tw".into(), stats_scope: StatsScope::Tenant };
-        for keep in [true, false] {
-            let mut st = Space::new(schema.clone(), 1, store(), keep).unwrap();
+        for (keep, layout) in WAYS {
+            let mut st = Space::new(schema.clone(), 1, store(), keep, layout).unwrap();
             let mut x = 11u64;
             for i in 0..600 {
                 st.apply(&Op::Put(doc(i, 1, &mut x))).unwrap();
@@ -2554,8 +2733,8 @@ mod tests {
                 }
             }
             // the snapshot round-trips and the same answers come from the restored state
-            let (snap, extra) = checkpoint(&mut st);
-            let st2 = Space::restore(snap, extra, st.store.clone(), keep).unwrap();
+            let (snap, extra, extra14) = checkpoint(&mut st);
+            let st2 = Space::restore(snap, extra, extra14, st.store.clone(), keep).unwrap();
             assert_eq!(st2.chunks(), st.chunks());
             assert_eq!(st2.docs(), st.docs());
             assert_eq!(st2.terms(), 5);
@@ -2570,6 +2749,35 @@ mod tests {
             // nothing per term or per document stays resident under a budget
             if !keep {
                 assert!(st2.estimated_resident_bytes() < 64 * 1024, "{} bytes", st2.estimated_resident_bytes());
+            }
+            // a space laid out as before E14 written as now, with a change no checkpoint has
+            // seen yet: what it answered it answers, and the checkpoint records it so
+            let mut st2 = st2;
+            let op = Op::Put(doc(900, 1, &mut x));
+            st2.apply(&op).unwrap();
+            st.apply(&op).unwrap();
+            st2.settle().unwrap();
+            st.settle().unwrap();
+            let all = st.alive.clone();
+            let store = st2.store.clone();
+            let mut cp = store.checkpoint();
+            st2.to_layout(&mut cp, Layout::E14).unwrap();
+            let (snap, extra, extra14) = st2.checkpoint(&mut cp).unwrap();
+            let rel = cp.finish(&serialized(&snap).unwrap(), st2.csn).unwrap();
+            store.release(rel);
+            assert_eq!(extra14.layout, Layout::E14);
+            for sp in [st2, Space::restore(snap, extra, extra14, store.clone(), keep).unwrap()] {
+                assert_eq!((sp.layout(), sp.chunks(), sp.docs()), (Layout::E14, st.chunks(), st.docs()));
+                for terms in [t(&["alpha", "beta", "rare"]), t(&["gamma"]), t(&["alpha", "delta"])] {
+                    assert_eq!(sp.lexical_ranked(&terms, &all).unwrap(), reference(&st, &terms, &all), "{terms:?} after the space was written as now");
+                }
+                assert_eq!(sp.lexical_indexed().unwrap().len(), st.chunks());
+                assert_eq!(sp.base_rows().unwrap(), st.base_rows().unwrap());
+                sp.check_lexical().unwrap();
+                sp.check_ann().unwrap();
+                for s in sp.alive.ones() {
+                    assert_eq!(sp.text(s).unwrap(), st.text(s).unwrap(), "the text of slot {s}");
+                }
             }
         }
     }

@@ -23,6 +23,7 @@ mod lexical;
 pub mod model;
 pub mod retrieval;
 mod state;
+mod termrows;
 pub mod sql;
 pub mod store;
 mod paged;

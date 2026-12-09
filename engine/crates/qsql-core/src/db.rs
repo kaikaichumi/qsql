@@ -41,15 +41,16 @@ use crate::fusion::{self, Resolved};
 use crate::prof::{span, P};
 use crate::model::{AttrType, AttrValue, Channel, Details, DocumentInput, Fusion, FusionProfile, Hit, Plan, Query, Schema, SearchOutcome, StatsScope};
 use crate::retrieval::{self, Embedder};
-use crate::state::{Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
+use crate::state::{Layout, Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
 use crate::table::{Fill, Overlay, RetrievalDef, TableOp, VectorSource, View};
 use crate::store::io::{FileIo, Io};
 use crate::store::{SparsePages, Store, StoreStats, PAGE};
 use crate::text::Analyzer;
 
-/// The format of the files this engine writes. E12 (0.12.0) changed nothing in the file: it
-/// writes what 0.11.0 writes, and either opens the other's files.
-pub const FORMAT: &str = "qsql-e11/1";
+/// The format of the files this engine writes. E12 and E13 (0.12.0, 0.13.0) changed nothing
+/// in the file: they write what 0.11.0 writes, and each opens the others' files. E14 opens
+/// all of those, and what it has written none of them opens (they say so).
+pub const FORMAT: &str = "qsql-e14/1";
 /// Longest term kept, in bytes.
 const MAX_TERM: usize = 1024;
 const ANN_SEED: u64 = 0x5153_514C_4532_0001;
@@ -135,8 +136,14 @@ pub struct Options {
     /// statement fails as busy (default 5 seconds).
     pub busy_timeout: Option<Duration>,
     /// Leave the free pages in the file when it is closed (see `Core::vacuum`); by default a
-    /// file of which a quarter or more is free is made smaller as it closes.
+    /// file of which a tenth or more is free (`CLOSE_FREE_SHARE`) is made smaller as it closes.
     pub keep_free_pages: bool,
+    /// Write what is made from here on (a new database's documents, a retrieval index, a
+    /// generation of one) in the layouts of before E14. For the tests of those layouts, which
+    /// the spaces of files written by earlier versions go on with; the file is still one that
+    /// those versions refuse.
+    #[doc(hidden)]
+    pub layouts_before_e14: bool,
 }
 
 /// See `Options.busy_timeout`.
@@ -326,6 +333,9 @@ pub struct StorageStatus {
     pub memory_budget: Option<usize>,
     /// Failed checkpoints; commits are durable in the log regardless.
     pub checkpoint_errors: u64,
+    /// The file holds a retrieval index, documents or long rows laid out as a version before
+    /// 0.14.0 wrote them. `VACUUM` writes them as this version does, which takes less room.
+    pub older_layouts: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -844,7 +854,8 @@ impl Core {
         };
         let store = Arc::new(Store::create(io, pool_pages(options.memory_budget, 0))?);
         store.set_log_retention(options.log_retain_bytes);
-        let state = State::new(schema, ANN_SEED, store.clone(), options.memory_budget.is_none())?;
+        let layout = if options.layouts_before_e14 { Layout::BEFORE_E14 } else { Layout::E14 };
+        let state = State::new(schema, ANN_SEED, store.clone(), options.memory_budget.is_none(), layout)?;
         let db = Self::assemble(path, store, state, options);
         // the first checkpoint records the schema
         db.checkpoint()?;
@@ -864,7 +875,8 @@ impl Core {
         if snapshot.is_none() {
             return Err(Error::Corrupt("snapshot".into(), "the file has no checkpoint".into()));
         }
-        let mut state = State::restore(State::decode_snapshot(&store.read_blob(snapshot)?)?, store.clone(), keep)?;
+        let layout = if options.layouts_before_e14 { Layout::BEFORE_E14 } else { Layout::E14 };
+        let mut state = State::restore(State::decode_snapshot(&store.read_blob(snapshot)?)?, store.clone(), keep, layout)?;
         if state.csn != store.checkpoint_csn() {
             return Err(Error::Corrupt("snapshot".into(), format!("snapshot at csn {} but the checkpoint says {}", state.csn, store.checkpoint_csn())));
         }
@@ -2103,9 +2115,19 @@ impl Core {
         self.check_poison()?;
         let _serial = self.commit_lock.lock();
         let before = self.store.file_len()?;
+        // what a version before E14 wrote in the layouts it had is written as now, which
+        // takes less room: in one checkpoint, so that the file holds each part either way
+        let bring_up = self.state.write().unwrap().bring_up();
         // what is in memory only goes to the file first; the pages it replaces become free
-        if self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
-            self.checkpoint_locked()?;
+        if bring_up || self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
+            if let Err(e) = self.checkpoint_locked() {
+                if bring_up {
+                    // a part of it is in memory as it would have been written: no later
+                    // checkpoint may take that for what the file holds
+                    self.poisoned.store(true, Atomic::SeqCst);
+                }
+                return Err(e);
+            }
         }
         self.compact_locked(VACUUM_PASSES, None, true)?;
         Ok(before.saturating_sub(self.store.file_len()?))
@@ -2129,6 +2151,7 @@ impl Core {
     /// after that back again, and the last of the passes would decide how the file is left).
     fn compact_locked(&self, passes: usize, max_pages: Option<u32>, repack: bool) -> Result<()> {
         let mut stuck = 0;
+        let mut leave = false;
         let mut idle = false;
         for pass in 0..passes {
             let s = self.store.stats();
@@ -2139,7 +2162,7 @@ impl Core {
                 break;
             }
             let mut st = self.state.write().unwrap();
-            let mut cp = self.store.compaction(max_pages, stuck, sparse);
+            let mut cp = self.store.compaction(max_pages, stuck, leave, sparse);
             let bytes = st.checkpoint(&mut cp)?;
             let released = cp.finish(&bytes, st.csn)?;
             let (moved, was_stuck) = (released.moved(), stuck);
@@ -2153,6 +2176,14 @@ impl Core {
             // it. As the file closes, a megabyte of free pages is not worth another round
             idle = moved == 0 && stuck == was_stuck;
             let little = max_pages.is_some() && s.pages - s.used_pages.min(s.pages) < CLOSE_FREE_MIN;
+            if idle && stuck > 0 && !little {
+                // the room made for what takes pages in a row did not come in one piece:
+                // that stays where it is, and what a checkpoint writes last goes back to
+                // where there is room (while the log waited for a place it went behind the
+                // log, at one of two places in turn, and the file ended at one or the other)
+                (leave, stuck, idle) = (true, 0, false);
+                continue;
+            }
             if (idle && s.pages == pages) || little {
                 break;
             }
@@ -2676,6 +2707,7 @@ impl Core {
                 dirty_bytes: state.dirty_bytes(),
                 memory_budget: self.memory_budget,
                 checkpoint_errors: *self.checkpoint_errors.lock().unwrap(),
+                older_layouts: state.older_layouts(),
             },
             fusion_profile: st.profile.as_ref().and_then(|(j, _)| serde_json::from_str(j).ok()),
             retrieval,

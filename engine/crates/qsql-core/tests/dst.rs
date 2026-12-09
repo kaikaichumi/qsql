@@ -10,6 +10,11 @@ fn power_loss_at_random_points_keeps_every_acknowledged_commit() {
     assert!(r.writes_dropped > 0 && r.writes_torn > 0, "the device never lost or tore a write: {r:?}");
     // files were compacted along the way, and the power went in the middle of that too
     assert!(r.vacuums > 20 && r.vacuumed_bytes > 0 && r.vacuum_crashes > 10, "{r:?}");
+    // half of the rounds began as files of before 0.14.0 do: compactions wrote what such a
+    // file holds in the layouts of now, and the power went in the middle of that as well
+    assert!(r.brought_up > 5 && r.brought_up_crashes > 2, "{r:?}");
+    // and files were compacted as they were opened after a power loss, before anything else
+    assert!(r.vacuums_on_open >= 100, "{r:?}");
     // generations of a retrieval index were started, switched to and dropped along the way
     let moves: Vec<usize> = qsql_core::dst::GENERATION_MOVES.iter().map(|m| m.load(std::sync::atomic::Ordering::Relaxed)).collect();
     assert!(moves.iter().all(|&m| m > 0), "generation moves (started, switched, dropped): {moves:?}");

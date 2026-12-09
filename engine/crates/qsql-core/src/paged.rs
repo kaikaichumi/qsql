@@ -260,6 +260,29 @@ impl<T: Pod> PagedArray<T> {
         Ok(())
     }
 
+    /// Write the dirty pages before page `below` through the checkpoint, as `flush` does:
+    /// for whoever fills or rewrites an array from its first page on within one checkpoint,
+    /// and under a memory budget must not keep all of it in memory until the end.
+    pub fn flush_below(&mut self, cp: &mut Checkpoint<'_>, below: usize) -> Result<()> {
+        let below = below.min(self.slots.len());
+        for s in &mut self.slots[..below] {
+            if !s.dirty {
+                continue;
+            }
+            let m = s.mem.get().expect("a dirty page is in memory");
+            let new = cp.page(page_bytes(m))?;
+            if s.disk != 0 {
+                cp.release_pages(s.disk, 1);
+            }
+            s.disk = new;
+            s.dirty = false;
+            if !self.keep {
+                s.mem = OnceLock::new();
+            }
+        }
+        Ok(())
+    }
+
     /// Give page `p` back to the store; it reads as zeros until it is written again.
     pub fn drop_page(&mut self, p: usize, cp: &mut Checkpoint<'_>) {
         let s = &mut self.slots[p];

@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "qsql-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "crc32fast",
  "postcard",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "qsql-py"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "pyo3",
  "qsql-core",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "qsql-server"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "qsql-core",
  "serde_json",

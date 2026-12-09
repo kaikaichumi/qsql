@@ -6,10 +6,12 @@ that belong to their thread, the exceptions, one opener per file.
 
 import concurrent.futures
 import json
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -459,6 +461,63 @@ def test_vacuum_leaves_a_file_that_has_nothing_to_give_as_it_is(tmp_path):
             size = path.stat().st_size
             assert db.vacuum() == max(0, size - path.stat().st_size), change
         db.check()
+
+
+def test_a_file_of_0_13_is_read_as_it_is_and_vacuum_writes_it_as_this_version_does(tmp_path):
+    # a file the engine of 0.13.0 wrote (the fixture of the engine's own upgrade tests), and
+    # what 0.13.0 answered from it (qsql-core/tests/data/make/make_e11_fixture.rs printed it)
+    source = Path(__file__).resolve().parents[2] / "qsql-core" / "tests" / "data" / "e11_clean.qsql"
+    if not source.exists():
+        pytest.skip("the engine's fixtures are not beside this package")
+    path = tmp_path / "from_0_13.qsql"
+    shutil.copyfile(source, path)
+    written = path.stat().st_size
+
+    def vector(k):
+        return [((k * k + k * 37 + d * 29 + d * d * k) % 211) / 211.0 for d in range(8)]
+
+    def answers(db):
+        return (
+            db.execute("SELECT count(*), sum(length(body)), max(length(body)) FROM papers").rows,
+            db.execute("SELECT id, score FROM retrieve(papers_ri, text => '颱風 w17 詞5') LIMIT 4").rows,
+            db.execute("SELECT id, score FROM retrieve(papers_ri, vector => ?) LIMIT 4", (vector(77),)).rows,
+            db.execute("SELECT id FROM retrieve(papers_ri, text => '所得稅 w123', vector => ?) LIMIT 5", (vector(9),)).rows,
+            db.execute("SELECT id, score FROM retrieve(notes_ri, text => '颱風 補課 安排') LIMIT 3").rows,
+        )
+
+    told = (
+        [(54, 137443, 12778)],
+        [(56, 4.302324430421835), (21, 4.275796924404506), (46, 4.089326762976012), (12, 2.7092389447515104)],
+        [(43, 0.5326221585273743), (19, 0.6143064498901367), (1, 0.6357957124710083), (42, 0.6420007944107056)],
+        [(31,), (2,), (33,), (19,), (16,)],
+        [(15, 30.625157784659933), (16, 30.625157784659933), (1, 4.1004791322106495)],
+    )
+    # opened, read and closed, the file is the one 0.13.0 left (which 0.13.0 still opens)
+    with qsql.connect(path, keep_free_pages=True) as db:
+        assert db.status()["storage"]["older_layouts"] is True
+        assert answers(db) == told
+        db.check()
+    assert path.read_bytes() == source.read_bytes()
+
+    with qsql.connect(path) as db:
+        freed = db.vacuum()
+        assert freed == written - path.stat().st_size and freed > written // 4
+        assert db.status()["storage"]["older_layouts"] is False
+        assert answers(db) == told
+        assert db.vacuum() == 0
+        db.check()
+    small = path.stat().st_size
+
+    with qsql.connect(path) as db:
+        assert db.status()["storage"]["older_layouts"] is False and answers(db) == told
+        # and it is written to like a file this version made
+        db.execute("INSERT INTO papers VALUES (?, ?, ?, ?, ?)", (700, "之後 寫入 的 論文", "zznewpaper 的 內容 " * 500, vector(700), "t9"))
+        db.execute("UPDATE papers SET body = body || ' zznewpaper' WHERE id = 499")
+        assert db.execute("SELECT id FROM retrieve(papers_ri, text => 'zznewpaper') ORDER BY id LIMIT 9").rows == [(499,), (700,)]
+        db.execute("DELETE FROM papers WHERE id IN (499, 700)")
+        assert answers(db)[0] == [(53, 137443 - 12753, 12778)]
+        db.check()
+    assert path.stat().st_size <= small + (1 << 20)
 
 
 def test_a_cursor_for_code_that_wants_one(db):

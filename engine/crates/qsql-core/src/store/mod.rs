@@ -1036,6 +1036,7 @@ impl Store {
     pub fn wal_replay(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<usize> {
         let mut pos = self.inner.lock().unwrap().sb.wal;
         let mut n = 0usize;
+        let mut bytes = 0u64;
         let mut hdr = [0u8; FRAME_HDR];
         loop {
             let remaining = pos.seg_pages as usize * PAGE - pos.off as usize;
@@ -1075,19 +1076,23 @@ impl Store {
             }
             f(csn, &payload)?;
             n += 1;
+            bytes += (FRAME_HDR + len) as u64;
             pos.off += (FRAME_HDR + len) as u32;
             pos.prev_crc = crc;
         }
         let mut g = self.inner.lock().unwrap();
         g.wal = pos;
-        g.wal_since = 0;
+        // what was replayed is in no checkpoint: it counts like what this session logs (as
+        // 0, a database opened with a log and closed without a commit left the log to be
+        // replayed by every open after it, and a compaction took the file for checkpointed)
+        g.wal_since = bytes;
         Ok(n)
     }
 
     /// Start a checkpoint: pages and blobs written through it become visible to future opens
     /// once `finish` succeeds.
     pub fn checkpoint(&self) -> Checkpoint<'_> {
-        Checkpoint { store: self, slabs: Vec::new(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: None, hint: [1; HINTS], sparse: Vec::new(), moved: 0, stuck: 0, log_seg: None, floor: 0, last: false }
+        Checkpoint { store: self, slabs: Vec::new(), own_slabs: Default::default(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: None, end: 0, leave: false, hint: [1; HINTS], sparse: Vec::new(), moved: 0, stuck: 0, log_seg: None, floor: 0, last: false }
     }
 
     /// Start a checkpoint that also moves what lies at the end of the file into the free
@@ -1098,21 +1103,31 @@ impl Store {
     ///
     /// One such checkpoint cannot use the pages it frees itself, and what takes several pages
     /// in a row may find no room among single free pages: `stuck` is what the checkpoint
-    /// before this one could not bring below the end it aimed at (`Released::stuck`; 0 for
-    /// the first). This one aims lower by as much for everything else, which makes the room
-    /// in one piece.
+    /// before this one could not bring below the end the file could have
+    /// (`Released::stuck`; 0 for the first). This one aims lower by as much for single pages
+    /// and small blobs, which makes the room in one piece before that end. What takes
+    /// several pages is measured by the end itself: where it lies below it, it is where it
+    /// may be. (Measured by the lowered line, a log that had just moved into the room made
+    /// for it lay above the line again, counted as stuck again and kept the line low; that
+    /// went round for as many compactions as were allowed, the file a few pages longer
+    /// after every second one.)
+    ///
+    /// `leave`: the compactions before this one made no room for what is stuck. It stays
+    /// where it is now, nothing is kept free for it, and the snapshot is written where there
+    /// is room, not behind the log.
     ///
     /// `max_pages`: move at most about so many pages, the last ones of the file.
     ///
     /// `sparse`: shared pages whose small blobs are written again as well, so that the pages
     /// come free (`sparse_pages`; `SparsePages::default()` for none).
-    pub fn compaction(&self, max_pages: Option<u32>, stuck: u32, sparse: SparsePages) -> Checkpoint<'_> {
+    pub fn compaction(&self, max_pages: Option<u32>, stuck: u32, leave: bool, sparse: SparsePages) -> Checkpoint<'_> {
         let g = self.inner.lock().unwrap();
         let used = g.used.iter().map(|w| w.count_ones()).sum::<u32>();
         // what the checkpoint writes besides: the snapshot, the directory, and the pages that
         // hold the addresses of what moves (a guess; what finds no room stays where it is)
         let reserve = g.sb.snapshot.len.div_ceil(PAGE as u32) + directory_pages_for(g.pages) + used / 64 + 8;
-        let mut cut = (used + reserve).saturating_sub(stuck).clamp(1, g.pages);
+        let end = (used + reserve).clamp(1, g.pages);
+        let mut cut = end.saturating_sub(stuck).max(1);
         if let Some(max) = max_pages {
             // the page above which that many are in use
             let (mut p, mut above) = (g.pages, 0u32);
@@ -1122,15 +1137,16 @@ impl Store {
             }
             cut = p;
         }
+        let end = end.max(cut);
         let sparse = sparse.0;
         let at = g.wal;
         drop(g);
-        let mut cp = Checkpoint { store: self, slabs: Vec::new(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: Some(cut), hint: [1; HINTS], sparse, moved: 0, stuck: 0, log_seg: None, floor: 0, last: false };
+        let mut cp = Checkpoint { store: self, slabs: Vec::new(), own_slabs: Default::default(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: Some(cut), end, leave, hint: [1; HINTS], sparse, moved: 0, stuck: 0, log_seg: None, floor: 0, last: false };
         // the log's new place first: a segment needs pages in a row, and what moves down
         // leaves none (see `move_log`)
         let large = at.seg_pages > SEGMENT_PAGES;
-        if large || at.page >= cut {
-            cp.log_seg = cp.take_low(SEGMENT_PAGES, cut);
+        if !leave && (large || at.page >= end) {
+            cp.log_seg = cp.take_low(SEGMENT_PAGES, end);
             if cp.log_seg.is_none() {
                 // no room below the end the file is to have: as low as it goes for now. The
                 // next compaction makes room below it (`stuck`), and the one after finds it,
@@ -1310,12 +1326,21 @@ pub struct Checkpoint<'a> {
     store: &'a Store,
     /// The shared pages being filled: the page and its bytes so far.
     slabs: Vec<(u32, Vec<u8>)>,
+    /// The shared pages this checkpoint has opened, each with the bytes of the blobs it
+    /// wrote there and gave back again (`release_blob`): what such a page holds alive is
+    /// known when the checkpoint ends, less these.
+    own_slabs: std::collections::HashMap<u32, u32>,
     allocated: Vec<(u32, u32)>,
     crc_updates: Vec<(u32, u32)>,
     live_updates: Vec<(u32, u32)>,
     frees: Vec<(u32, u32)>,
     /// A compaction: what lies at or above this page is to move below it.
     cut: Option<u32>,
+    /// A compaction: the page the file could end before. `cut` is lower by what the
+    /// compaction before this one found no room for (see `Store::compaction`).
+    end: u32,
+    /// A compaction that leaves what is stuck where it is (see `Store::compaction`).
+    leave: bool,
     /// While compacting: no run of `k` or more free pages starts before page `hint[k]` (the
     /// last entry stands for every longer run as well). Pages are only taken while a
     /// checkpoint runs, so what was not there is not there later.
@@ -1420,9 +1445,14 @@ impl Checkpoint<'_> {
     }
 
     /// While compacting: the blob is one `settle_blob` would write again (it lies where the
-    /// file is to end, or in a shared page that is mostly dead).
+    /// file is to end, or in a shared page that is mostly dead). Not one that this checkpoint
+    /// wrote into a shared page itself: it lies where this checkpoint found room, and its
+    /// page may not be in the file yet. (Until this was said, a compaction that had
+    /// something of its own to write first, which is the case when the file was opened with
+    /// a log and nothing was committed since, read such a blob back from the file and
+    /// reported a checksum that did not match.)
     pub fn unsettled(&self, r: BlobRef) -> bool {
-        self.cut.is_some_and(|cut| !r.is_none() && (r.page >= cut || (r.pages() == 0 && self.sparse(r.page))))
+        self.cut.is_some_and(|cut| !r.is_none() && !(r.pages() == 0 && self.own_slabs.contains_key(&r.page)) && (r.page >= cut || (r.pages() == 0 && self.sparse(r.page))))
     }
 
     /// Where a page written by an earlier checkpoint lives from now on: where it is, or,
@@ -1470,10 +1500,16 @@ impl Checkpoint<'_> {
             self.moved += 1;
             return Ok(new);
         }
-        let to = match self.take_low(n, cut) {
+        // from beyond the end the file could have: anywhere before that end. From the pages
+        // before it that are to come free for what is stuck: lower than those, or not at all
+        let to = if r.page >= self.end { self.take_low(n, self.end) } else { self.take_low(n, cut) };
+        let to = match to {
             Some(to) => to,
+            None if r.page < self.end => return Ok(r),
             None => {
-                self.stuck += n;
+                if !self.leave {
+                    self.stuck += n;
+                }
                 match self.take_low(n, r.page) {
                     Some(to) => to,
                     None => return Ok(r),
@@ -1536,6 +1572,7 @@ impl Checkpoint<'_> {
                 }
                 let page = self.alloc(1);
                 self.slabs.push((page, Vec::with_capacity(PAGE)));
+                self.own_slabs.insert(page, 0);
                 self.slabs.len() - 1
             }
         };
@@ -1578,8 +1615,11 @@ impl Checkpoint<'_> {
         Ok(())
     }
 
-    /// Give back the pages of a blob written by an earlier checkpoint; a shared page is freed
-    /// once nothing in it is live.
+    /// Give back the pages of a blob; a shared page is freed once nothing in it is live. The
+    /// blob may be one this checkpoint wrote itself (who writes a thing again within one
+    /// checkpoint, and then once more, gives back what it wrote the first time): its page
+    /// is counted when the checkpoint ends. (Counted at once, such a page had nothing alive
+    /// yet, was taken for empty and freed with every other blob in it.)
     pub fn release_blob(&mut self, r: BlobRef) {
         if r.is_none() {
             return;
@@ -1587,6 +1627,8 @@ impl Checkpoint<'_> {
         let n = r.pages();
         if n > 0 {
             self.frees.push((r.page, n));
+        } else if let Some(dead) = self.own_slabs.get_mut(&r.page) {
+            *dead += r.len;
         } else {
             let mut g = self.store.inner.lock().unwrap();
             let live = &mut g.live[r.page as usize];
@@ -1609,6 +1651,18 @@ impl Checkpoint<'_> {
         let snap = self.blob(snapshot)?;
         while !self.slabs.is_empty() {
             self.flush_slab(0)?;
+        }
+        // what this checkpoint wrote into its shared pages and gave back again
+        if self.own_slabs.values().any(|dead| *dead > 0) {
+            for (page, live) in &mut self.live_updates {
+                let dead = self.own_slabs.get(page).copied().unwrap_or(0);
+                if dead > 0 {
+                    *live = live.saturating_sub(dead);
+                    if *live == 0 {
+                        self.frees.push((*page, 1));
+                    }
+                }
+            }
         }
         {
             let mut g = self.store.inner.lock().unwrap();
@@ -1825,7 +1879,7 @@ mod tests {
 
         let (mut total, mut stuck) = (0, 0);
         for pass in 0..6 {
-            let mut cp = store.compaction(None, stuck, if pass == 0 { store.sparse_pages() } else { SparsePages::default() });
+            let mut cp = store.compaction(None, stuck, false, if pass == 0 { store.sparse_pages() } else { SparsePages::default() });
             for i in (0..300).step_by(3) {
                 pages[i] = cp.settle_page(pages[i]).unwrap();
                 small[i] = cp.settle_blob(small[i]).unwrap();
@@ -2002,6 +2056,84 @@ mod tests {
         store.release(rel);
         // the emptied slab page and the page of the previous snapshot are freed
         assert_eq!(store.stats().used_pages, used1);
+    }
+
+    /// A small blob written and given back within one checkpoint (something is written again,
+    /// and once more before the checkpoint ends): the page it shares stays, with what else
+    /// lies there, and counts what is alive in it; a page whose blobs all went that way is
+    /// free afterwards.
+    #[test]
+    fn a_small_blob_given_back_by_the_checkpoint_that_wrote_it_takes_no_other_with_it() {
+        let (_sim, io) = sim();
+        let store = Store::create(io, 64).unwrap();
+        let mut cp = store.checkpoint();
+        // two that fill a page, both given back; two more, one of them given back; and two
+        // in a page that is still open when the checkpoint ends
+        let e = cp.blob(&[5u8; SLAB_LIMIT]).unwrap();
+        let f = cp.blob(&[6u8; SLAB_LIMIT]).unwrap();
+        let c = cp.blob(&[3u8; SLAB_LIMIT]).unwrap();
+        let d = cp.blob(&[4u8; SLAB_LIMIT]).unwrap();
+        let a = cp.blob(&[1u8; 100]).unwrap();
+        let b = cp.blob(&[2u8; 200]).unwrap();
+        assert!(e.page == f.page && c.page == d.page && a.page == b.page && e.page != c.page && c.page != a.page && a.page != e.page);
+        for r in [e, f, d, a] {
+            cp.release_blob(r);
+        }
+        let rel = cp.finish(b"s1", 1).unwrap();
+        store.release(rel);
+        let live = |page: u32| store.inner.lock().unwrap().live[page as usize];
+        // the snapshot of two bytes lies in the page that was open
+        assert_eq!((live(b.page), live(c.page)), (202, SLAB_LIMIT as u32));
+        assert!(store.inner.lock().unwrap().used(b.page) && store.inner.lock().unwrap().used(c.page) && !store.inner.lock().unwrap().used(e.page));
+        // whatever is written from here on leaves them alone
+        for round in 2..6u64 {
+            let mut cp = store.checkpoint();
+            for i in 0..30u8 {
+                cp.page(&[i; PAGE]).unwrap();
+                cp.blob(&[i; 3000]).unwrap();
+            }
+            let rel = cp.finish(b"more", round).unwrap();
+            store.release(rel);
+            assert_eq!(store.read_blob(b).unwrap(), vec![2u8; 200]);
+            assert_eq!(store.read_blob(c).unwrap(), vec![3u8; SLAB_LIMIT]);
+        }
+        // and they go like any other
+        let mut cp = store.checkpoint();
+        cp.release_blob(c);
+        let rel = cp.finish(b"last", 6).unwrap();
+        store.release(rel);
+        assert!(!store.inner.lock().unwrap().used(c.page));
+    }
+
+    /// While compacting, a small blob the checkpoint wrote itself lies where it belongs:
+    /// asked to settle it (its owner had it to write and then went through everything it
+    /// holds), the checkpoint leaves it. Its page is not in the file yet.
+    #[test]
+    fn a_compaction_leaves_the_small_blobs_it_wrote_itself() {
+        let (_sim, io) = sim();
+        let store = Store::create(io, 64).unwrap();
+        let mut cp = store.checkpoint();
+        for i in 0..20u8 {
+            cp.page(&[i; PAGE]).unwrap();
+        }
+        let rel = cp.finish(b"one", 1).unwrap();
+        store.release(rel);
+        let pages = store.stats().pages;
+        let mut cp = store.compaction(None, 0, false, SparsePages::default());
+        // every free page of the file taken: what is written now lies beyond its end, which
+        // is where a compaction looks for what it has to move
+        let mut last = 0;
+        while last < pages {
+            last = cp.page(&[7u8; PAGE]).unwrap();
+        }
+        let r = cp.blob(&[9u8; 500]).unwrap();
+        assert!(r.page >= pages, "page {} of {pages}", r.page);
+        assert!(!cp.unsettled(r));
+        let settled = cp.settle_blob(r).unwrap();
+        assert_eq!((settled.page, settled.off, settled.len), (r.page, r.off, r.len));
+        let rel = cp.finish(b"two", 2).unwrap();
+        store.release(rel);
+        assert_eq!(store.read_blob(r).unwrap(), vec![9u8; 500]);
     }
 
     #[test]

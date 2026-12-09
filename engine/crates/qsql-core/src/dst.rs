@@ -281,10 +281,13 @@ fn stage(db: &Database, steps: &[Step], model: &Model) -> Result<()> {
     Ok(())
 }
 
-fn options(io: &Arc<SimIo>, budget: Option<usize>) -> Options {
+/// `before_e14`: what is made while the file is open this time (the documents' space of a
+/// new file, a retrieval index, a generation of one) is laid out as before E14, which is
+/// what the spaces of files written by earlier versions go on with.
+fn options(io: &Arc<SimIo>, budget: Option<usize>, before_e14: bool) -> Options {
     let io: Arc<dyn Io> = io.clone();
     // the simulation embeds waiting chunks itself, at points it chooses
-    Options { memory_budget: budget, checkpoint_bytes: Some(48 * 1024), io: Some(io), manual_embedding: true, ..Options::default() }
+    Options { memory_budget: budget, checkpoint_bytes: Some(48 * 1024), io: Some(io), manual_embedding: true, layouts_before_e14: before_e14, ..Options::default() }
 }
 
 fn schema() -> Schema {
@@ -525,6 +528,13 @@ pub struct Report {
     pub vacuums: u64,
     pub vacuumed_bytes: u64,
     pub vacuum_crashes: u64,
+    /// Of those: compactions that found spaces laid out as before E14 and wrote them as
+    /// now, and power losses in a compaction that had that to do.
+    pub brought_up: u64,
+    pub brought_up_crashes: u64,
+    /// Compactions of a file as it was opened after a power loss, with what its log held in
+    /// no checkpoint yet.
+    pub vacuums_on_open: u64,
     /// Crashes after which the file held exactly the acknowledged commits, and those after
     /// which the unacknowledged commit in flight had landed whole.
     pub acked_only: u64,
@@ -537,14 +547,21 @@ pub struct Report {
 }
 
 /// Run `rounds` rounds of `crashes` power losses each from `seed`; odd rounds run under a
-/// small memory budget (paged mode), even rounds without one.
+/// small memory budget (paged mode), even rounds without one. Two rounds of every four
+/// begin as a file of before E14 does, with its spaces laid out as they were then, and are
+/// opened in turn by a program that lays out what it makes that way and by one that does
+/// it as now: such a file holds spaces of both kinds, as an older file does once an index
+/// has been made or rebuilt in it.
 pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
     let mut rng = seed;
     let mut report = Report { rounds, ..Report::default() };
     for round in 0..rounds {
         let budget = (round % 2 == 1).then_some(8 << 20);
+        let older = round % 4 >= 2;
+        // whether the program that has the file open lays out what it makes as before E14
+        let mut old_program = older;
         let io = Arc::new(SimIo::new());
-        let mut db = match Database::create_with("sim.qsql", schema(), options(&io, budget)).map(ready) {
+        let mut db = match Database::create_with("sim.qsql", schema(), options(&io, budget, older)).map(ready) {
             Ok(db) => db,
             Err(e) => {
                 report.violations.push(format!("round {round}: create failed: {e}"));
@@ -598,10 +615,15 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
             // now and then the file is made as small as what it holds, and holds the same
             if splitmix(&mut rng).is_multiple_of(5) {
                 let long = io.len().unwrap_or(0);
+                let to_bring_up = !old_program && db.status().storage.older_layouts;
                 match db.vacuum() {
                     Ok(bytes) => {
                         report.vacuums += 1;
                         report.vacuumed_bytes += bytes;
+                        report.brought_up += to_bring_up as u64;
+                        if !old_program && db.status().storage.older_layouts {
+                            report.violations.push(format!("round {round}: a compaction left something in a layout of before E14"));
+                        }
                         report.violations.extend(verify(&db, &model, &format!("round {round} after a compaction")));
                         // what it says is what the file lost, the changes that were in the log included
                         let lost = long.saturating_sub(io.len().unwrap_or(0));
@@ -655,15 +677,18 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
                     // a compaction makes more calls than a commit: the power goes somewhere
                     // in it, or after it
                     io.fail_after(1 + splitmix(&mut rng) % 400);
+                    let to_bring_up = !old_program && db.status().storage.older_layouts;
                     match db.vacuum() {
                         Ok(bytes) => {
                             report.vacuums += 1;
                             report.vacuumed_bytes += bytes;
+                            report.brought_up += to_bring_up as u64;
                             io.fail_after(1 + splitmix(&mut rng) % 25);
                         }
                         Err(e) => {
                             if io.is_down() {
                                 report.vacuum_crashes += 1;
+                                report.brought_up_crashes += to_bring_up as u64;
                             } else {
                                 report.violations.push(format!("round {round}: compaction failed without a power loss: {e}"));
                             }
@@ -682,7 +707,8 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
             done += 1;
             report.crash_points += 1;
             let ctx = format!("round {round} crash {done}");
-            db = match Database::open_with("sim.qsql", options(&io, budget)).map(ready) {
+            old_program = older && done % 2 == 0;
+            db = match Database::open_with("sim.qsql", options(&io, budget, old_program)).map(ready) {
                 Ok(db) => db,
                 Err(e) => {
                     report.violations.push(format!("{ctx}: reopen failed: {e}"));
@@ -703,6 +729,21 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
                 report.violations.push(format!("{ctx}: {}: csn {csn} after acknowledged {acked_csn}", if csn < acked_csn { "LOST_ACK" } else { "PHANTOM" }));
             }
             report.violations.extend(verify(&db, &model, &ctx));
+            // every third time the file is compacted as it was opened: what its log held is
+            // in no checkpoint, and nothing was committed since
+            if done % 3 == 0 {
+                let to_bring_up = !old_program && db.status().storage.older_layouts;
+                match db.vacuum() {
+                    Ok(bytes) => {
+                        report.vacuums += 1;
+                        report.vacuums_on_open += 1;
+                        report.vacuumed_bytes += bytes;
+                        report.brought_up += to_bring_up as u64;
+                        report.violations.extend(verify(&db, &model, &format!("{ctx}, compacted as it was opened")));
+                    }
+                    Err(e) => report.violations.push(format!("{ctx}: compacting the file as it was opened failed: {e}")),
+                }
+            }
             // the vectors still owed arrive, and a row is found by its own
             match db.embed_pending() {
                 Ok(p) if p.waiting == 0 && !p.outage => {
@@ -753,7 +794,7 @@ pub fn clean_reopen(seed: u64) -> Vec<String> {
     let mut model = Model::default();
     let mut next_id = 0u32;
     {
-        let db = match Database::create_with("sim.qsql", schema(), options(&io, None)).map(ready) {
+        let db = match Database::create_with("sim.qsql", schema(), options(&io, None, seed % 2 == 1)).map(ready) {
             Ok(db) => db,
             Err(e) => return vec![format!("create failed: {e}")],
         };
@@ -769,7 +810,7 @@ pub fn clean_reopen(seed: u64) -> Vec<String> {
         out.extend(verify(&db, &model, "before close"));
     }
     for budget in [Some(8 << 20), None, Some(8 << 20)] {
-        let db = match Database::open_with("sim.qsql", options(&io, budget)).map(ready) {
+        let db = match Database::open_with("sim.qsql", options(&io, budget, false)).map(ready) {
             Ok(db) => db,
             Err(e) => {
                 out.push(format!("reopen failed: {e}"));

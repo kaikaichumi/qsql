@@ -179,7 +179,7 @@ fn decode_run(b: &[u8]) -> Vec<Posting> {
 }
 
 #[inline]
-fn put_varint(out: &mut Vec<u8>, mut x: u32) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut x: u32) {
     while x >= 0x80 {
         out.push(x as u8 | 0x80);
         x >>= 7;
@@ -188,7 +188,7 @@ fn put_varint(out: &mut Vec<u8>, mut x: u32) {
 }
 
 #[inline]
-fn get_varint(b: &[u8], at: &mut usize) -> Option<u32> {
+pub(crate) fn get_varint(b: &[u8], at: &mut usize) -> Option<u32> {
     let mut x = 0u32;
     let mut shift = 0;
     loop {
@@ -703,6 +703,34 @@ pub const EMPTY_ROW: [u32; META_ROW] = {
 pub fn row_is_inline(row: &[u32]) -> bool {
     let tag = row[ROW_FRONT + FRONT];
     tag & ROW_V2 != 0 && tag & ROW_INLINE != 0
+}
+
+/// How many postings the row holds itself (they take three words each, from the first word
+/// on), or None for a row that names runs.
+#[inline]
+pub fn row_inline_len(row: &[u32]) -> Option<usize> {
+    row_is_inline(row).then(|| ((row[ROW_FRONT + FRONT] & 0xFF) as usize).min(INLINE))
+}
+
+/// Rows for the tests of what keeps them (`termrows`).
+#[cfg(test)]
+pub mod test_rows {
+    use super::*;
+
+    /// A row with `postings` postings in it (up to `INLINE`), or one that names runs.
+    pub fn row(postings: usize, seed: u32) -> [u32; META_ROW] {
+        let mut row = [0u32; META_ROW];
+        if postings <= INLINE {
+            let v: Vec<Posting> = (0..postings as u32).map(|i| Posting { slot: seed.wrapping_mul(31).wrapping_add(i * 7), tf: 1 + (seed as u16 ^ i as u16) % 9, len: 100 + i as u16, scope: seed % 3 }).collect();
+            write_inline(&mut row, &v);
+        } else {
+            for (i, w) in row.iter_mut().enumerate() {
+                *w = seed.wrapping_mul(2654435761).wrapping_add(i as u32);
+            }
+            row[META_ROW - 1] = ROW_V2 | (PACKED as u32) << 16 | 7;
+        }
+        row
+    }
 }
 
 /// The postings a row holds itself.
