@@ -325,6 +325,171 @@ fn one_compaction_is_enough_at_every_size() {
     }
 }
 
+/// After every megabyte written the log goes on in another segment, at the end of a file
+/// that has no such room before it, and the segment it leaves is free pages in a row that
+/// later writes use in part. `VACUUM` then leaves the file with what it holds, whatever
+/// was written since and wherever: the pages in use and the few a checkpoint needs
+/// beside them. And the next one finds nothing to do. (The first builds with `VACUUM`
+/// moved the log into another megabyte in a row before the end the file could have, and
+/// only when its segment began at or beyond that end. A segment that lay across it, which
+/// is where a segment taken at the end of a compact file comes to lie once a few rows were
+/// written into the hole, stayed, with most of a megabyte of free pages before it:
+/// `VACUUM` left 71 free pages in a file of 316, said 0 the next time, and went on leaving
+/// them.)
+#[test]
+fn vacuum_leaves_no_megabyte_where_the_log_went() {
+    for rows in [200i64, 2000] {
+        for kb in [3usize, 20] {
+            for later in [0i64, 1, 4, 12, 30, 60, 120] {
+                let ctx = format!("{rows} rows, then {later} of {kb} KB");
+                let io = Arc::new(SimIo::new());
+                let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+                db.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+                db.begin().unwrap();
+                for i in 0..rows {
+                    db.sql("INSERT INTO notes VALUES ($1, $2)", &[Value::Int(i), Value::Text(format!("第 {i} 列 的 文字 ").repeat(40))]).unwrap();
+                }
+                db.commit().unwrap();
+                db.vacuum().unwrap();
+                // more than a megabyte of log, the rows as long as they were
+                for round in 0..12 {
+                    db.sql("UPDATE notes SET body = $1 WHERE id < 120", &[Value::Text(format!("第 {round} 輪 的 文字 ").repeat(40))]).unwrap();
+                }
+                db.checkpoint().unwrap();
+                // and rows into the pages the log has left
+                if later > 0 {
+                    db.begin().unwrap();
+                    for i in 0..later {
+                        db.sql("INSERT INTO notes VALUES ($1, $2)", &[Value::Int(100_000 + i), Value::Text(format!("{}{i}", "長".repeat(kb * 340)))]).unwrap();
+                    }
+                    db.commit().unwrap();
+                    db.checkpoint().unwrap();
+                }
+                let sums = |db: &Database| db.sql("SELECT count(*), sum(length(body)) FROM notes", &[]).unwrap().pop().unwrap().rows;
+                let expected = sums(&db);
+                let before = io.image().len();
+                let said = db.vacuum().unwrap() as usize;
+                let len = io.image().len();
+                assert_eq!(said, before - len, "{ctx}");
+                let s = db.status().storage;
+                let free = s.pages - s.used_pages;
+                // a checkpoint's snapshot and directory, and a 64th of the pages in use
+                assert!(free <= s.used_pages / 64 + 12, "{ctx}: {free} of {} pages free after VACUUM", s.pages);
+                assert_eq!((db.vacuum().unwrap(), io.image().len()), (0, len), "{ctx}");
+                assert_eq!(sums(&db), expected, "{ctx}");
+                db.check().unwrap();
+                drop(db);
+                let db = Database::open_with("v.qsql", options(&io, Some(4 << 20), true)).unwrap();
+                assert_eq!(sums(&db), expected, "{ctx}");
+                assert_eq!((db.vacuum().unwrap(), io.image().len()), (0, len), "{ctx}");
+            }
+        }
+    }
+}
+
+/// A database that holds little is a small file, when it is made and after it has been
+/// written to for a while: the log begins in one page, goes on in segments that are each
+/// twice as long as the one before, and what it leaves goes as the file closes. (Until
+/// 0.14.0 every segment of the log was a megabyte: a new database was a file of a
+/// megabyte, with one row or none, and stayed at more than that whatever it held.)
+#[test]
+fn a_database_that_holds_little_is_a_small_file() {
+    let io = Arc::new(SimIo::new());
+    let pages = |io: &Arc<SimIo>| io.image().len().div_ceil(PAGE);
+    let rows = |db: &Database| db.sql("SELECT count(*), sum(length(body)) FROM notes", &[]).unwrap().pop().unwrap().rows;
+    {
+        let db = Database::create_with("v.qsql", schema(), options(&io, None, false)).unwrap();
+        // (5 pages; 67 until 0.14.0)
+        assert!(pages(&io) <= 8, "a new database: {} pages", pages(&io));
+        db.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        for i in 0..50 {
+            db.sql("INSERT INTO notes VALUES ($1, $2)", &[Value::Int(i), Value::Text(format!("note {i} with a few words"))]).unwrap();
+        }
+    }
+    assert!(pages(&io) <= 12, "fifty short rows: {} pages", pages(&io));
+    // written to and closed, again and again: a quarter of a megabyte of log each time,
+    // which the open file is longer by
+    for round in 0..6 {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        for r in 0..400 {
+            db.sql("UPDATE notes SET body = $1 WHERE id = $2", &[Value::Text(format!("round {round} {r} {}", "x".repeat(700))), Value::Int(r % 50)]).unwrap();
+        }
+        assert!(pages(&io) > 16 && pages(&io) < 48, "round {round}, open: {} pages", pages(&io));
+        drop(db);
+        assert!(pages(&io) <= 16, "round {round}, closed: {} pages", pages(&io));
+    }
+    // and four megabytes of it in one session
+    let expected = {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        for r in 0..6000 {
+            db.sql("UPDATE notes SET body = $1 WHERE id = $2", &[Value::Text(format!("long {r} {}", "y".repeat(700))), Value::Int(r % 50)]).unwrap();
+        }
+        assert!(pages(&io) > 256, "{} pages", pages(&io));
+        rows(&db)
+    };
+    assert!(pages(&io) <= 16, "after four megabytes of log, closed: {} pages", pages(&io));
+    let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+    assert_eq!(rows(&db), expected);
+    assert_eq!(expected[0][0], Value::Int(50));
+    db.check().unwrap();
+    // nothing left for a `VACUUM` to do, and the file is not longer for having been asked
+    let len = io.image().len();
+    assert_eq!((db.vacuum().unwrap(), io.image().len()), (0, len));
+}
+
+/// The pages of the log's segment count as free when a file closes, all but one, for the
+/// session that wrote to it. A session that only read leaves the file as it is, byte for
+/// byte, though the log lies in a megabyte of it: nothing is written to a file for having
+/// been looked at. (A file of an earlier version stays one that version opens, too.)
+#[test]
+fn a_file_that_was_only_read_is_left_as_it_is() {
+    let io = Arc::new(SimIo::new());
+    let sums = |db: &Database| db.sql("SELECT count(*), sum(length(body)) FROM notes", &[]).unwrap().pop().unwrap().rows;
+    let update = |db: &Database, round: i64| {
+        for i in 0..60 {
+            db.sql("UPDATE notes SET body = $1 WHERE id = $2", &[Value::Text(format!("{round} {i} ").repeat(2500)), Value::Int(i)]).unwrap();
+        }
+    };
+    {
+        // some 20 MB of rows, compact; then more than a megabyte of log, so that the log
+        // is in a segment of a megabyte, and the file closed as it is
+        let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+        db.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        db.begin().unwrap();
+        for i in 0..800i64 {
+            db.sql("INSERT INTO notes VALUES ($1, $2)", &[Value::Int(i), Value::Text(format!("{i} ").repeat(4500))]).unwrap();
+        }
+        db.commit().unwrap();
+        db.vacuum().unwrap();
+        update(&db, 1);
+        update(&db, 2);
+        // (the segments before one of a megabyte hold 63 pages together)
+        assert!(db.status().storage.wal_bytes_since_checkpoint > 64 * PAGE as u64);
+    }
+    let image = io.image();
+    let pages = (image.len() / PAGE) as u32;
+    // read, with the options a program has that asks for nothing
+    let expected = {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        let s = db.status().storage;
+        let free = s.pages - s.used_pages;
+        // what a close would go by: fewer free pages than a tenth, and more with the log's
+        assert!(free * 10 < s.pages && (free + 63) * 10 >= s.pages, "{free} of {} pages free", s.pages);
+        sums(&db)
+    };
+    assert!(io.image() == image, "a file that was read and closed is not the bytes it was");
+    // written to, one row: the megabyte of the log goes as the file closes
+    {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        db.sql("UPDATE notes SET body = body || 'x' WHERE id = 5", &[]).unwrap();
+    }
+    let after = (io.image().len() / PAGE) as u32;
+    assert!(after + 48 < pages, "{pages} pages, {after} after a session that wrote one row");
+    let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+    assert_eq!(sums(&db)[0], vec![expected[0][0].clone(), match expected[0][1] { Value::Int(n) => Value::Int(n + 1), _ => unreachable!() }]);
+    db.check().unwrap();
+}
+
 /// A file that was not closed in order is opened with commits in its log, and compacted
 /// before anything else is done: what the log held is written first, the database answers
 /// as before, and so does the file when it is opened again. The same for a file whose
@@ -396,10 +561,13 @@ fn a_compaction_writes_a_file_of_before_e14_in_the_layouts_of_now() {
         assert!(db.status().storage.older_layouts);
     }
     let image = io.image();
-    // compacted as it is
+    // what is done to it below, by a program that lays out what it makes as before E14 and
+    // leaves the layouts alone: the file that program compacts it to
     let kept = {
         let io = Arc::new(SimIo::from_image(image.clone()));
         let db = Database::open_with("v.qsql", older(&io, None)).unwrap();
+        db.sql("CREATE RETRIEVAL INDEX d_new ON docs (title) FILTER (n)", &[]).unwrap();
+        insert(&db, 5, 15, 3);
         db.vacuum().unwrap();
         assert!(db.status().storage.older_layouts);
         drop(db);
@@ -438,8 +606,10 @@ fn a_compaction_writes_a_file_of_before_e14_in_the_layouts_of_now() {
         db.sql("DELETE FROM docs WHERE id % 4 = 1", &[]).unwrap();
         db.checkpoint().unwrap();
         db.check().unwrap();
-        // with an index and rows more than the file had when it was compacted as it was
-        assert!(len * 20 < kept * 19, "{budget:?}: {len} bytes in the layouts of now, {kept} as it was");
+        // smaller than the same content in the layouts of before: by little here, where
+        // most of the file is rows of a table (386 pages for 390; the files of
+        // `tests/upgrade.rs`, most of them index, lose a tenth to a quarter)
+        assert!(len < kept, "{budget:?}: {len} bytes in the layouts of now, {kept} as it was");
     }
 }
 

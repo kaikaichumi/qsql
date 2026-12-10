@@ -69,10 +69,14 @@ const UNMEASURED: &str =
 /// Log bytes between automatic checkpoints.
 const CHECKPOINT_BYTES: u64 = 64 << 20;
 /// A file is made smaller as it closes when at least this share of its pages is free, and
-/// at least `CLOSE_FREE_MIN` pages (1 MiB); at most `CLOSE_MOVE_MAX` pages (256 MiB) are moved
-/// at a time for it, so that closing stays a matter of a second. `VACUUM` has no such limits.
+/// at least `CLOSE_FREE_MIN` pages (256 KiB); at most `CLOSE_MOVE_MAX` pages (256 MiB) are
+/// moved at a time for it, so that closing stays a matter of a second. `VACUUM` has no such
+/// limits. Free in this sense are also the pages of the log's segment but one
+/// (`Store::log_gain`). (The least was a megabyte while every segment of the log was one:
+/// a database of a few rows that had been written to for a while stayed at whatever the
+/// log had come to, from a quarter of a megabyte to a whole one.)
 const CLOSE_FREE_SHARE: f64 = 0.1;
-const CLOSE_FREE_MIN: u32 = 64;
+const CLOSE_FREE_MIN: u32 = 16;
 const CLOSE_MOVE_MAX: u32 = 16 * 1024;
 /// The most compacting checkpoints a `VACUUM` runs (it stops when one finds nothing to do).
 const VACUUM_PASSES: usize = 8;
@@ -629,13 +633,22 @@ impl Drop for Core {
                 let _ = self.checkpoint();
             }
             // what the log and the pages written over left free goes back to the file system
-            let s = self.store.stats();
-            let free = s.pages - s.used_pages.min(s.pages);
-            if !self.keep_free_pages && free >= CLOSE_FREE_MIN && free as f64 >= CLOSE_FREE_SHARE * s.pages as f64 {
-                let _serial = self.commit_lock.lock();
+            if !self.keep_free_pages {
                 // the log kept for replicas ends with the session
                 self.store.set_log_retention(0);
-                let _ = self.compact_locked(2, Some(CLOSE_MOVE_MAX), false);
+                let s = self.store.stats();
+                // free as well: the pages of the log's segment but one, which a compaction
+                // leaves it (a megabyte once a megabyte has been written to the file, and
+                // most of a file that holds little). Not where this session wrote no
+                // checkpoint: a file that was only read stays as it is, byte for byte, unless
+                // a tenth of it is free pages (an earlier version's file among them, which
+                // that version opens for as long as no checkpoint of this one is in it)
+                let gain = if s.checkpoints > 0 { self.store.log_gain() } else { 0 };
+                let free = s.pages - s.used_pages.min(s.pages) + gain;
+                if free >= CLOSE_FREE_MIN && free as f64 >= CLOSE_FREE_SHARE * s.pages as f64 {
+                    let _serial = self.commit_lock.lock();
+                    let _ = self.compact_locked(2, Some(CLOSE_MOVE_MAX), false);
+                }
             }
         }
     }
@@ -2161,6 +2174,11 @@ impl Core {
             if !self.store.checkpoint_room() && (idle || (pass == 0 && free < CHECKPOINT_PAGES_MIN && sparse.is_empty())) {
                 break;
             }
+            // nothing lies where the file is to end, and the log is where it stays: the
+            // checkpoint would move nothing, and write its snapshot and its directory
+            if sparse.is_empty() && !self.store.compaction_due(stuck) {
+                break;
+            }
             let mut st = self.state.write().unwrap();
             let mut cp = self.store.compaction(max_pages, stuck, leave, sparse);
             let bytes = st.checkpoint(&mut cp)?;
@@ -2173,14 +2191,15 @@ impl Core {
             self.store.truncate_tail()?;
             let s = self.store.stats();
             // nothing moved, nothing new that could, and the file as long as it was: that was
-            // it. As the file closes, a megabyte of free pages is not worth another round
+            // it. As the file closes, a megabyte of free pages is not worth another round,
+            // unless it is a tenth of the file (the segment the log has just left, in a
+            // file of a few megabytes)
             idle = moved == 0 && stuck == was_stuck;
-            let little = max_pages.is_some() && s.pages - s.used_pages.min(s.pages) < CLOSE_FREE_MIN;
+            let free = s.pages - s.used_pages.min(s.pages);
+            let little = max_pages.is_some() && free < CLOSE_FREE_MIN && (free as f64) < CLOSE_FREE_SHARE * s.pages as f64;
             if idle && stuck > 0 && !little {
                 // the room made for what takes pages in a row did not come in one piece:
-                // that stays where it is, and what a checkpoint writes last goes back to
-                // where there is room (while the log waited for a place it went behind the
-                // log, at one of two places in turn, and the file ended at one or the other)
+                // that stays where it is, and the line is where it was again
                 (leave, stuck, idle) = (true, 0, false);
                 continue;
             }
@@ -2188,6 +2207,9 @@ impl Core {
                 break;
             }
         }
+        // where none of them ran: a power loss between a compaction's checkpoint and the
+        // cut that follows it leaves a file longer than its pages, and this is the cut
+        self.store.truncate_tail()?;
         Ok(())
     }
 

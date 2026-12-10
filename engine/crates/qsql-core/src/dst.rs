@@ -44,6 +44,9 @@ struct Model {
     members: BTreeMap<String, BTreeSet<String>>,
     /// Table kv: id -> (cat, n, u, body).
     rows: BTreeMap<i64, (String, i64, i64, String)>,
+    /// Table pad: id -> body. Rows of some KB and rows of several pages, written by the
+    /// megabyte (see `simulate`); no index reads them.
+    pad: BTreeMap<i64, String>,
     /// Whether the index kv_n exists.
     extra_index: bool,
     /// Whether the retrieval index kv_ri is dropped at the moment.
@@ -51,7 +54,7 @@ struct Model {
 }
 
 const KV_RI: &str = "CREATE RETRIEVAL INDEX kv_ri ON kv (body) CHUNK 400 OVERLAP 40 FILTER (n) TENANT cat";
-const SETUP: &str = "CREATE TABLE kv (id INTEGER PRIMARY KEY, cat TEXT, n INTEGER, u INTEGER, body TEXT); CREATE INDEX kv_cat ON kv (cat, n); CREATE UNIQUE INDEX kv_u ON kv (u); \
+const SETUP: &str = "CREATE TABLE kv (id INTEGER PRIMARY KEY, cat TEXT, n INTEGER, u INTEGER, body TEXT); CREATE INDEX kv_cat ON kv (cat, n); CREATE UNIQUE INDEX kv_u ON kv (u);     CREATE TABLE pad (id INTEGER PRIMARY KEY, body TEXT); \
     CREATE RETRIEVAL INDEX kv_ri ON kv (body) CHUNK 400 OVERLAP 40 FILTER (n) TENANT cat; \
     CREATE RETRIEVAL INDEX kv_vec ON kv (body) CHUNK 400 OVERLAP 40 EMBED WITH 'dst' DIMENSION 8 ASYNC";
 
@@ -102,6 +105,8 @@ enum Step {
     Renumber(i64, i64),
     /// Insert or replace a row of kv, or (None) delete it.
     Row(i64, Option<(String, i64, i64, String)>),
+    /// The same for a row of pad.
+    Pad(i64, Option<String>),
     /// Create the index kv_n, or drop it if it exists.
     ToggleIndex,
     /// Drop the retrieval index kv_ri, or create it again over the rows there are.
@@ -148,6 +153,12 @@ fn apply(model: &mut Model, steps: &[Step]) {
             }
             Step::Row(id, Some(row)) => {
                 model.rows.insert(*id, row.clone());
+            }
+            Step::Pad(id, Some(body)) => {
+                model.pad.insert(*id, body.clone());
+            }
+            Step::Pad(id, None) => {
+                model.pad.remove(id);
             }
             Step::Row(id, None) => {
                 model.rows.remove(id);
@@ -245,6 +256,12 @@ fn stage(db: &Database, steps: &[Step], model: &Model) -> Result<()> {
             Step::Row(id, None) => {
                 db.sql("DELETE FROM kv WHERE id = $1", &[Value::Int(*id)])?;
             }
+            Step::Pad(id, Some(body)) => {
+                db.sql("INSERT OR REPLACE INTO pad VALUES ($1, $2)", &[Value::Int(*id), Value::Text(body.clone())])?;
+            }
+            Step::Pad(id, None) => {
+                db.sql("DELETE FROM pad WHERE id = $1", &[Value::Int(*id)])?;
+            }
             Step::Renumber(id, n) => {
                 db.sql("UPDATE kv SET n = $2 WHERE id = $1", &[Value::Int(*id), Value::Int(*n)])?;
             }
@@ -340,6 +357,16 @@ fn verify(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
             }
         }
         Err(e) => out.push(format!("{ctx}: TABLE: scan failed: {e}")),
+    }
+    match db.sql("SELECT id, body FROM pad ORDER BY id", &[]) {
+        Ok(mut r) => {
+            let got = r.pop().map(|x| x.rows).unwrap_or_default();
+            let want: Vec<Vec<Value>> = model.pad.iter().map(|(id, body)| vec![Value::Int(*id), Value::Text(body.clone())]).collect();
+            if got != want {
+                out.push(format!("{ctx}: TABLE: pad holds {} rows, the model {} (or their contents differ)", got.len(), want.len()));
+            }
+        }
+        Err(e) => out.push(format!("{ctx}: TABLE: scan of pad failed: {e}")),
     }
     for c in 0..4 {
         let cat = format!("c{c}");
@@ -517,6 +544,9 @@ fn verify_vectors(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
 /// dropped one: for a test to see that all three happen.
 pub static GENERATION_MOVES: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
+/// See `Report::vacuums_left_free`.
+pub const LEFT_FREE: u64 = 32;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub rounds: u64,
@@ -528,6 +558,12 @@ pub struct Report {
     pub vacuums: u64,
     pub vacuumed_bytes: u64,
     pub vacuum_crashes: u64,
+    /// Compactions that left more than `LEFT_FREE` pages free beside the share a file keeps
+    /// for its next checkpoint (a 64th of the pages in use), and the most that any left.
+    pub vacuums_left_free: u64,
+    pub vacuum_left_most: u64,
+    /// Times more was committed in a row than a log segment holds.
+    pub log_bursts: u64,
     /// Of those: compactions that found spaces laid out as before E14 and wrote them as
     /// now, and power losses in a compaction that had that to do.
     pub brought_up: u64,
@@ -612,6 +648,40 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
                     report.checkpoints += 1;
                 }
             }
+            // now and then more is committed than a log segment holds: the log goes on in
+            // another segment, at the end of a file that has no such room before it, and the
+            // one it leaves is a hole of as many pages. In turn rows of some KB, which share
+            // pages, and rows of several pages each; some of the ones there go first
+            if splitmix(&mut rng).is_multiple_of(6) {
+                let long = splitmix(&mut rng).is_multiple_of(2);
+                let mut burst: Vec<Vec<Step>> = Vec::new();
+                let gone: Vec<Step> = model.pad.keys().filter(|_| splitmix(&mut rng).is_multiple_of(3)).map(|id| Step::Pad(*id, None)).collect();
+                if !gone.is_empty() {
+                    burst.push(gone);
+                }
+                for _ in 0..12 {
+                    burst.push(if long {
+                        vec![Step::Pad(1000 + (splitmix(&mut rng) % 5) as i64, Some(format!("w{} ", splitmix(&mut rng) % 1000).repeat(24_000)))]
+                    } else {
+                        (0..18).map(|_| Step::Pad((splitmix(&mut rng) % 300) as i64, Some(format!("p{} ", splitmix(&mut rng) % 1000).repeat(1_300)))).collect()
+                    });
+                }
+                for steps in burst {
+                    if db.begin().is_err() || stage(&db, &steps, &model).is_err() {
+                        report.violations.push(format!("round {round}: staging rows by the megabyte failed without a power loss"));
+                        break;
+                    }
+                    match db.commit() {
+                        Ok(csn) => {
+                            apply(&mut model, &steps);
+                            acked_csn = csn;
+                            report.commits += 1;
+                        }
+                        Err(e) => report.violations.push(format!("round {round}: commit of rows by the megabyte failed without a power loss: {e}")),
+                    }
+                }
+                report.log_bursts += 1;
+            }
             // now and then the file is made as small as what it holds, and holds the same
             if splitmix(&mut rng).is_multiple_of(5) {
                 let long = io.len().unwrap_or(0);
@@ -625,6 +695,12 @@ pub fn simulate(seed: u64, rounds: u64, crashes: u64) -> Report {
                             report.violations.push(format!("round {round}: a compaction left something in a layout of before E14"));
                         }
                         report.violations.extend(verify(&db, &model, &format!("round {round} after a compaction")));
+                        // how much it left free: next to nothing, but for what takes pages in
+                        // a row and found none (the log's segment, which is 64 of them)
+                        let s = db.status().storage;
+                        let left = (s.pages - s.used_pages.min(s.pages)).saturating_sub(s.used_pages / 64) as u64;
+                        report.vacuums_left_free += (left > LEFT_FREE) as u64;
+                        report.vacuum_left_most = report.vacuum_left_most.max(left);
                         // what it says is what the file lost, the changes that were in the log included
                         let lost = long.saturating_sub(io.len().unwrap_or(0));
                         if bytes != lost {

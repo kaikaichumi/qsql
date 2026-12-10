@@ -35,8 +35,23 @@ const FRAME_HDR: usize = 24;
 const LINK_LEN: usize = FRAME_HDR + 8;
 const KIND_COMMIT: u8 = 1;
 const KIND_LINK: u8 = 2;
-/// Pages per log segment (1 MiB).
+/// The pages of a log segment at most (1 MiB), unless one commit needs more.
 pub const SEGMENT_PAGES: u32 = 64;
+/// The log's segment in a new file, and the one a compaction leaves a file with. The
+/// segments after it are each twice as long as the one before, up to `SEGMENT_PAGES`
+/// (`next_segment`): the log takes a megabyte of a file once a megabyte has been written
+/// to it, and of a file that holds little it takes little. (Until 0.14.0 every segment
+/// was a megabyte: a database with one row in it was a file of a megabyte, and what a
+/// compaction could not do was find the log 64 free pages in a row before the end the
+/// file could have. A segment's length has always been written beside its place, so
+/// those versions' files are read as they are, and their segments are left behind like
+/// any other.)
+pub const FIRST_SEGMENT_PAGES: u32 = 1;
+
+/// The pages of the segment the log goes on in after one of `pages`.
+fn next_segment(pages: u32) -> u32 {
+    pages.saturating_mul(2).clamp(FIRST_SEGMENT_PAGES, SEGMENT_PAGES)
+}
 /// Blobs up to this size share pages; larger ones get pages of their own.
 const SLAB_LIMIT: usize = PAGE / 2;
 /// Shared pages a checkpoint keeps open at once: a small blob goes into the one it fills
@@ -369,18 +384,40 @@ impl Inner {
         }
     }
 
-    /// `n` free pages in a row at page `from` or later, at the end of the file when there are
-    /// none before it.
-    fn alloc_from(&mut self, from: u32, n: u32) -> u32 {
-        match self.find_run(from, n, u32::MAX) {
-            Some(p) => {
-                for q in p..p + n {
-                    self.set_used(q, true);
-                }
-                p
-            }
-            None => self.grow(n),
-        }
+    /// The page the file could end before, were all that is in use moved together, with
+    /// `less` of the pages in use given up: those, and what a checkpoint writes besides,
+    /// which is the snapshot, the directory, and the pages that hold the addresses of what
+    /// moves (a guess; what finds no room stays where it is).
+    fn possible_end(&self, less: u32) -> u32 {
+        let used = self.used.iter().map(|w| w.count_ones()).sum::<u32>().saturating_sub(less);
+        let reserve = self.sb.snapshot.len.div_ceil(PAGE as u32) + directory_pages_for(self.pages) + used / 64 + 8;
+        (used + reserve).clamp(1, self.pages)
+    }
+
+    /// The pages that come free when a compaction moves the log into a segment of
+    /// `FIRST_SEGMENT_PAGES`: the rest of the segment it is in, unless that one is then
+    /// kept for replicas.
+    fn log_gain(&self) -> u32 {
+        let kept = self.wal.seg_pages as u64 * PAGE as u64 <= self.retain_bytes;
+        if kept { 0 } else { self.wal.seg_pages.saturating_sub(FIRST_SEGMENT_PAGES) }
+    }
+
+    /// What a compaction does with the log: whether it goes on in a segment of one page,
+    /// the page below which that segment is looked for, and the end the file could have
+    /// then (see `Store::compaction`).
+    fn log_plan(&self) -> (bool, u32, u32) {
+        let at = self.wal;
+        // out of a segment that comes free by it, out of one made for a large commit, or
+        // from where it reaches beyond the end the file could have. Out of a segment that
+        // comes free it goes into any free page, the lowest: that segment may be what
+        // lies before that end (the first megabyte of a file was its log until 0.14.0),
+        // and the next compaction brings the page down into it. Otherwise into a free page
+        // before that end, where there is one
+        let gain = self.log_gain();
+        let low = self.possible_end(gain);
+        let below = if gain > 0 { u32::MAX } else { low };
+        let moves = (gain > 0 || at.seg_pages > SEGMENT_PAGES || at.page + at.seg_pages > low) && self.find_run(1, FIRST_SEGMENT_PAGES, below).is_some();
+        (moves, below, if moves { low } else { self.possible_end(0) })
     }
 
     /// The directory as it is once `frees` are free, and the pages it covers: all of the
@@ -618,10 +655,10 @@ impl Store {
             let mut g = store.inner.lock().unwrap();
             g.grow_to(1);
             g.set_used(0, true);
-            let seg = g.alloc(SEGMENT_PAGES);
-            g.wal = WalPos { page: seg, off: 0, seg_pages: SEGMENT_PAGES, prev_crc: 0 };
+            let seg = g.alloc(FIRST_SEGMENT_PAGES);
+            g.wal = WalPos { page: seg, off: 0, seg_pages: FIRST_SEGMENT_PAGES, prev_crc: 0 };
         }
-        let sb = store.write_checkpoint(BlobRef::NONE, 0, &[], false, 0)?;
+        let sb = store.write_checkpoint(BlobRef::NONE, 0, &[], false)?;
         store.inner.lock().unwrap().sb = sb;
         Ok(store)
     }
@@ -859,6 +896,12 @@ impl Store {
         self.inner.lock().unwrap().wal_since
     }
 
+    /// The pages a compaction frees by moving the log into a segment of one page: they
+    /// count as free where it is asked whether a compaction is worth it.
+    pub fn log_gain(&self) -> u32 {
+        self.inner.lock().unwrap().log_gain()
+    }
+
     /// A page through the pool, verified against its expected checksum when it has one.
     pub fn page(&self, page: u32) -> Result<PageBuf> {
         if let Some(p) = self.pool.lookup(page) {
@@ -996,7 +1039,7 @@ impl Store {
             let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
             let remaining = g.wal.seg_pages as usize * PAGE - g.wal.off as usize;
             if remaining < need + LINK_LEN {
-                let n = SEGMENT_PAGES.max((need + LINK_LEN).div_ceil(PAGE) as u32);
+                let n = next_segment(g.wal.seg_pages).max((need + LINK_LEN).div_ceil(PAGE) as u32);
                 let seg = g.alloc(n);
                 let mut link = Vec::with_capacity(8);
                 link.extend_from_slice(&seg.to_le_bytes());
@@ -1092,7 +1135,7 @@ impl Store {
     /// Start a checkpoint: pages and blobs written through it become visible to future opens
     /// once `finish` succeeds.
     pub fn checkpoint(&self) -> Checkpoint<'_> {
-        Checkpoint { store: self, slabs: Vec::new(), own_slabs: Default::default(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: None, end: 0, leave: false, hint: [1; HINTS], sparse: Vec::new(), moved: 0, stuck: 0, log_seg: None, floor: 0, last: false }
+        Checkpoint { store: self, slabs: Vec::new(), own_slabs: Default::default(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: None, end: 0, leave: false, hint: [1; HINTS], sparse: Vec::new(), moved: 0, stuck: 0, log_seg: None }
     }
 
     /// Start a checkpoint that also moves what lies at the end of the file into the free
@@ -1102,19 +1145,27 @@ impl Store {
     /// file is free, and `truncate_tail` gives it back.
     ///
     /// One such checkpoint cannot use the pages it frees itself, and what takes several pages
-    /// in a row may find no room among single free pages: `stuck` is what the checkpoint
-    /// before this one could not bring below the end the file could have
-    /// (`Released::stuck`; 0 for the first). This one aims lower by as much for single pages
-    /// and small blobs, which makes the room in one piece before that end. What takes
-    /// several pages is measured by the end itself: where it lies below it, it is where it
-    /// may be. (Measured by the lowered line, a log that had just moved into the room made
-    /// for it lay above the line again, counted as stuck again and kept the line low; that
-    /// went round for as many compactions as were allowed, the file a few pages longer
-    /// after every second one.)
+    /// in a row (a blob too large to share a page) may find no room among single free
+    /// pages: `stuck` is what the checkpoint before this one could not bring below the end
+    /// the file could have (`Released::stuck`; 0 for the first). This one aims lower by as
+    /// much for single pages and small blobs, which makes the room in one piece before that
+    /// end. What takes several pages is measured by the end itself, and by its last page:
+    /// where all of it lies before that end, it is where it may be.
+    ///
+    /// The log needs no such room. It goes on in a segment of one page
+    /// (`FIRST_SEGMENT_PAGES`), for which any free page before that end will do, and the
+    /// segment it leaves comes free with this checkpoint, whatever its length, so that the
+    /// end the file could have is lower by as much. It moves out of every segment that is
+    /// longer than that, wherever it lies, and out of one that reaches beyond that end.
+    /// (The first builds with `VACUUM` moved it into a segment of a megabyte like the one
+    /// it was in, and only where its first page lay at or beyond that end. A log that had
+    /// gone on in a new segment at the end of the file, as it does after every megabyte
+    /// written, lay across that end more often than not, with no 64 free pages in a row
+    /// before it: `VACUUM` left about a megabyte of free pages in such a file, and said 0
+    /// every time it was asked again.)
     ///
     /// `leave`: the compactions before this one made no room for what is stuck. It stays
-    /// where it is now, nothing is kept free for it, and the snapshot is written where there
-    /// is room, not behind the log.
+    /// where it is now, and nothing is kept free for it.
     ///
     /// `max_pages`: move at most about so many pages, the last ones of the file.
     ///
@@ -1122,11 +1173,7 @@ impl Store {
     /// come free (`sparse_pages`; `SparsePages::default()` for none).
     pub fn compaction(&self, max_pages: Option<u32>, stuck: u32, leave: bool, sparse: SparsePages) -> Checkpoint<'_> {
         let g = self.inner.lock().unwrap();
-        let used = g.used.iter().map(|w| w.count_ones()).sum::<u32>();
-        // what the checkpoint writes besides: the snapshot, the directory, and the pages that
-        // hold the addresses of what moves (a guess; what finds no room stays where it is)
-        let reserve = g.sb.snapshot.len.div_ceil(PAGE as u32) + directory_pages_for(g.pages) + used / 64 + 8;
-        let end = (used + reserve).clamp(1, g.pages);
+        let (moves, below, end) = g.log_plan();
         let mut cut = end.saturating_sub(stuck).max(1);
         if let Some(max) = max_pages {
             // the page above which that many are in use
@@ -1139,27 +1186,24 @@ impl Store {
         }
         let end = end.max(cut);
         let sparse = sparse.0;
-        let at = g.wal;
         drop(g);
-        let mut cp = Checkpoint { store: self, slabs: Vec::new(), own_slabs: Default::default(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: Some(cut), end, leave, hint: [1; HINTS], sparse, moved: 0, stuck: 0, log_seg: None, floor: 0, last: false };
-        // the log's new place first: a segment needs pages in a row, and what moves down
-        // leaves none (see `move_log`)
-        let large = at.seg_pages > SEGMENT_PAGES;
-        if !leave && (large || at.page >= end) {
-            cp.log_seg = cp.take_low(SEGMENT_PAGES, end);
-            if cp.log_seg.is_none() {
-                // no room below the end the file is to have: as low as it goes for now. The
-                // next compaction makes room below it (`stuck`), and the one after finds it,
-                // if what a checkpoint writes last has not taken a part of it: that goes
-                // behind the log meanwhile
-                cp.stuck += SEGMENT_PAGES;
-                if !large {
-                    cp.log_seg = cp.take_low(SEGMENT_PAGES, at.page);
-                    cp.floor = cp.log_seg.unwrap_or(at.page);
-                }
-            }
+        let mut cp = Checkpoint { store: self, slabs: Vec::new(), own_slabs: Default::default(), allocated: Vec::new(), crc_updates: Vec::new(), live_updates: Vec::new(), frees: Vec::new(), cut: Some(cut), end, leave, hint: [1; HINTS], sparse, moved: 0, stuck: 0, log_seg: None };
+        if moves {
+            // its place first, before what moves down has taken the pages (see `move_log`)
+            cp.log_seg = cp.take_low(FIRST_SEGMENT_PAGES, below).map(|page| (page, FIRST_SEGMENT_PAGES));
         }
         cp
+    }
+
+    /// Whether a compaction that is given this `stuck` finds anything to do: the log to
+    /// move, or a page in use at or beyond the line it draws. One that finds nothing still
+    /// writes a snapshot and a directory beside the ones before it, and where the free
+    /// pages are few the file is longer by them afterwards.
+    pub fn compaction_due(&self, stuck: u32) -> bool {
+        let g = self.inner.lock().unwrap();
+        let (moves, _, end) = g.log_plan();
+        let cut = end.saturating_sub(stuck).max(1);
+        moves || (cut..g.pages).rev().any(|p| g.used(p))
     }
 
     /// After a compaction: the log kept for replicas goes down as well, each segment into the
@@ -1234,13 +1278,13 @@ impl Store {
     /// Write the directory and the superblock for a new checkpoint. `frees` are pages the
     /// checkpoint releases; they are shown free in the directory but stay used in memory
     /// until `release`.
-    fn write_checkpoint(&self, snapshot: BlobRef, csn: u64, frees: &[(u32, u32)], trim: bool, floor: u32) -> Result<Superblock> {
+    fn write_checkpoint(&self, snapshot: BlobRef, csn: u64, frees: &[(u32, u32)], trim: bool) -> Result<Superblock> {
         let (sb, slot) = {
             let mut g = self.inner.lock().unwrap();
             // the directory's own pages must show as used in it: allocate until the size settles
             let mut n = directory_pages_for(g.pages);
             let dir_page = loop {
-                let p = if floor > 0 { g.alloc_from(floor, n) } else { g.alloc(n) };
+                let p = g.alloc(n);
                 let need = directory_pages_for(g.pages);
                 if need <= n {
                     break p;
@@ -1351,23 +1395,13 @@ pub struct Checkpoint<'a> {
     moved: u64,
     /// Pages of what found no room below `cut`.
     stuck: u32,
-    /// While compacting: the segment set aside for the log to go on in.
-    log_seg: Option<u32>,
-    /// While compacting, where the log has no place yet below the end the file is to have:
-    /// the page it is at. The snapshot and the directory are written behind it.
-    floor: u32,
-    /// `finish` has begun: what is written now is the snapshot.
-    last: bool,
+    /// While compacting: the segment set aside for the log to go on in, and its pages.
+    log_seg: Option<(u32, u32)>,
 }
 
 impl Checkpoint<'_> {
     fn alloc(&mut self, n: u32) -> u32 {
         if self.cut.is_some() {
-            if self.last && self.floor > 0 {
-                let p = self.store.inner.lock().unwrap().alloc_from(self.floor, n);
-                self.allocated.push((p, n));
-                return p;
-            }
             // the lowest pages first: what is written anyway fills the holes too
             if let Some(p) = self.take_low(n, u32::MAX) {
                 return p;
@@ -1452,7 +1486,7 @@ impl Checkpoint<'_> {
     /// a log and nothing was committed since, read such a blob back from the file and
     /// reported a checksum that did not match.)
     pub fn unsettled(&self, r: BlobRef) -> bool {
-        self.cut.is_some_and(|cut| !r.is_none() && !(r.pages() == 0 && self.own_slabs.contains_key(&r.page)) && (r.page >= cut || (r.pages() == 0 && self.sparse(r.page))))
+        self.cut.is_some_and(|cut| !r.is_none() && !(r.pages() == 0 && self.own_slabs.contains_key(&r.page)) && (r.page >= cut || r.page + r.pages() > self.end || (r.pages() == 0 && self.sparse(r.page))))
     }
 
     /// Where a page written by an earlier checkpoint lives from now on: where it is, or,
@@ -1500,9 +1534,10 @@ impl Checkpoint<'_> {
             self.moved += 1;
             return Ok(new);
         }
-        // from beyond the end the file could have: anywhere before that end. From the pages
-        // before it that are to come free for what is stuck: lower than those, or not at all
-        let to = if r.page >= self.end { self.take_low(n, self.end) } else { self.take_low(n, cut) };
+        // from beyond the end the file could have, or reaching beyond it: anywhere before
+        // that end. From the pages before it that are to come free for what is stuck: lower
+        // than those, or not at all
+        let to = if r.page + n > self.end { self.take_low(n, self.end) } else { self.take_low(n, cut) };
         let to = match to {
             Some(to) => to,
             None if r.page < self.end => return Ok(r),
@@ -1647,7 +1682,6 @@ impl Checkpoint<'_> {
     /// Write the snapshot, the directory and the superblock, in that order, each synced. On
     /// success the checkpoint is the one future opens see.
     pub fn finish(mut self, snapshot: &[u8], csn: u64) -> Result<Released> {
-        self.last = true;
         let snap = self.blob(snapshot)?;
         while !self.slabs.is_empty() {
             self.flush_slab(0)?;
@@ -1720,7 +1754,7 @@ impl Checkpoint<'_> {
         // the directory shows the kept segments free: an open keeps none of them
         let mut in_directory = frees.clone();
         in_directory.extend(self.store.inner.lock().unwrap().retained.iter().map(|s| (s.0, s.1)));
-        let sb = self.store.write_checkpoint(snap, csn, &in_directory, self.cut.is_some(), self.floor)?;
+        let sb = self.store.write_checkpoint(snap, csn, &in_directory, self.cut.is_some())?;
         let mut g = self.store.inner.lock().unwrap();
         g.sb = sb;
         g.wal_since = 0;
@@ -1729,17 +1763,19 @@ impl Checkpoint<'_> {
 
     /// The log goes on in a new segment where the one it is in should not stay: a segment
     /// made for one large commit (it would be kept, at its size, until the log leaves it),
-    /// or, while compacting, one at the end of the file (`Store::compaction` set the new
-    /// one aside). The checkpoint starts the replay at the new segment; the old one is freed
-    /// with it like any segment the log has left.
+    /// or, while compacting, whichever `Store::compaction` set a new one aside for. The
+    /// checkpoint starts the replay at the new segment; the old one is freed with it like
+    /// any segment the log has left.
     fn move_log(&mut self, csn: u64) -> Result<()> {
         let (at, large) = {
             let g = self.store.inner.lock().unwrap();
             (g.wal, g.wal.seg_pages > SEGMENT_PAGES)
         };
-        let seg = match self.log_seg.take() {
-            Some(p) => p,
-            None if large => self.alloc(SEGMENT_PAGES),
+        let (seg, pages) = match self.log_seg.take() {
+            Some(s) => s,
+            // a compaction found no free page for it before the end the file could have
+            None if large && self.cut.is_some() => (self.alloc(FIRST_SEGMENT_PAGES), FIRST_SEGMENT_PAGES),
+            None if large => (self.alloc(SEGMENT_PAGES), SEGMENT_PAGES),
             None => return Ok(()),
         };
         if self.cut.is_some() {
@@ -1747,7 +1783,7 @@ impl Checkpoint<'_> {
         }
         let mut link = Vec::with_capacity(8);
         link.extend_from_slice(&seg.to_le_bytes());
-        link.extend_from_slice(&SEGMENT_PAGES.to_le_bytes());
+        link.extend_from_slice(&pages.to_le_bytes());
         let f = Store::frame(at.prev_crc, KIND_LINK, csn, &link);
         let crc = get_u32(&f, 20);
         self.store.write(at.page as u64 * PAGE as u64 + at.off as u64, &f)?;
@@ -1756,7 +1792,7 @@ impl Checkpoint<'_> {
         let (start_prev, start_csn) = g.seg_start;
         g.retained.push((at.page, at.seg_pages, start_prev, start_csn));
         g.seg_start = (crc, csn + 1);
-        g.wal = WalPos { page: seg, off: 0, seg_pages: SEGMENT_PAGES, prev_crc: crc };
+        g.wal = WalPos { page: seg, off: 0, seg_pages: pages, prev_crc: crc };
         Ok(())
     }
 }
@@ -1805,8 +1841,9 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(seen, vec![(3, b"third".to_vec())]);
         reopened.wal_append(4, b"fourth").unwrap();
+        // all of it in fewer pages than a log segment took until 0.14.0
         let s = reopened.stats();
-        assert!(s.used_pages < s.pages + 1 && s.pages > SEGMENT_PAGES);
+        assert!(s.used_pages < s.pages + 1 && s.pages > 4 && s.pages < SEGMENT_PAGES, "{} pages", s.pages);
     }
 
     #[test]
@@ -2103,6 +2140,142 @@ mod tests {
         let rel = cp.finish(b"last", 6).unwrap();
         store.release(rel);
         assert!(!store.inner.lock().unwrap().used(c.page));
+    }
+
+    /// A new file's log is in a segment of one page, and every segment it goes on in is
+    /// twice as long as the one before, up to `SEGMENT_PAGES`; a commit too long for that
+    /// gets a segment of its size. Every commit is replayed across them, in order. (Until
+    /// 0.14.0 the first segment was a megabyte, and so was a new file.)
+    #[test]
+    fn the_log_starts_in_one_page_and_its_segments_double() {
+        let (sim, io) = sim();
+        let store = Store::create(io.clone(), 64).unwrap();
+        assert!(store.stats().pages <= 4 && sim.len().unwrap() <= 4 * PAGE as u64, "{} pages, {} bytes", store.stats().pages, sim.len().unwrap());
+        let segment = |store: &Store| store.inner.lock().unwrap().wal.seg_pages;
+        let payload = |csn: u64| vec![csn as u8; 3000 + (csn % 7) as usize * 100];
+        let mut sizes = vec![segment(&store)];
+        for csn in 1..=1200u64 {
+            store.wal_append(csn, &payload(csn)).unwrap();
+            if segment(&store) != *sizes.last().unwrap() {
+                sizes.push(segment(&store));
+            }
+        }
+        assert_eq!(sizes, [1, 2, 4, 8, 16, 32, 64, 64][..sizes.len()], "{sizes:?}");
+        assert!(sizes.len() >= 7, "{sizes:?}");
+        // one commit of five pages while the log is in a short segment
+        let (_sim2, io2) = self::sim();
+        let short = Store::create(io2.clone(), 64).unwrap();
+        short.wal_append(1, &vec![1u8; 5 * PAGE]).unwrap();
+        assert_eq!(segment(&short), 6);
+        short.wal_append(2, &vec![2u8; 100]).unwrap();
+        short.wal_append(3, &vec![3u8; PAGE]).unwrap();
+        assert_eq!(segment(&short), 12);
+        let reopened = Store::open(io2, 64).unwrap();
+        let mut seen = Vec::new();
+        reopened.wal_replay(|csn, p| {
+            seen.push((csn, p.len()));
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, [(1, 5 * PAGE), (2, 100), (3, PAGE)]);
+        // and the 1200 of the first file, after the process ended without a checkpoint
+        let reopened = Store::open(io, 64).unwrap();
+        let mut next = 1u64;
+        let n = reopened.wal_replay(|csn, p| {
+            assert_eq!((csn, p), (next, &payload(next)[..]));
+            next += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(n, 1200);
+        // the segments the log has left go with the next checkpoint, all of them
+        let before = reopened.stats().used_pages;
+        let rel = reopened.checkpoint().finish(b"s", 1200).unwrap();
+        reopened.release(rel);
+        assert!(reopened.stats().used_pages <= SEGMENT_PAGES + 4 && before > 3 * SEGMENT_PAGES, "{before} pages in use, then {}", reopened.stats().used_pages);
+    }
+
+    /// A compaction leaves the log in a segment of one page, wherever the segment it was in
+    /// lay: at the beginning of the file (where the log of every file of before 0.14.0
+    /// began), before the end the file could have, across it, or beyond it. The megabyte it
+    /// leaves comes free, and the file ends where what it holds ends. (The first builds
+    /// with `VACUUM` looked for another megabyte in a row before that end, and only when
+    /// the segment began at or beyond it: a segment across that end stayed, with most of a
+    /// megabyte of free pages before it, and so did one at the beginning of a small file.)
+    #[test]
+    fn a_compaction_leaves_the_log_in_one_page_wherever_it_lay() {
+        let page_of = |i: u32| vec![(i % 251) as u8; PAGE];
+        // `kept` of 400 pages stay; the log is taken through `commits` of 100 KB first
+        for (kept, commits) in [(400u32, 0u64), (400, 25), (200, 25), (100, 25), (40, 25), (10, 25), (397, 60), (150, 60), (3, 60)] {
+            let (sim, io) = sim();
+            let store = Store::create(io.clone(), 64).unwrap();
+            // as a file of before 0.14.0 began: a megabyte of log before anything else
+            {
+                let mut g = store.inner.lock().unwrap();
+                let seg = g.alloc(SEGMENT_PAGES);
+                let first = (g.wal.page, g.wal.seg_pages);
+                g.old_segments.push(first);
+                g.wal = WalPos { page: seg, off: 0, seg_pages: SEGMENT_PAGES, prev_crc: 0 };
+            }
+            let mut cp = store.checkpoint();
+            let mut pages: Vec<u32> = (0..400).map(|i| cp.page(&page_of(i)).unwrap()).collect();
+            let rel = cp.finish(b"one", 0).unwrap();
+            store.release(rel);
+            for csn in 1..=commits {
+                store.wal_append(csn, &vec![2u8; 100_000]).unwrap();
+            }
+            let mut cp = store.checkpoint();
+            let step = (400 / kept) as usize;
+            let live: Vec<usize> = (0..400).filter(|i| i % step == 0).take(kept as usize).collect();
+            for i in 0..400 {
+                if !live.contains(&i) {
+                    cp.release_pages(pages[i], 1);
+                }
+            }
+            let rel = cp.finish(b"two", commits).unwrap();
+            store.release(rel);
+            let ctx = format!("{kept} pages kept, {commits} commits");
+            let (log, end) = {
+                let g = store.inner.lock().unwrap();
+                (g.wal, g.possible_end(0))
+            };
+            assert_eq!(log.seg_pages, SEGMENT_PAGES, "{ctx}");
+            let before = store.stats().pages;
+            let (mut stuck, mut passes) = (0, 0);
+            while store.compaction_due(stuck) {
+                let mut cp = store.compaction(None, stuck, false, SparsePages::default());
+                for &i in &live {
+                    pages[i] = cp.settle_page(pages[i]).unwrap();
+                }
+                let rel = cp.finish(format!("pass {passes}").as_bytes(), commits).unwrap();
+                stuck = rel.stuck();
+                store.release(rel);
+                store.truncate_tail().unwrap();
+                passes += 1;
+                assert!(passes <= 4, "{ctx}: a fifth compaction (the log began at page {} and the file could end at {end})", log.page);
+            }
+            let after = store.stats();
+            let at = store.inner.lock().unwrap().wal;
+            assert_eq!(at.seg_pages, FIRST_SEGMENT_PAGES, "{ctx}");
+            // what is in use, and what a checkpoint writes beside it
+            let free = after.pages - after.used_pages;
+            assert!(after.used_pages <= kept + 6 && free <= after.used_pages / 64 + 12, "{ctx}: {} of {} pages free, {} in use (the log began at page {}, the file had {before} pages and could end at {end})", free, after.pages, after.used_pages, log.page);
+            assert!(sim.len().unwrap() <= after.pages as u64 * PAGE as u64, "{ctx}");
+            for &i in &live {
+                assert_eq!(store.page(pages[i]).unwrap().bytes(), &page_of(i as u32)[..], "{ctx}: page {i}");
+            }
+            // the log goes on from there, and a file opened again has all of it
+            store.wal_append(commits + 1, b"after").unwrap();
+            let reopened = Store::open(io, 64).unwrap();
+            assert_eq!(reopened.stats().pages, after.pages, "{ctx}");
+            let mut seen = Vec::new();
+            reopened.wal_replay(|csn, p| {
+                seen.push((csn, p.to_vec()));
+                Ok(())
+            }).unwrap();
+            assert_eq!(seen, vec![(commits + 1, b"after".to_vec())], "{ctx}");
+            for &i in &live {
+                assert_eq!(reopened.page(pages[i]).unwrap().bytes(), &page_of(i as u32)[..], "{ctx}: page {i} after a reopen");
+            }
+        }
     }
 
     /// While compacting, a small blob the checkpoint wrote itself lies where it belongs:

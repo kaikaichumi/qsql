@@ -308,11 +308,12 @@ fn a_compaction_writes_the_files_of_every_earlier_version_as_this_one_does() {
             drop(db);
             (std::fs::metadata(&path).unwrap().len(), before)
         };
-        // files this small gain little: the rows of the terms take five arrays for one, each
-        // with a page that is not full, and where the log comes to lie decides about as many
-        // pages (the larger files here are 200 KB smaller)
+        // files of a megabyte gain nothing, and are some pages longer: the rows of the
+        // terms take five arrays for one, each with a page that is not full, and small blobs
+        // written in another order share their pages less well (seven pages at most here).
+        // The larger files here are a tenth to a quarter smaller
         let larger = ["e9", "e10", "e11"].iter().any(|v| name.starts_with(v));
-        assert!(len <= kept + kept / 16 && (len < kept || !larger), "{name}: {len} bytes in the layouts of now, {kept} as it was");
+        assert!(if larger { len * 20 <= kept * 19 } else { len <= kept + 8 * 16384 }, "{name}: {len} bytes in the layouts of now, {kept} as it was");
         for budget in [Some(32 << 20), None] {
             let db = Database::open_with(&path, manual(budget, false)).unwrap();
             assert!(!db.status().storage.older_layouts, "{name}");

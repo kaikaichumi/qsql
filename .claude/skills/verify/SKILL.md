@@ -127,8 +127,8 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   until the next `vacuum()`). With a transaction open, its
   uncommitted row is there afterwards and commits. A file opened with
   `keep_free_pages=True` keeps its size when closed; without it a file of which a tenth
-  or more (and 1 MiB) is free is smaller after `close()`, and opening and closing it again
-  changes nothing. Sizes that held: `bench relational` leaves a file of 29.2 MB (61.5 MB
+  or more (and 256 KiB) is free is smaller after `close()`, and opening and closing it again
+  changes nothing. Sizes that held: `bench relational` leaves a file of 28.2 MB (61.5 MB
   with 0.13.0, SQLite 22.7), its nine speeds within the noise of one build over three
   alternating rounds; a file of 1.1 GB with every second row of 16 KB deleted closes in
   1.5 s to 589 MB and `vacuum()` takes 1.4 s to 534 MB; a close with nothing to move
@@ -153,6 +153,37 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   the next commit, and `SELECT check()` passes on both. Send it again after more commits
   have arrived and no `CHECKPOINT`: compare `freed_bytes` with the length of the file
   before and after every time, here above all.
+- The log does not keep a file large (0.14.0: its segment is one page in a new file and
+  after every compaction, twice as long each time one is full, a megabyte at most; until
+  then every segment was a megabyte). A new database is 64 KiB right after
+  `qsql.connect` (1,072 KiB before), fifty short rows closed 96 KiB (1,104), a retrieval
+  index over three rows 240 KiB (1,248). 6,000 single-row updates of 700 bytes into the
+  file of fifty rows: 4.4 MB while it is open, 128 KiB once it is closed (1,136 before),
+  and `vacuum()` then gives 0. The defect this came from: fill a table (200, 2,000,
+  12,000 rows of 3 KB), `vacuum()`, update some hundred rows so that the log moves on,
+  add 0 to 120 rows of 3 or 20 KB, `vacuum()`. What `status()["storage"]` then shows free
+  (`pages - used_pages`) must be no more than `used_pages / 64` and a dozen pages, and
+  the next `vacuum()` must give 0 because nothing is left, not because nothing can move:
+  the build before left 38 to 85 pages there in 29 of these 42 cases, after every
+  `vacuum()`, and said 0 (64 of 143 pages, 75 of 265, 85 of 908; it found no 64 free
+  pages in a row for the log's segment before the place where the file could end). A file that was only read is the same
+  bytes after `close()`, also with a megabyte of log segment in it (unless a tenth of it
+  is free pages); a session that wrote one row to the same file gives the megabyte back.
+  The same with small files the engine of 0.13.0 wrote (a program linked against it:
+  50 to 900 rows, 1.1 to 2.3 MB, 2 pages free): read and closed twice they are the same
+  bytes and 0.13.0 opens them, and after one written row they are 128 KiB and more and
+  0.13.0 refuses them. One with 66 of 239 pages free comes out smaller and converted
+  after a session that only read (a tenth is free; the build before did the same).
+  Commits take what they took, on both builds in turn: the first ones into a new file
+  2,300 a second, after a bulk load 2,200; so do building and querying the 20,000
+  passages, and peak memory of converting the 491.5 MB file (555 MB without a budget, 88
+  MB with one of 48). Known and not failures: a blob of several pages that finds no room
+  in a row in a small, broken-up file stays where it is and some tens of pages behind it
+  stay free (7 of 10,985 compactions of the power-loss soak, 39 pages the most; 873 and
+  147 before); a file of a few dozen pages keeps up to ten pages free, which is what the
+  next checkpoint takes; a primary that retains log may be 32 bytes longer after a
+  `VACUUM` that had only the log to move (`freed_bytes` 0); after commits that are only
+  in the log a `VACUUM` may leave a file longer and say 0, as before.
 - A file of an earlier version (0.14.0 changed the format to `qsql-e14/1`: long rows keep
   only their rest in the blob, the rows of the terms lie in arrays by size, a chunk's term
   list is delta varints). `engine/crates/qsql-core/tests/data/e11_clean.qsql` is a file
@@ -166,9 +197,10 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   hybrid with their scores, sums over a table with long rows), the next `vacuum()` gives
   0, and after closing and opening it is the same again; then write to it. Sizes that
   held: 20,000 passages with vectors of 1024 and a retrieval index, 491.5 MB as 0.13.0
-  left it, 297.8 MB after 1.2 s of `vacuum()` and 615.6 MB at most on the way (a file
-  without free pages: 359.3 to 292.8, 505.0 on the way); made by this build 293.9 MB
-  (text and index alone 99.9, 180.1 with 0.13.0); building it and querying it take what
+  left it, 296.8 MB after 1.3 s of `vacuum()` and 615.6 MB at most on the way (a file
+  without free pages: 359.3 to 292.8, 505.0 on the way, measured while a segment of the
+  log was still a megabyte); made by this build 292.9 MB
+  (text and index alone 98.9, 180.1 with 0.13.0); building it and querying it take what
   they took (alternate the builds). Kill the process during that `vacuum()` at a dozen
   moments: the file opens, answers the same, says `older_layouts` `True` or `False` (eight
   and four of twelve on the 491.5 MB file), and the next `vacuum()` leaves `False` and the

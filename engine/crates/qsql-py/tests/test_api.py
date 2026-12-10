@@ -517,7 +517,29 @@ def test_a_file_of_0_13_is_read_as_it_is_and_vacuum_writes_it_as_this_version_do
         db.execute("DELETE FROM papers WHERE id IN (499, 700)")
         assert answers(db)[0] == [(53, 137443 - 12753, 12778)]
         db.check()
-    assert path.stat().st_size <= small + (1 << 20)
+    # and is not longer for it once it is closed: what the session logged is not in the file
+    assert path.stat().st_size <= small + (1 << 17)
+
+
+def test_a_database_that_holds_little_is_a_small_file(tmp_path):
+    # (until 0.14.0 a new database was a megabyte: its log began in a segment of one)
+    path = tmp_path / "small.qsql"
+    with qsql.connect(path) as db:
+        assert path.stat().st_size <= 128 << 10
+        db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        db.executemany("INSERT INTO notes VALUES (?, ?)", [(i, f"note {i} with a few words") for i in range(50)])
+    assert path.stat().st_size <= 192 << 10
+    # written to for a while, more than a megabyte of log: longer while it is open, not after
+    with qsql.connect(path) as db:
+        for r in range(2000):
+            db.execute("UPDATE notes SET body = ? WHERE id = ?", (f"{r} " + "x" * 700, r % 50))
+        assert path.stat().st_size > 1 << 20
+    assert path.stat().st_size <= 256 << 10
+    with qsql.connect(path) as db:
+        assert db.execute("SELECT count(*), sum(length(body)) FROM notes").rows == [(50, sum(len(f"{r} ") + 700 for r in range(1950, 2000)))]
+        assert db.vacuum() == 0
+        db.check()
+    assert path.stat().st_size <= 256 << 10
 
 
 def test_a_cursor_for_code_that_wants_one(db):
