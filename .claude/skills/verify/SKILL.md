@@ -127,8 +127,9 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   until the next `vacuum()`). With a transaction open, its
   uncommitted row is there afterwards and commits. A file opened with
   `keep_free_pages=True` keeps its size when closed; without it a file of which a tenth
-  or more (and 256 KiB) is free is smaller after `close()`, and opening and closing it again
-  changes nothing. Sizes that held: `bench relational` leaves a file of 28.2 MB (61.5 MB
+  or more (and 256 KiB) is free is smaller after the `close()` of a session that wrote to
+  it (one row will do), and opening and closing it again changes nothing. A session that
+  only read leaves it as it is (its own item below). Sizes that held: `bench relational` leaves a file of 28.2 MB (61.5 MB
   with 0.13.0, SQLite 22.7), its nine speeds within the noise of one build over three
   alternating rounds; a file of 1.1 GB with every second row of 16 KB deleted closes in
   1.5 s to 589 MB and `vacuum()` takes 1.4 s to 534 MB; a close with nothing to move
@@ -166,14 +167,7 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   the next `vacuum()` must give 0 because nothing is left, not because nothing can move:
   the build before left 38 to 85 pages there in 29 of these 42 cases, after every
   `vacuum()`, and said 0 (64 of 143 pages, 75 of 265, 85 of 908; it found no 64 free
-  pages in a row for the log's segment before the place where the file could end). A file that was only read is the same
-  bytes after `close()`, also with a megabyte of log segment in it (unless a tenth of it
-  is free pages); a session that wrote one row to the same file gives the megabyte back.
-  The same with small files the engine of 0.13.0 wrote (a program linked against it:
-  50 to 900 rows, 1.1 to 2.3 MB, 2 pages free): read and closed twice they are the same
-  bytes and 0.13.0 opens them, and after one written row they are 128 KiB and more and
-  0.13.0 refuses them. One with 66 of 239 pages free comes out smaller and converted
-  after a session that only read (a tenth is free; the build before did the same).
+  pages in a row for the log's segment before the place where the file could end).
   Commits take what they took, on both builds in turn: the first ones into a new file
   2,300 a second, after a bulk load 2,200; so do building and querying the 20,000
   passages, and peak memory of converting the 491.5 MB file (555 MB without a budget, 88
@@ -184,6 +178,32 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   next checkpoint takes; a primary that retains log may be 32 bytes longer after a
   `VACUUM` that had only the log to move (`freed_bytes` 0); after commits that are only
   in the log a `VACUUM` may leave a file longer and say 0, as before.
+- A session that only read leaves the file as it is. Take the bytes before and after
+  (`hashlib`, or `read_bytes()` on a small file): open with the default options, query
+  (tables, `retrieve()` by text and by vector, `check()`, a transaction that is rolled
+  back), close. The same bytes, whatever is free in the file: one with a megabyte of log
+  segment and nothing else to give; one of which three quarters are free pages (rows
+  deleted by a session with `keep_free_pages=True`); files the engine of 0.13.0 wrote (a
+  program linked against it: 50 to 3,000 rows, 1.1 to 7.9 MB, 2 to 66 pages free; the
+  491.5 MB one; `tests/data/e11_clean.qsql`, a fifth of it free), which 0.13.0 opens
+  afterwards as before. The next session that writes one row closes to the small file
+  (1,152 to 128 KiB, 7.9 to 4.3 MB)
+  and 0.13.0 refuses it from then on. Two kinds of session that only queried write all
+  the same, and the documentation says so: one that found a log to replay (the file was
+  not closed in order), and one that asked for approximate search (`FETCH APPROX`: what
+  the background searches measured is saved at close; the 491.5 MB file of 0.13.0 came
+  out 370 MB and this version's). The build before made every file smaller at close of
+  which a tenth was free, whoever closed it: the 0.13.0 file with 66 of 239 pages free
+  came out 1.7 MB and converted after a session that had only read, and
+  `e11_clean.qsql` 4.1 MB. Sessions to try, each on a file most of which is free: open
+  and close, queries, `check()`, EXPLAIN, a transaction rolled back, a statement that
+  fails, four threads reading, a memory budget (the same bytes each); one row, one row
+  in a transaction, DDL, `checkpoint()` alone, and two connections of which one writes
+  (19 MB to 1.7 once the last one closes); a write with `keep_free_pages=True` (the
+  size it had). Known and not a failure of this: a commit that changed nothing still
+  writes a frame of 25 bytes and waits for the disk (`BEGIN; SELECT; COMMIT` 0.5 ms
+  against 0.01 for the SELECT alone, a DELETE or UPDATE that finds no row the same), so
+  a session that did that has written, and its close makes the file smaller.
 - A file of an earlier version (0.14.0 changed the format to `qsql-e14/1`: long rows keep
   only their rest in the blob, the rows of the terms lie in arrays by size, a chunk's term
   list is delta varints). `engine/crates/qsql-core/tests/data/e11_clean.qsql` is a file
@@ -191,8 +211,8 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   answered; the Python test of this flow holds the answers), `e11_log.qsql` the same left
   without a checkpoint. For a larger one, link a program against `engine/crates/qsql-core`
   of `git archive v0.13.0` (a `CARGO_TARGET_DIR` of its own). With a copy of such a file:
-  opened with `keep_free_pages=True`, read and closed, it is the same bytes (0.13.0 still
-  opens it); `status()["storage"]["older_layouts"]` is `True`; `vacuum()` returns what
+  opened, read and closed, it is the same bytes (0.13.0 still opens it; with the default
+  options too, see the item above); `status()["storage"]["older_layouts"]` is `True`; `vacuum()` returns what
   the file lost, `older_layouts` is `False`, every answer is what it was (text, vector,
   hybrid with their scores, sums over a table with long rows), the next `vacuum()` gives
   0, and after closing and opening it is the same again; then write to it. Sizes that

@@ -159,8 +159,9 @@ def connect(
     background: embed the chunks of ASYNC retrieval indexes, and build new generations, on
         a thread of the database. With False, `Connection.embed_pending()` does it when called.
     keep_free_pages: leave the file at its size when it is closed. Without it a file of
-        which a tenth or more is free (and 1 MiB at least) is made smaller as it closes,
-        which moves what lies at its end: at most a few hundred MiB, a second or so.
+        which a tenth or more is free (and 256 KiB at least) is made smaller as a connection
+        that wrote to it closes, which moves what lies at its end: at most a few hundred
+        MiB, a second or so. A connection that only read leaves the file as it is.
 
     A file has one opener at a time among processes (the second gets BusyError; several
     programs share a database through qsql-server). Within this process, connecting to a
@@ -373,7 +374,8 @@ class Connection:
         for one that came out longer because changes that were in the log only had to be
         written into pages first. In SQL: ``VACUUM``. Other statements wait while
         it runs, as for a checkpoint. A file of which a tenth or more is free is also made
-        smaller when it is closed (``connect(..., keep_free_pages=True)`` leaves it)."""
+        smaller when a connection that wrote to it is closed (``connect(...,
+        keep_free_pages=True)`` leaves it); one that only read leaves the file as it is."""
         return self.raw.vacuum()
 
     def check(self) -> None:

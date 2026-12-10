@@ -490,6 +490,51 @@ fn a_file_that_was_only_read_is_left_as_it_is() {
     db.check().unwrap();
 }
 
+/// The same where most of the file is free pages (three quarters of the rows deleted by a
+/// session that kept its free pages): a session that only reads leaves them, and the bytes.
+/// The next one that writes a row gives them back as it closes. (Until this was so, a
+/// file of which a tenth was free was made smaller by whoever closed it, and a file of an
+/// earlier version was this version's from then on, for having been read.)
+#[test]
+fn a_file_that_was_only_read_keeps_its_free_pages_until_a_session_writes() {
+    let io = Arc::new(SimIo::new());
+    let sums = |db: &Database| db.sql("SELECT count(*), sum(length(body)) FROM notes", &[]).unwrap().pop().unwrap().rows;
+    {
+        let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+        db.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        db.begin().unwrap();
+        for i in 0..400i64 {
+            db.sql("INSERT INTO notes VALUES ($1, $2)", &[Value::Int(i), Value::Text(format!("{i} ").repeat(4500))]).unwrap();
+        }
+        db.commit().unwrap();
+        db.checkpoint().unwrap();
+        db.sql("DELETE FROM notes WHERE id >= 100", &[]).unwrap();
+    }
+    let image = io.image();
+    let pages = (image.len() / PAGE) as u32;
+    let expected = {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        let s = db.status().storage;
+        assert!((s.pages - s.used_pages) * 2 > s.pages, "{} of {} pages free", s.pages - s.used_pages, s.pages);
+        // every kind of reading, and a transaction that changes nothing in the end
+        db.check().unwrap();
+        db.begin().unwrap();
+        db.sql("DELETE FROM notes WHERE id = 7", &[]).unwrap();
+        db.rollback().unwrap();
+        sums(&db)
+    };
+    assert!(io.image() == image, "a file that was read and closed is not the bytes it was");
+    {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        db.sql("UPDATE notes SET body = body || 'x' WHERE id = 5", &[]).unwrap();
+    }
+    let after = (io.image().len() / PAGE) as u32;
+    assert!(after * 2 < pages, "{pages} pages, {after} after a session that wrote one row");
+    let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+    assert_eq!(sums(&db)[0], vec![expected[0][0].clone(), match expected[0][1] { Value::Int(n) => Value::Int(n + 1), _ => unreachable!() }]);
+    db.check().unwrap();
+}
+
 /// A file that was not closed in order is opened with commits in its log, and compacted
 /// before anything else is done: what the log held is written first, the database answers
 /// as before, and so does the file when it is opened again. The same for a file whose

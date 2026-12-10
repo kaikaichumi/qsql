@@ -428,8 +428,17 @@ def test_a_file_gives_back_the_room_of_rows_that_are_gone(tmp_path):
         assert grown > 2 * small
     assert path.stat().st_size == grown
 
-    # and by itself when the file is closed
+    # a session that only reads leaves the file as it is, byte for byte
+    before = path.read_bytes()
     with qsql.connect(path) as db:
+        assert sums(db) == held
+        db.check()
+    assert path.read_bytes() == before
+    del before
+    # and by itself when a session that wrote to it closes
+    with qsql.connect(path) as db:
+        db.execute("INSERT INTO notes VALUES (-2, 'one more row')")
+        db.execute("DELETE FROM notes WHERE id = -2")
         assert sums(db) == held
     closed = path.stat().st_size
     assert closed < grown * 2 // 3
@@ -492,12 +501,15 @@ def test_a_file_of_0_13_is_read_as_it_is_and_vacuum_writes_it_as_this_version_do
         [(31,), (2,), (33,), (19,), (16,)],
         [(15, 30.625157784659933), (16, 30.625157784659933), (1, 4.1004791322106495)],
     )
-    # opened, read and closed, the file is the one 0.13.0 left (which 0.13.0 still opens)
-    with qsql.connect(path, keep_free_pages=True) as db:
-        assert db.status()["storage"]["older_layouts"] is True
-        assert answers(db) == told
-        db.check()
-    assert path.read_bytes() == source.read_bytes()
+    # opened, read and closed, the file is the one 0.13.0 left (which 0.13.0 still opens),
+    # though more than a fifth of its pages are free: a session that only read writes nothing
+    for options in ({}, {"keep_free_pages": True}, {"memory_budget": 4 << 20}):
+        with qsql.connect(path, **options) as db:
+            storage = db.status()["storage"]
+            assert storage["older_layouts"] is True and (storage["pages"] - storage["used_pages"]) * 5 > storage["pages"]
+            assert answers(db) == told
+            db.check()
+        assert path.read_bytes() == source.read_bytes()
 
     with qsql.connect(path) as db:
         freed = db.vacuum()

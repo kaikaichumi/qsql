@@ -68,8 +68,8 @@ const UNMEASURED: &str =
     "this kind of approximate search has not been measured yet, so it is answered exactly while background searches measure it";
 /// Log bytes between automatic checkpoints.
 const CHECKPOINT_BYTES: u64 = 64 << 20;
-/// A file is made smaller as it closes when at least this share of its pages is free, and
-/// at least `CLOSE_FREE_MIN` pages (256 KiB); at most `CLOSE_MOVE_MAX` pages (256 MiB) are
+/// A file is made smaller as a session that wrote to it closes, when at least this share of
+/// its pages is free, and at least `CLOSE_FREE_MIN` pages (256 KiB); at most `CLOSE_MOVE_MAX` pages (256 MiB) are
 /// moved at a time for it, so that closing stays a matter of a second. `VACUUM` has no such
 /// limits. Free in this sense are also the pages of the log's segment but one
 /// (`Store::log_gain`). (The least was a megabyte while every segment of the log was one:
@@ -140,7 +140,8 @@ pub struct Options {
     /// statement fails as busy (default 5 seconds).
     pub busy_timeout: Option<Duration>,
     /// Leave the free pages in the file when it is closed (see `Core::vacuum`); by default a
-    /// file of which a tenth or more is free (`CLOSE_FREE_SHARE`) is made smaller as it closes.
+    /// file of which a tenth or more is free (`CLOSE_FREE_SHARE`) is made smaller as it closes,
+    /// if the session wrote to it (one that only read leaves any file as it is).
     pub keep_free_pages: bool,
     /// Write what is made from here on (a new database's documents, a retrieval index, a
     /// generation of one) in the layouts of before E14. For the tests of those layouts, which
@@ -632,19 +633,20 @@ impl Drop for Core {
             if self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
                 let _ = self.checkpoint();
             }
-            // what the log and the pages written over left free goes back to the file system
-            if !self.keep_free_pages {
+            // what the log and the pages written over left free goes back to the file system,
+            // from a session that wrote a checkpoint (for its commits, for a log it found, or
+            // just above). One that only read leaves the file as it is, byte for byte, however
+            // much of it is free: nothing is written to a file for having been looked at, and
+            // an earlier version's file stays one that version opens. Its free pages go with
+            // the next session that writes, or with VACUUM.
+            if !self.keep_free_pages && self.store.stats().checkpoints > 0 {
                 // the log kept for replicas ends with the session
                 self.store.set_log_retention(0);
                 let s = self.store.stats();
                 // free as well: the pages of the log's segment but one, which a compaction
                 // leaves it (a megabyte once a megabyte has been written to the file, and
-                // most of a file that holds little). Not where this session wrote no
-                // checkpoint: a file that was only read stays as it is, byte for byte, unless
-                // a tenth of it is free pages (an earlier version's file among them, which
-                // that version opens for as long as no checkpoint of this one is in it)
-                let gain = if s.checkpoints > 0 { self.store.log_gain() } else { 0 };
-                let free = s.pages - s.used_pages.min(s.pages) + gain;
+                // most of a file that holds little)
+                let free = s.pages - s.used_pages.min(s.pages) + self.store.log_gain();
                 if free >= CLOSE_FREE_MIN && free as f64 >= CLOSE_FREE_SHARE * s.pages as f64 {
                     let _serial = self.commit_lock.lock();
                     let _ = self.compact_locked(2, Some(CLOSE_MOVE_MAX), false);
