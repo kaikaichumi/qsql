@@ -200,10 +200,18 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   fails, four threads reading, a memory budget (the same bytes each); one row, one row
   in a transaction, DDL, `checkpoint()` alone, and two connections of which one writes
   (19 MB to 1.7 once the last one closes); a write with `keep_free_pages=True` (the
-  size it had). Known and not a failure of this: a commit that changed nothing still
-  writes a frame of 25 bytes and waits for the disk (`BEGIN; SELECT; COMMIT` 0.5 ms
-  against 0.01 for the SELECT alone, a DELETE or UPDATE that finds no row the same), so
-  a session that did that has written, and its close makes the file smaller.
+  size it had). A commit that changed nothing is no write either: `BEGIN; SELECT;
+  COMMIT`, a transaction with nothing in it, a DELETE or UPDATE that finds no row,
+  `CREATE TABLE IF NOT EXISTS` of a table that is there. Time 300 of each against the
+  SELECT alone and read `status()["storage"]["wal_bytes_since_checkpoint"]` around them:
+  some 7 µs each and no byte of log, where an UPDATE of one row takes 440 µs and 45
+  bytes (the build before: 500 µs and a frame of 25 bytes for every one of them, and a
+  session of nothing else had its file made smaller, or converted, when it closed).
+  The number of the commit stays what it was. Over the server the same statements in a
+  session and without one are answered as before. A log the build before left with such
+  frames in it (a process killed after inserts with a DELETE of nothing and a committed
+  SELECT between them: `status()["csn"]` 131 for 50 changes) is replayed to the same
+  number and rows, and the build before replays the log of this one (51).
 - A file of an earlier version (0.14.0 changed the format to `qsql-e14/1`: long rows keep
   only their rest in the blob, the rows of the terms lie in arrays by size, a chunk's term
   list is delta varints). `engine/crates/qsql-core/tests/data/e11_clean.qsql` is a file
@@ -255,6 +263,10 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
 - A build of another commit for a before/after comparison needs its own `CARGO_TARGET_DIR`:
   with a shared one cargo took the other copy's artifacts for fresh, and "before" ran the
   new code (same numbers on both sides is the sign).
+- A child started through the `Scripts/python.exe` of another virtual environment may
+  live on after `kill()` (that file can be a launcher of the interpreter): the file it
+  holds then stays busy. Kill the tree (`taskkill /F /T /PID`), and wait until the file
+  opens.
 - To read what qsql-server printed, send its output to a file: after
   `communicate(timeout=...)` has timed out the pipe cannot be read any more.
 - Writes take turns in the order they asked (`src/fair.rs`, `begin`). In the Python package

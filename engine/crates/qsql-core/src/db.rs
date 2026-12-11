@@ -1059,6 +1059,9 @@ impl Core {
 
     /// `commit_direct` for a caller that holds the commit lock.
     fn commit_locked(&self, mut steps: Vec<Step>) -> Result<u64> {
+        if steps.is_empty() {
+            return Ok(self.state.read().unwrap().csn);
+        }
         let csn = {
             let st = self.state.read().unwrap();
             plan(&st, &mut steps);
@@ -1878,6 +1881,12 @@ impl Core {
     /// rows it changed in tables with retrieval indexes are first turned into those indexes'
     /// documents (see `derive`); if a model the commit needs fails, the transaction stays
     /// open.
+    ///
+    /// A transaction that changed nothing (it only read, or its statements found no row to
+    /// change) is over without any of that: nothing is appended, no disk is waited for, and
+    /// the number returned is that of the commit the database is at. (It used to be a frame
+    /// of 25 bytes and a sync like any other, half a millisecond for `BEGIN; SELECT;
+    /// COMMIT`, and a file that was only read in that way had been written to.)
     pub fn commit(&self) -> Result<u64> {
         self.check_poison()?;
         let _serial = self.commit_lock.lock();
@@ -1893,6 +1902,9 @@ impl Core {
         self.txn_over.notify_all();
         let mut steps: Vec<Step> = ops.into_iter().map(|op| Step::Space(SpaceOp { space: 0, op })).collect();
         steps.extend(overlay.into_ops().into_iter().map(Step::Table));
+        if steps.is_empty() && derived.is_empty() {
+            return Ok(self.state.read().unwrap().csn);
+        }
         let csn = {
             let st = self.state.read().unwrap();
             let csn = st.csn + 1;

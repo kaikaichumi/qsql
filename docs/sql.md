@@ -287,6 +287,7 @@ SELECT count(*) FROM users WHERE name = '暫時的'
 
 - `BEGIN`、`COMMIT`、`ROLLBACK`。沒有 `SAVEPOINT`。
 - 不在交易裡的寫入敘述各自提交。
+- 提交要等資料確實寫進磁碟。沒有改動任何資料的提交不必等，也不寫檔案：只有查詢的交易、沒有符合任何列的 `DELETE` 或 `UPDATE`、資料表已經存在的 `CREATE TABLE IF NOT EXISTS`。所以把查詢包在 `BEGIN … COMMIT` 裡不會變慢。
 - 交易裡的敘述看得到自己還沒提交的資料（`retrieve()` 例外，它只讀已提交的資料）。
 - 交易裡一個敘述失敗，只有那個敘述不算，交易維持開啟。
 - 一次只有一個寫入交易。交易屬於開啟它的執行緒；其他執行緒的寫入會等待，查詢則直接讀已提交的資料。見 [Python 介面](python.md)。

@@ -428,11 +428,20 @@ def test_a_file_gives_back_the_room_of_rows_that_are_gone(tmp_path):
         assert grown > 2 * small
     assert path.stat().st_size == grown
 
-    # a session that only reads leaves the file as it is, byte for byte
+    # a session that only reads leaves the file as it is, byte for byte; a transaction
+    # that is committed after reading, and statements that find no row, are no more
     before = path.read_bytes()
     with qsql.connect(path) as db:
         assert sums(db) == held
         db.check()
+        with db.transaction():
+            assert sums(db) == held
+        db.begin()
+        db.commit()
+        assert db.execute("DELETE FROM notes WHERE id = -777").rowcount == 0
+        assert db.execute("UPDATE notes SET body = 'x' WHERE id = -777").rowcount == 0
+        db.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)")
+        assert db.status()["storage"]["wal_bytes_since_checkpoint"] == 0
     assert path.read_bytes() == before
     del before
     # and by itself when a session that wrote to it closes

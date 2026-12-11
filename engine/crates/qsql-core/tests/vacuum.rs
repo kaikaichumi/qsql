@@ -535,6 +535,79 @@ fn a_file_that_was_only_read_keeps_its_free_pages_until_a_session_writes() {
     db.check().unwrap();
 }
 
+/// A commit that changed nothing is not a write: a transaction that only read, one with
+/// nothing in it, statements that found no row to change, `IF NOT EXISTS` of what is there
+/// and `IF EXISTS` of what is not. The log stays where it was and the database at the
+/// commit it was at, and a session of nothing else leaves the file byte for byte. (Each of
+/// these used to be a frame in the log and a sync: half a millisecond for `BEGIN; SELECT;
+/// COMMIT`, and a file that was only read in that way had been written to.)
+#[test]
+fn a_commit_that_changed_nothing_writes_nothing() {
+    let io = Arc::new(SimIo::new());
+    {
+        let db = Database::create_with("v.qsql", schema(), options(&io, None, true)).unwrap();
+        db.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, tag TEXT)", &[]).unwrap();
+        db.sql("CREATE INDEX notes_tag ON notes (tag)", &[]).unwrap();
+        db.begin().unwrap();
+        for i in 0..400i64 {
+            db.sql("INSERT INTO notes VALUES ($1, $2, $3)", &[Value::Int(i), Value::Text(format!("{i} ").repeat(4500)), Value::Text(format!("t{}", i % 7))]).unwrap();
+        }
+        db.commit().unwrap();
+        db.checkpoint().unwrap();
+        // most of the file is free pages, which a session that wrote would give back
+        db.sql("DELETE FROM notes WHERE id >= 100", &[]).unwrap();
+    }
+    let image = io.image();
+    {
+        let db = Database::open_with("v.qsql", options(&io, None, false)).unwrap();
+        let csn = db.status().csn;
+        db.begin().unwrap();
+        db.sql("SELECT count(*), sum(length(body)) FROM notes", &[]).unwrap();
+        assert_eq!(db.commit().unwrap(), csn);
+        db.begin().unwrap();
+        assert_eq!(db.commit().unwrap(), csn);
+        // statements outside a transaction are a commit each
+        for sql in [
+            "DELETE FROM notes WHERE id = -1",
+            "DELETE FROM notes WHERE id > 5000",
+            "UPDATE notes SET body = 'x' WHERE id = -1",
+            "UPDATE notes SET tag = 'x' WHERE tag = 'no such tag'",
+            "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT, tag TEXT)",
+            "CREATE INDEX IF NOT EXISTS notes_tag ON notes (tag)",
+            "DROP TABLE IF EXISTS nothing",
+            "DROP INDEX IF EXISTS nothing",
+        ] {
+            db.sql(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(db.status().csn, csn, "{sql}");
+        }
+        // and several of them in one transaction
+        db.begin().unwrap();
+        db.sql("DELETE FROM notes WHERE id = -1", &[]).unwrap();
+        db.sql("UPDATE notes SET body = 'x' WHERE id > 5000", &[]).unwrap();
+        assert_eq!(db.commit().unwrap(), csn);
+        assert_eq!(db.status().storage.wal_bytes_since_checkpoint, 0);
+        // none of which ends the next transaction's chances, or is one
+        assert!(matches!(db.commit(), Err(Error::NoTransaction)));
+    }
+    assert!(io.image() == image, "a session whose commits changed nothing wrote to the file");
+
+    // a commit that changes something is one as before, also right after those
+    let db = Database::open_with("v.qsql", options(&io, None, true)).unwrap();
+    let csn = db.status().csn;
+    db.sql("DELETE FROM notes WHERE id = -1", &[]).unwrap();
+    db.begin().unwrap();
+    db.sql("SELECT count(*) FROM notes", &[]).unwrap();
+    db.sql("UPDATE notes SET body = 'changed' WHERE id = 3", &[]).unwrap();
+    assert_eq!(db.commit().unwrap(), csn + 1);
+    assert!(db.status().storage.wal_bytes_since_checkpoint > 0);
+    drop(db);
+    assert!(io.image() != image);
+    let db = Database::open_with("v.qsql", options(&io, None, true)).unwrap();
+    assert_eq!(db.status().csn, csn + 1);
+    assert_eq!(db.sql("SELECT body FROM notes WHERE id = 3", &[]).unwrap().pop().unwrap().rows, vec![vec![Value::Text("changed".into())]]);
+    db.check().unwrap();
+}
+
 /// A file that was not closed in order is opened with commits in its log, and compacted
 /// before anything else is done: what the log held is written first, the database answers
 /// as before, and so does the file when it is opened again. The same for a file whose
