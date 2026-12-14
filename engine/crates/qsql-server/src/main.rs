@@ -32,7 +32,8 @@
 //!                     (a vector) or {"$blob": "<base64>"}
 //!                     header X-Qsql-Session: TOKEN binds BEGIN ... COMMIT to the caller
 //! GET  /db/NAME/status
-//! GET  /db/NAME/log?after=CSN                -> {"frames": [{"csn", "payload"(base64)}], "retained": bool}
+//! GET  /db/NAME/log?after=CSN                -> {"frames": [{"csn", "payload"(base64)}], "retained": bool,
+//!                                                "csn": the latest commit, to which the frames lead}
 //! POST /powercut      {"seed", "rounds", "crashes"}  -> the power-loss simulation's report
 //! ```
 //!
@@ -303,10 +304,15 @@ impl Server {
         let after: u64 = req.query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
         let g = slot.lock().unwrap();
         match g.db.log_since(after) {
-            Ok(Some(frames)) => reply(
-                200,
-                json!({ "retained": true, "csn": g.db.status().csn, "frames": frames.into_iter().map(|(csn, p)| json!({ "csn": csn, "payload": base64_encode(&p) })).collect::<Vec<_>>() }),
-            ),
+            Ok(Some(frames)) => {
+                // The commit the frames lead to, which was the latest when they were read.
+                // The status asked for afterwards may be later: the thread that embeds in
+                // the background commits beside the requests, and the answer then named a
+                // commit its frames did not reach (with no frame: "ahead, and nothing to
+                // hand out", which is what a replica takes for a primary that is stuck).
+                let csn = frames.last().map_or(after, |f| f.0);
+                reply(200, json!({ "retained": true, "csn": csn, "frames": frames.into_iter().map(|(csn, p)| json!({ "csn": csn, "payload": base64_encode(&p) })).collect::<Vec<_>>() }))
+            }
             Ok(None) => reply(200, json!({ "retained": false, "csn": g.db.status().csn, "frames": [] })),
             Err(e) => error(status_of(&e), e.to_string()),
         }
@@ -466,6 +472,9 @@ fn http_get(url: &str) -> Result<Value, String> {
 
 fn replicate(db: Arc<Database>, name: &str, primary: &str, pull_ms: u64) -> i32 {
     eprintln!("replica of {primary}/db/{name} at csn {}", db.status().csn);
+    // the commit at which the primary was ahead and handed out nothing, and how many
+    // answers in a row said so
+    let mut stalled = (0u64, 0u32);
     loop {
         let csn = db.status().csn;
         match http_get(&format!("{primary}/db/{name}/log?after={csn}")) {
@@ -474,7 +483,25 @@ fn replicate(db: Arc<Database>, name: &str, primary: &str, pull_ms: u64) -> i32 
                     eprintln!("replica: the primary no longer retains the log after csn {csn}; copy the file again");
                     return 2;
                 }
-                for f in v.get("frames").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let frames = v.get("frames").and_then(Value::as_array).cloned().unwrap_or_default();
+                // A primary of this version hands out the frames up to its latest commit or
+                // says that it cannot. One before 0.14.0 that was started again hands out
+                // nothing and says nothing: said here, once for every commit this replica
+                // stays at, so that it is not the replica that stays behind without a word.
+                // One such answer is no sign of it: a primary before 0.14.0 read its commit
+                // number after its log, and a commit between the two gives that answer from
+                // a primary that hands out the frame the next time. The second in a row is.
+                let ahead = v.get("csn").and_then(Value::as_u64).filter(|at| *at > csn);
+                match ahead {
+                    Some(at) if frames.is_empty() => {
+                        stalled = if stalled.0 == csn { (csn, stalled.1.saturating_add(1)) } else { (csn, 1) };
+                        if stalled.1 == 2 {
+                            eprintln!("replica: the primary is at csn {at} and hands out nothing after csn {csn}; a primary before 0.14.0 does that once it was started again: run the same version on both sides, and copy the file again");
+                        }
+                    }
+                    _ => stalled = (csn, 0),
+                }
+                for f in frames {
                     let (Some(csn), Some(p)) = (f.get("csn").and_then(Value::as_u64), f.get("payload").and_then(Value::as_str)) else { continue };
                     let payload = match base64_decode(p) {
                         Some(p) => p,

@@ -620,6 +620,7 @@ E13 的目標是讓別人裝得起來、用得起來。第一次在 Linux 上跑
 - **交易綁定 session**：`X-Qsql-Session` 標頭的持有者從 `BEGIN` 到 `COMMIT`／`ROLLBACK` 擁有寫交易，也只有它讀得到交易裡尚未提交的列；其他 session 的寫入得到 409，讀取照常（看到已提交的狀態）。每個資料庫一次處理一個請求。
 - **消失的 session 不再一直佔著寫入交易**（`--session-timeout 秒數`，預設 60，0 是關閉）。用戶端在 `BEGIN` 與 `COMMIT` 之間當掉時，它的交易沒有人能結束，之後所有 session 的寫入都得到 409，只能重啟 server（和上面「執行緒結束時還開著的交易」是同一類問題；HTTP 沒有連線可以判斷對方還在不在，所以用時間）。現在別的 session 要寫入、而持有交易的 session 已經超過這麼久沒有送出任何請求時，那筆交易被取消，寫入照常進行；沒有人要寫入時不動它。只有持有者自己的請求算數（讀取也算），別的 session 的請求不會延長它。原本的 session 如果回來，第一個請求得到 400 並被告知交易已經取消，那個請求不執行：否則它以為還在交易裡的 `INSERT` 會變成各自提交的敘述。只告知一次。測試是 `crates/qsql-server/tests/sessions.rs`（server 的第一份自動測試：啟動執行檔、經 HTTP 驗證逾時前照舊 409、逾時後取消、回來的 session 被告知、持續有請求的 session 不受影響、0 是關閉、不是秒數的值在啟動時被拒絕），CI 的引擎測試一併執行；`docs/server.md` 的範例也實際執行一次。
 - **複寫**：primary 用 `--log-retain BYTES` 保留已提交的日誌區段（本次執行期間），副本行程 `qsql-server --replica-of http://primary:7433 --db NAME --data-dir DIR` 從檔案的複本啟動（先 `CHECKPOINT` 再複製檔案），之後每 `--pull-ms` 拉一次 `/log`，把每個框寫進自己的日誌並以和 primary 相同的方式套用：同樣的分析、量化、分區指派、分裂與合併，所以兩邊的近似答案也逐筆相同。副本唯讀、在自己的 port 服務查詢；落後到 primary 不再保留的位置時會停下並要求重新複製檔案。`tests/replica.rs` 驗證副本在 primary 多次 checkpoint 之後仍逐項相同，亂序或壞掉的框被拒絕。
+- **primary 重新啟動之後副本接著跟**（0.14.0 修正）。0.13.0 的 primary 重啟後，對每個 `GET /log` 都回「有保留、沒有新的框」，連重啟後才提交的也一樣，副本就停在舊資料而且不報錯；文件原本寫的是副本會結束並要求重新複製檔案，實際上兩者都沒有發生。原因：`wal_frames_from` 從區段的第一個位元組、以「區段開頭的鏈值」讀框，而開檔時只知道 checkpoint 那個位置的鏈值（`seg_start` 被設成 0），所以每個框的檢查碼都對不上，讀到的是空的。0.13.0 的區段是 1 MiB，寫過的日誌還沒超過第一個區段時剛好讀得對（鏈值真的是 0），所以小測試看不出來；區段改成從一頁長起之後每個資料庫都遇得到。現在每個可讀的區段記的是「從哪個位移、以哪個鏈值、哪個提交序號開始讀」（`Start`）：開檔時是 checkpoint 的位置，重播經過的區段和執行中寫滿的區段一樣留給副本。交出去的框一定從要求的下一筆開始、中間不缺、一直到最新的提交，做不到就回「不保留」，`log_since` 再對一次最新的提交序號；要求的序號比 primary 還新（副本有 primary 沒有的提交）是錯誤。所以跟到最後一次 checkpoint 的副本在 primary 重啟後直接繼續，落後到那之前的副本得到明確的「重新複製檔案」。副本這邊也多一道：primary 比自己新卻沒有交出任何框、而且連續兩次都這樣時（修正前的 primary 會這樣）印出說明，不再無聲；只有一次不算，因為 0.14.0 之前的 primary 是先讀日誌、再讀提交序號，背景補向量的提交剛好落在兩者之間時就會回出這種答案，下一次就會交出那個框。`GET /log` 回覆裡的 `csn` 現在是那些框通到的提交（讀框當下最新的那一筆），不再另外去讀狀態，所以這一版的 primary 不會回出「比你新、但沒有框」。保留的區段仍然只在執行期間有效（重啟後只剩 checkpoint 之後的），把它們記進檔案是下一步。代價是有 `--log-retain` 的 primary 重啟後，檔案裡多留著那段日誌：一個重播 2.3 MB 日誌的檔案，重啟後 `VACUUM` 縮到 7.3 MB，修正前是 4.2 MB（那時一段都不留，副本也就接不上）；沒有 `--log-retain` 的 server 與 Python 套件，檔案大小和修正前相同。實測（`flows/restart_under_load.py`，四個用戶端寫入中途結束 primary 再啟動）：預設每 64 MiB 日誌一次 checkpoint 時，12 次重啟副本 12 次都接上；刻意調成每 256 KiB 一次時，28 次裡 15 次接上、13 次因為落後到 checkpoint 之前而被要求重新複製，沒有一次是無聲地停在舊資料，被要求重新複製的每一個也都確實落後。測試：`store` 的 `the_log_since_the_checkpoint_is_handed_out_after_an_open`、`tests/replica.rs` 的 `a_replica_goes_on_after_its_primary_was_stopped_and_started`（四次重啟：副本有缺的、剛 checkpoint 完、沒有新 checkpoint）、`crates/qsql-server/tests/replica.rs`（兩個行程，primary 被結束再啟動四次；落後到 checkpoint 之前的副本以結束碼 2 結束，重新複製後又跟上；副本前面放一個替身 primary，假造「比你新、沒有框」的回覆：一次不說話，連續幾次說一次，primary 恢復後接著跟）。前三者在修正前的程式上都失敗。
 - 測試工具的 `qsql-http` 系統透過這條路跑整套驗收（每個受測資料庫一個 server 行程，AT-1 的 kill -9 連 server 一起殺），`qsql-at at7-p1 A.json B.json` 逐項比對嵌入式與 server 的結果（規格 AT-7 P1）。
 
 ## 實測（`examples/ann_bench.rs`，10 萬筆、1024 維，和測試工具同樣的合成分布）
@@ -947,7 +948,7 @@ crates/qsql-core/
   tests/ann.rs        E2 的整合測試：過濾等價、不短缺、對比度的基準、更新與重開檔後一致、ANN_MISS、背景校正
   tests/hybrid.rs     E4 的整合測試：融合與分數組成、三種融合、設定檔持久化、混合 WHY NOT、全文計畫與過濾優先
   tests/dst.rs        E5 的斷電模擬（360 個斷電點）與乾淨重開
-  tests/replica.rs    E6 的複寫：副本跟隨日誌、與 primary 逐項相同（E7 起含資料表）、日誌保留上限
+  tests/replica.rs    E6 的複寫：副本跟隨日誌、與 primary 逐項相同（E7 起含資料表）、日誌保留上限、primary 重開之後接著跟
   tests/upgrade.rs    格式升級：0.6.0 與 0.7.0 寫的檔案（tests/data）開啟、重播、原地升級
   tests/retrieval.rs  E8 的檢索索引：文字、同步與非同步模型、自帶向量、背景執行緒、副本
   tests/generations.rs  E11 的世代：建置期間雙寫、切換、回滾、當機後接續、並行查詢下的切換
@@ -963,7 +964,7 @@ crates/qsql-core/
   examples/write_profile.rs   寫入一列的時間與檔案空間的分項（E9）
   examples/write_query_bench.rs  寫入與查詢穿插時的文字查詢延遲（E12）
 crates/qsql-py/       Python 套件（maturin 建置）：src/lib.rs 是原生模組 qsql._native，python/qsql/ 是上層介面，tests/ 是介面與文件範例的測試（E13）
-crates/qsql-server/   server 模式：HTTP/JSON、多資料庫、session 交易、日誌輸出與副本拉取（E6）；tests/sessions.rs 啟動執行檔、經 HTTP 測 session 的交易
+crates/qsql-server/   server 模式：HTTP/JSON、多資料庫、session 交易、日誌輸出與副本拉取（E6）；tests/sessions.rs 啟動執行檔、經 HTTP 測 session 的交易，tests/replica.rs 測兩個行程的 primary 與副本（primary 被結束再啟動）
 tools/third_party.py  產生 THIRD-PARTY.md：wheel 與 server 用到的第三方套件與授權
 ```
 
@@ -1039,7 +1040,7 @@ cd ..\harness
 | 問句是分布外查詢 | IVF 分區不論用段落、問句或兩者的 k-means 建立，問句都要掃 14%（p90 37%）才找齊 top-10，近似不比精確快（E4 報告第 5 節） | 圖加速器（RoarGraph／OOD-DiskANN）當候選產生器，IVF 仍是正本 |
 | 分區中心靠暴力比對 | 寫入時選分區的成本隨分區數線性成長，百萬筆以上會成為瓶頸 | 中心點的兩層索引 |
 | 單一寫入者 | 一次只有一個寫入交易：其他執行緒的寫入排隊（E13；之前會混進別人的交易），查詢可以並行。server 模式一個資料庫一次處理一個請求，寫交易綁定一個 session | 樂觀多寫入者 MVCC；server 的讀取並行 |
-| 複寫的日誌保留只在執行期間 | primary 重啟後，副本若落後就要重新複製檔案；沒有自動的初始同步與故障轉移 | 把保留的區段記進目錄；`/file` 串流初始同步；副本提升 |
+| 複寫的日誌保留只在執行期間 | primary 重啟後只剩最後一次 checkpoint 之後的日誌：跟到那裡的副本繼續，落後到那之前的要重新複製檔案；沒有自動的初始同步與故障轉移 | 把保留的區段記進目錄；`/file` 串流初始同步；副本提升 |
 | 照鍵的順序讀只用在單一資料表的區塊 | join 之後的 `ORDER BY ... LIMIT` 仍要把 join 的結果全部算出來，再留前幾列；條件指到的索引和排序的索引不同時，一律走條件的那一個再排序（沒有統計資料可以判斷哪個划算）；`min()`／`max()` 不會只讀索引的一端；照索引讀的每一列都要回表 | 依統計選索引；join 的第一張表照順序讀；彙總用索引的兩端；涵蓋索引 |
 | 資料表的執行器是解譯式、逐列的 | 整表掃描與分組比 SQLite 慢約 4 倍（100 萬列掃描 161 ms），載入慢約 3 倍；沒有只讀索引的掃描（每個索引項都回表）、沒有 join 順序的最佳化（照 FROM 的順序） | 向量化的批次執行；涵蓋索引；預備敘述；依統計排 join 順序 |
 | 非 FILTER 欄位的條件要讀資料表的列 | 檢索索引上，`FILTER` 欄位的條件是欄位過濾；其他欄位的條件與經由欄位的 join 要把合格的列讀出來（走主鍵或那張表的索引，都不適用時整張表讀一遍）：合格的列少時 1–2 ms，16.9 萬列裡的 10% 要 36–68 ms | 常用的條件欄位放進 `FILTER`；之後讓索引項直接帶出文件，不必回表 |

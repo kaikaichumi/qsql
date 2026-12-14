@@ -333,9 +333,85 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   the file holds whole transactions only (count, sum of the keys and of the lengths of
   the texts), the last row is the nearest to its own vector, `check()` passes, and a
   second process loads on from there to the end.
+- A primary that is stopped and started (a server is stopped by ending its process, so
+  every restart is this): `flows/primary_replica.py PRIMARY.exe REPLICA.exe DIR - -` runs a
+  primary with `--log-retain` and a replica from a copy of its file, writes, sends
+  `VACUUM`, ends the primary and starts it, writes one row and waits for the replica to
+  have it, then the same with the replica ended and started. `BAD: []` with this build on
+  both sides, with budgets of `8M` and `unlimited`, and with a replica of the build
+  before. With a primary of a build before the fix the replica never gets the row, and
+  a replica of this build then prints `the primary is at csn 127 and hands out nothing
+  after csn 126`, once for every commit it stays at and from the second such answer in
+  a row (a primary of 0.13.0 with more than a megabyte of log behind it gets the same
+  line from it; with less the replica follows that primary through the restart).
+  `flows/log_after_restart.py EXE DIR rows,checkpoint,rows`
+  asks the primary itself (`GET /db/kb/log?after=N` before the kill, after the start,
+  after one more commit): after the start it must hand out the frames since its last
+  checkpoint and every new one, and say `retained: false` for what lay before that
+  checkpoint (`rows,checkpoint` and `after` two below it). A build before the fix says
+  `retained: true` with no frame to everything; 0.13.0 does so once the database has
+  written more than a megabyte of log in its life (`big` instead of `rows`), and gets it
+  right before that, which is why no small test saw it. Steps after a `/` are taken
+  after the start: with `rows,checkpoint,rows/vacuum` the frames since the checkpoint
+  are still handed out after the `VACUUM` (they are in segments it moved).
+  `flows/restart_under_load.py PRIMARY.exe REPLICA.exe DIR 12 1` ends the primary while
+  four clients write, a dozen times: every row that was answered for is there, and the
+  replica either answers as the primary does or has ended with code 2, behind the
+  primary's last checkpoint (the script asks the primary where that is). With a
+  checkpoint every 256 KiB of log, as the script sets it, 15 of 28 restarts were
+  followed and 13 needed a new copy; with the default of 64 MiB (a sixth argument of
+  `67108864`) 12 of 12 were followed. A primary before the fix: `runs on without what
+  the primary has`, or the replica ends on `log frame 511 does not follow 347` (that
+  primary handed out frames with a gap).
+  `flows/log_beside_background.py PRIMARY.exe REPLICA.exe DIR 30` writes into a table
+  with an ASYNC index, so that the background thread commits beside the requests: every
+  answer about the log names the commit its frames lead to, and the replica, pulling
+  every millisecond, says nothing and ends where the primary is. (It shows no
+  difference from the build before, whose answer could name a later commit: 2,282
+  answers in 20 s and none did. The window is some microseconds.)
+  What the kept log costs: a primary with `--log-retain` that replayed 2.3 MB of log is
+  7.3 MB after `VACUUM` where the build before left 4.2 (it kept none of that log, and
+  no replica could go on); `freed_bytes` is what the file lost every time. Without
+  `--log-retain`, and in the Python package, a file a killed writer left comes out at
+  the same sizes and page counts as with the build before, whatever is done first
+  (read, `vacuum()`, one row, `checkpoint()`, a row with `keep_free_pages=True`). Known
+  and older than this: after `VACUUM` a primary that keeps log has free pages left in
+  the file (79 of 446 there, 144 of 766 in a primary that was never stopped), and the
+  next `VACUUM` gives 0.
+  `cargo test -p qsql-server --test replica` holds three things: the replica that goes
+  on through four restarts; the one whose copy is older than the primary's checkpoint,
+  which ends with code 2 and `copy the file again` within seconds instead of running
+  on; and, before a stand-in primary that answers "ahead of you, and no frame", the
+  replica that says nothing after one such answer, says it once after several, and
+  goes on when the true answers come again.
+  A replica that has commits its primary lacks (the primary's file was put back to an
+  older one) is answered 400, `the log after commit 31 was asked for, and this database
+  is at commit 21`, and prints that at every pull; the build before answered it with no
+  frame, and it ran on in silence.
 - `docs/check_examples.py` runs every example of the documentation; for docs/server.md it
   starts `engine/target/release/qsql-server` unless `QSQL_SERVER_EXE` names another: set it
   to the build under test, or the examples run against whatever was built there last.
+
+## Flow scripts
+
+`flows/` beside this file holds the scripts of the flows that are driven again and again.
+Each takes the build under test as an argument (a `python.exe` of a virtual environment,
+or a `qsql-server.exe`) and work directories that do not exist yet; none knows a path.
+
+| Script | What it drives |
+|---|---|
+| `budget_python.py` | every way of naming a memory budget in `qsql.connect`, and what is refused |
+| `budget_server.py EXE DIR` | `--memory-budget`: the first line, `status`, the exit code of a bad size |
+| `same_answers.py FILE VECTORS.npy ROWS OUT.json BUDGET`, `same_answers_diff.py` | some hundred queries on the file `harness/scripts/budget_compare.py load` made, written to JSON; then compared between budgets and builds |
+| `log_kinds.py FILE WRITER_PYTHON WRITER_BUDGET OPENER_BUDGET` | every kind of logged operation written by a child that is killed, replayed by the build that runs the script |
+| `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
+| `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a replica that follows, `VACUUM`, both killed and started |
+| `log_after_restart.py EXE DIR STEPS` | what a primary hands out of its log around a kill |
+| `restart_under_load.py PRIMARY REPLICA DIR [ROUNDS] [SEED] [CHECKPOINT_BYTES]` | a primary ended while clients write, round after round, and what becomes of its replica |
+| `log_beside_background.py PRIMARY REPLICA DIR [SECONDS]` | the answers about the log, and a replica, while the background thread commits |
+| `relational_budget.py`, `retrieval_budget.py` | the relational benchmark and a small retrieval database under a budget (need the harness's environment) |
+
+A budget of `-` names none. Run them with `-X utf8`.
 
 ## Gotchas
 
@@ -346,7 +422,9 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   failed for no reason of its own (a child that could not start, so the parent opened a
   new empty file and found no table). When a flow fails, check first that the build
   under test still imports. Then export the staged files again (`git write-tree` says
-  whether they are the same) and go on from there.
+  whether they are the same) and go on from there. Since then the scripts are kept in
+  `flows/`; a script written for one run and worth running again goes there with the
+  change it was written for.
 - A probe that makes qsql-server start (e.g. an accepted `--embedder` value) never exits:
   use `Popen` with a timeout and kill it, and check for leftover `qsql-server.exe`
   processes afterwards (`tasklist /FI "IMAGENAME eq qsql-server.exe"`).

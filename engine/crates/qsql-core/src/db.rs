@@ -1016,11 +1016,21 @@ impl Core {
 
     /// Committed log frames with a csn above `after`, oldest first, for a replica; None when
     /// the log that far back is no longer retained (the replica must re-bootstrap from a copy
-    /// of the file). Retention is `Options.log_retain_bytes`, within this session.
+    /// of the file). Retention is `Options.log_retain_bytes`, within this session; a file
+    /// that is opened has the log since its last checkpoint, which is what it replayed.
+    ///
+    /// The frames lead from `after` to this database's latest commit, all of them: a replica
+    /// that applies them is where the primary is. (Until 0.14.0 a primary that had been
+    /// stopped and started again answered with no frame at all, also for the commits it made
+    /// from then on, and its replicas stayed where they were without a word.)
     pub fn log_since(&self, after: u64) -> Result<Option<LogFrames>> {
         self.check_poison()?;
         let _serial = self.commit_lock.lock();
-        self.store.wal_frames_from(after)
+        let csn = self.state.read().unwrap().csn;
+        if after > csn {
+            return Err(Error::Invalid(format!("the log after commit {after} was asked for, and this database is at commit {csn}: whoever asks has commits it did not get from here")));
+        }
+        Ok(self.store.wal_frames_from(after)?.filter(|frames| frames.last().map_or(after, |f| f.0) == csn))
     }
 
     /// Apply one log frame received from a primary: appended to this file's log (one sync)

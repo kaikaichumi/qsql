@@ -146,6 +146,88 @@ fn a_replica_follows_the_log_and_matches_the_primary() {
     same(&primary, &replica);
 }
 
+/// A primary that is stopped and started again has the log since its last checkpoint: what
+/// it replays when it is opened. A replica that had got as far as that checkpoint goes on
+/// from where it is; one that had not is told that the log it lacks is gone. Neither is
+/// handed nothing while the primary moves on, which is what happened until 0.14.0: the
+/// opened file read its log segment from the wrong place, found no frame, and answered
+/// every replica with an empty list for as long as it ran.
+#[test]
+fn a_replica_goes_on_after_its_primary_was_stopped_and_started() {
+    let manual = |io: &Arc<SimIo>, read_only: bool| Options { checkpoint_bytes: Some(1 << 30), ..options(io, read_only) };
+    let pio = Arc::new(SimIo::new());
+    let primary = Database::create_with("primary.qsql", schema(), manual(&pio, false)).unwrap();
+    primary.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, tag TEXT); CREATE INDEX notes_tag ON notes (tag)", &[]).unwrap();
+    commit_batch(&primary, 0, 40, 1);
+    notes(&primary, 0, 40);
+    primary.checkpoint().unwrap();
+    let replica = Database::open_with("replica.qsql", manual(&Arc::new(SimIo::from_image(pio.image())), true)).unwrap();
+    let late = Database::open_with("late.qsql", manual(&Arc::new(SimIo::from_image(pio.image())), true)).unwrap();
+
+    // the primary moves on and checkpoints; one replica follows, the other does not
+    for round in 0..4u32 {
+        commit_batch(&primary, 40 + round * 10, 50 + round * 10, 1);
+        notes(&primary, 40 + round as i64 * 5, 50 + round as i64 * 5);
+    }
+    follow(&primary, &replica);
+    primary.checkpoint().unwrap();
+    // commits the replica has not pulled when the primary goes
+    for round in 4..7u32 {
+        commit_batch(&primary, 40 + round * 10, 50 + round * 10, 1);
+        notes(&primary, 40 + round as i64 * 5, 50 + round as i64 * 5);
+    }
+    assert!(replica.status().csn < primary.status().csn);
+
+    let mut pio = pio;
+    let mut primary = primary;
+    for restart in 0..4u32 {
+        // the file as the process leaves it when it is killed, opened by the next one
+        let (csn, image) = (primary.status().csn, pio.image());
+        drop(primary);
+        pio = Arc::new(SimIo::from_image(image));
+        primary = Database::open_with("primary.qsql", manual(&pio, false)).unwrap();
+        assert_eq!(primary.status().csn, csn);
+
+        // what the replica lacked is there, and so is every commit from now on
+        let lacked = csn - replica.status().csn;
+        assert_eq!(follow(&primary, &replica) as u64, lacked, "restart {restart}");
+        same(&primary, &replica);
+        for round in 0..3u32 {
+            let i = 200 + restart * 40 + round * 10;
+            commit_batch(&primary, i, i + 10, 1);
+            notes(&primary, i as i64, i as i64 + 8);
+            if round == 1 {
+                assert_eq!(follow(&primary, &replica), 4, "restart {restart}");
+                same(&primary, &replica);
+            }
+        }
+        assert!(primary.log_since(primary.status().csn).unwrap().unwrap().is_empty());
+        // the one that never got to the checkpoint is told, every time
+        assert!(primary.log_since(late.status().csn).unwrap().is_none(), "restart {restart}");
+        // and one with commits this primary never made is not handed an empty list
+        assert!(primary.log_since(primary.status().csn + 1).is_err());
+        match restart {
+            // killed with commits the replica lacks
+            0 => {}
+            // killed right after a checkpoint, the replica level with it
+            1 => {
+                follow(&primary, &replica);
+                primary.checkpoint().unwrap();
+            }
+            // killed with the replica level, no checkpoint since it was opened
+            _ => {
+                follow(&primary, &replica);
+            }
+        }
+    }
+    follow(&primary, &replica);
+    same(&primary, &replica);
+
+    // the replica's own file is whole, and it too hands out what it has since it was opened
+    replica.check().unwrap();
+    assert!(replica.log_since(replica.status().csn).unwrap().unwrap().is_empty());
+}
+
 #[test]
 fn the_log_is_retained_only_within_the_limit() {
     let pio = Arc::new(SimIo::new());

@@ -258,12 +258,35 @@ struct Inner {
     /// Log segments the tail has moved past since the last checkpoint; freed by the next one,
     /// except the newest ones within `retain_bytes`, kept for replicas to read.
     old_segments: Vec<(u32, u32)>,
-    /// Completed segments still readable, oldest first: (first page, pages, the chain value
-    /// before their first frame, the csn of their first frame).
-    retained: Vec<(u32, u32, u32, u64)>,
+    /// Completed segments still readable, oldest first.
+    retained: Vec<Stretch>,
     retain_bytes: u64,
-    /// The chain value at the start of the current segment and its first csn.
-    seg_start: (u32, u64),
+    /// Where the current segment can be read from.
+    seg_start: Start,
+}
+
+/// Where the frames of a log segment can be read from again, for a replica: its first frame,
+/// or, in the segment the log was in when the file was opened, the frame after the
+/// checkpoint. (What lies before that in the segment was chained from a value no open
+/// knows: read from the segment's first byte it fails its checksum, and until 0.14.0 a
+/// file that had been opened handed out no frame of the segment it was opened in, nor of
+/// any later one that an earlier frame was missing before.)
+#[derive(Clone, Copy, Debug, Default)]
+struct Start {
+    /// The offset of that frame in the segment.
+    off: u32,
+    /// The chain value before it.
+    prev: u32,
+    /// Its csn.
+    csn: u64,
+}
+
+/// A completed log segment and where it can be read from.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    page: u32,
+    pages: u32,
+    start: Start,
 }
 
 impl Inner {
@@ -640,7 +663,7 @@ impl Store {
         let store = Store {
             io,
             uuid,
-            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb: Superblock::default(), wal: WalPos::default(), wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: (0, 0) }),
+            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb: Superblock::default(), wal: WalPos::default(), wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: Start::default() }),
             pool: Pool::new(pool_budget_pages),
             poisoned: AtomicBool::new(false),
             checkpoints: AtomicU64::new(0),
@@ -696,7 +719,7 @@ impl Store {
         let store = Store {
             io,
             uuid,
-            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb, wal: sb.wal, wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: (0, 0) }),
+            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb, wal: sb.wal, wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: Start { off: sb.wal.off, prev: sb.wal.prev_crc, csn: sb.csn + 1 } }),
             pool: Pool::new(pool_budget_pages),
             poisoned: AtomicBool::new(false),
             checkpoints: AtomicU64::new(0),
@@ -726,27 +749,26 @@ impl Store {
         self.inner.lock().unwrap().retain_bytes = bytes;
     }
 
-    /// Every intact commit frame with a csn above `after`, from the retained segments and the
+    /// Every commit frame with a csn above `after`, from the retained segments and the
     /// current one, oldest first; None if the log that far back is no longer retained.
+    /// What is handed out begins with the frame after `after` and has no gap: a caller that
+    /// applies it is where this log is, or was told that it cannot get there from here.
     pub fn wal_frames_from(&self, after: u64) -> Result<Option<Vec<(u64, Vec<u8>)>>> {
-        let (segments, current, tail) = {
+        let (chain, tail) = {
             let g = self.inner.lock().unwrap();
-            (g.retained.clone(), (g.wal.page, g.wal.seg_pages, g.seg_start.0, g.seg_start.1), g.wal)
+            let mut chain = g.retained.clone();
+            chain.push(Stretch { page: g.wal.page, pages: g.wal.seg_pages, start: g.seg_start });
+            (chain, g.wal)
         };
-        let mut chain: Vec<(u32, u32, u32, u64)> = segments;
-        chain.push(current);
-        // the oldest retained segment must start at or before the first wanted frame
+        // the oldest stretch must begin at or before the first wanted frame
         let first_wanted = after + 1;
-        let start = chain.iter().rposition(|s| s.3 <= first_wanted);
-        let Some(start) = start else { return Ok(None) };
-        if chain[start].3 > first_wanted && start == 0 {
-            return Ok(None);
-        }
-        let mut out = Vec::new();
+        let Some(start) = chain.iter().rposition(|s| s.start.csn <= first_wanted) else { return Ok(None) };
+        let last = chain.len() - 1;
+        let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut hdr = [0u8; FRAME_HDR];
-        for (i, &(page, pages, prev, _)) in chain.iter().enumerate().skip(start) {
-            let mut pos = WalPos { page, off: 0, seg_pages: pages, prev_crc: prev };
-            let end = if i + 1 == chain.len() { tail.off as usize } else { pages as usize * PAGE };
+        for (i, s) in chain.iter().enumerate().skip(start) {
+            let mut pos = WalPos { page: s.page, off: s.start.off, seg_pages: s.pages, prev_crc: s.start.prev };
+            let end = if i == last { tail.off as usize } else { s.pages as usize * PAGE };
             loop {
                 let remaining = end.saturating_sub(pos.off as usize);
                 if remaining < FRAME_HDR {
@@ -772,6 +794,11 @@ impl Store {
                     break;
                 }
                 if csn > after {
+                    // a frame that does not follow the one before it: the log between them
+                    // cannot be read any more
+                    if csn != out.last().map_or(first_wanted, |l| l.0 + 1) {
+                        return Ok(None);
+                    }
                     out.push((csn, payload));
                 }
             }
@@ -1071,13 +1098,13 @@ impl Store {
                 writes.push((g.wal.page as u64 * PAGE as u64 + g.wal.off as u64, f));
                 let done = (g.wal.page, g.wal.seg_pages);
                 g.old_segments.push(done);
-                let (start_prev, start_csn) = g.seg_start;
-                g.retained.push((done.0, done.1, start_prev, start_csn));
-                g.seg_start = (crc, csn);
+                let start = g.seg_start;
+                g.retained.push(Stretch { page: done.0, pages: done.1, start });
+                g.seg_start = Start { off: 0, prev: crc, csn };
                 g.wal = WalPos { page: seg, off: 0, seg_pages: n, prev_crc: crc };
             }
             if g.wal.off == 0 {
-                g.seg_start = (g.wal.prev_crc, csn);
+                g.seg_start = Start { off: 0, prev: g.wal.prev_crc, csn };
             }
             let crc = Self::seal(&mut frame, g.wal.prev_crc, KIND_COMMIT, csn);
             writes.push((g.wal.page as u64 * PAGE as u64 + g.wal.off as u64, frame));
@@ -1096,9 +1123,16 @@ impl Store {
 
     /// Replay the log from the latest checkpoint, calling `f` for every intact commit in
     /// order, and position the log tail after the last one. Segments found along the way are
-    /// marked used. Returns the number of commits replayed.
+    /// marked used, and stay readable for replicas like the segments a session leaves
+    /// behind: what is replayed here is what a replica of this file may still lack.
+    /// Returns the number of commits replayed.
     pub fn wal_replay(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<usize> {
-        let mut pos = self.inner.lock().unwrap().sb.wal;
+        let (mut pos, mut start) = {
+            let g = self.inner.lock().unwrap();
+            (g.sb.wal, Start { off: g.sb.wal.off, prev: g.sb.wal.prev_crc, csn: g.sb.csn + 1 })
+        };
+        // the csn of the next commit: a segment begins with it
+        let mut next = start.csn;
         let mut n = 0usize;
         let mut bytes = 0u64;
         let mut hdr = [0u8; FRAME_HDR];
@@ -1135,10 +1169,13 @@ impl Store {
                     g.set_used(q, true);
                 }
                 g.old_segments.push((pos.page, pos.seg_pages));
+                g.retained.push(Stretch { page: pos.page, pages: pos.seg_pages, start });
                 pos = WalPos { page: seg, off: 0, seg_pages: pages, prev_crc: crc };
+                start = Start { off: 0, prev: crc, csn: next };
                 continue;
             }
             f(csn, &payload)?;
+            next = csn + 1;
             n += 1;
             bytes += (FRAME_HDR + len) as u64;
             pos.off += (FRAME_HDR + len) as u32;
@@ -1146,6 +1183,7 @@ impl Store {
         }
         let mut g = self.inner.lock().unwrap();
         g.wal = pos;
+        g.seg_start = start;
         // what was replayed is in no checkpoint: it counts like what this session logs (as
         // 0, a database opened with a log and closed without a commit left the log to be
         // replayed by every open after it, and a compaction took the file for checkpointed)
@@ -1235,11 +1273,11 @@ impl Store {
     pub fn pack_kept_log(&self) -> Result<()> {
         self.check_poison()?;
         let mut order: Vec<usize> = (0..self.inner.lock().unwrap().retained.len()).collect();
-        order.sort_by_key(|&i| self.inner.lock().unwrap().retained[i].0);
+        order.sort_by_key(|&i| self.inner.lock().unwrap().retained[i].page);
         for i in order {
             let (page, n, to) = {
                 let g = self.inner.lock().unwrap();
-                let (page, n) = (g.retained[i].0, g.retained[i].1);
+                let (page, n) = (g.retained[i].page, g.retained[i].pages);
                 let to = g.find_run(1, n, page).unwrap_or_else(|| {
                     let mut p = page;
                     while p > 1 && !g.used(p - 1) {
@@ -1262,7 +1300,7 @@ impl Store {
             for q in to..to + n {
                 g.set_used(q, true);
             }
-            g.retained[i].0 = to;
+            g.retained[i].page = to;
             g.cursor = g.cursor.min(to + n);
         }
         Ok(())
@@ -1752,7 +1790,7 @@ impl Checkpoint<'_> {
             let mut kept = 0u64;
             let mut keep = 0usize;
             for s in g.retained.iter().rev() {
-                let bytes = s.1 as u64 * PAGE as u64;
+                let bytes = s.pages as u64 * PAGE as u64;
                 if kept + bytes > g.retain_bytes {
                     break;
                 }
@@ -1762,19 +1800,19 @@ impl Checkpoint<'_> {
             // what is kept no longer goes, also where an earlier checkpoint kept it (until
             // 0.13.0 such a segment stayed in use for good: 1 MiB of file a segment)
             let drop_n = g.retained.len() - keep;
-            let dropped: Vec<(u32, u32)> = g.retained.drain(..drop_n).map(|s| (s.0, s.1)).collect();
+            let dropped: Vec<(u32, u32)> = g.retained.drain(..drop_n).map(|s| (s.page, s.pages)).collect();
             for d in dropped {
                 if !self.frees.contains(&d) {
                     self.frees.push(d);
                 }
             }
-            let still: std::collections::HashSet<u32> = g.retained.iter().map(|s| s.0).collect();
+            let still: std::collections::HashSet<u32> = g.retained.iter().map(|s| s.page).collect();
             self.frees.retain(|f| !still.contains(&f.0));
         }
         let frees = std::mem::take(&mut self.frees);
         // the directory shows the kept segments free: an open keeps none of them
         let mut in_directory = frees.clone();
-        in_directory.extend(self.store.inner.lock().unwrap().retained.iter().map(|s| (s.0, s.1)));
+        in_directory.extend(self.store.inner.lock().unwrap().retained.iter().map(|s| (s.page, s.pages)));
         let sb = self.store.write_checkpoint(snap, csn, &in_directory, self.cut.is_some())?;
         let mut g = self.store.inner.lock().unwrap();
         g.sb = sb;
@@ -1810,9 +1848,9 @@ impl Checkpoint<'_> {
         self.store.write(at.page as u64 * PAGE as u64 + at.off as u64, &f)?;
         let mut g = self.store.inner.lock().unwrap();
         g.old_segments.push((at.page, at.seg_pages));
-        let (start_prev, start_csn) = g.seg_start;
-        g.retained.push((at.page, at.seg_pages, start_prev, start_csn));
-        g.seg_start = (crc, csn + 1);
+        let start = g.seg_start;
+        g.retained.push(Stretch { page: at.page, pages: at.seg_pages, start });
+        g.seg_start = Start { off: 0, prev: crc, csn: csn + 1 };
         g.wal = WalPos { page: seg, off: 0, seg_pages: pages, prev_crc: crc };
         Ok(())
     }
@@ -2025,6 +2063,73 @@ mod tests {
         }).unwrap();
         assert_eq!(csns, vec![3]);
         assert!(reopened.stats().used_pages <= 1 + SEGMENT_PAGES + 4);
+    }
+
+    /// A file that is opened still has its log since the checkpoint, and hands it out: the
+    /// frames it replays and the ones appended from then on. What lay before the checkpoint
+    /// it does not have, and says so. (It used to read the segment it was opened in from the
+    /// segment's first byte with a chain value of nothing: no frame passed its checksum, so
+    /// it handed out none, of that segment or of any after it, and called that all there is.)
+    #[test]
+    fn the_log_since_the_checkpoint_is_handed_out_after_an_open() {
+        let (_sim, io) = sim();
+        let store = Store::create(io.clone(), 64).unwrap();
+        let payload = |csn: u64| vec![csn as u8; 3_000 + (csn as usize % 7) * 500];
+        let csns = |frames: &[(u64, Vec<u8>)]| frames.iter().map(|f| f.0).collect::<Vec<u64>>();
+        // the log passes its first segments, and the checkpoint falls inside one
+        for csn in 1..=30 {
+            store.wal_append(csn, &payload(csn)).unwrap();
+        }
+        let rel = store.checkpoint().finish(b"s", 30).unwrap();
+        store.release(rel);
+        assert!(store.inner.lock().unwrap().sb.wal.off > 0, "the checkpoint is at the start of a segment");
+        drop(store);
+
+        // opened right after the checkpoint: nothing to hand out yet, and nothing older
+        let opened = Store::open(io.clone(), 64).unwrap();
+        assert_eq!(opened.wal_replay(|_, _| Ok(())).unwrap(), 0);
+        assert!(opened.wal_frames_from(30).unwrap().unwrap().is_empty());
+        assert!(opened.wal_frames_from(29).unwrap().is_none());
+        for csn in 31..=70 {
+            opened.wal_append(csn, &payload(csn)).unwrap();
+        }
+        assert_eq!(csns(&opened.wal_frames_from(30).unwrap().unwrap()), (31..=70).collect::<Vec<_>>());
+        drop(opened);
+
+        // opened with a log of several segments to replay, three times over
+        for round in 0..3u64 {
+            let top = 70 + round * 5;
+            let opened = Store::open(io.clone(), 64).unwrap();
+            let mut replayed = Vec::new();
+            opened
+                .wal_replay(|c, _| {
+                    replayed.push(c);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(replayed, (31..=top).collect::<Vec<_>>());
+            for after in [30, 31, 44, 69, top - 1, top] {
+                let frames = opened.wal_frames_from(after).unwrap().expect("the log since the checkpoint");
+                assert_eq!(csns(&frames), (after + 1..=top).collect::<Vec<_>>(), "after {after}");
+                assert!(frames.iter().all(|(c, p)| *p == payload(*c)), "after {after}");
+            }
+            assert!(opened.wal_frames_from(29).unwrap().is_none());
+            assert!(opened.wal_frames_from(0).unwrap().is_none());
+            for csn in top + 1..=top + 5 {
+                opened.wal_append(csn, &payload(csn)).unwrap();
+            }
+            assert_eq!(csns(&opened.wal_frames_from(top - 2).unwrap().unwrap()), (top - 1..=top + 5).collect::<Vec<_>>());
+        }
+
+        // a checkpoint of the opened file keeps what the retention allows, like any other
+        let opened = Store::open(io.clone(), 64).unwrap();
+        opened.set_log_retention(64 << 20);
+        opened.wal_replay(|_, _| Ok(())).unwrap();
+        let rel = opened.checkpoint().finish(b"s", 85).unwrap();
+        opened.release(rel);
+        opened.wal_append(86, &payload(86)).unwrap();
+        assert_eq!(csns(&opened.wal_frames_from(30).unwrap().unwrap()), (31..=86).collect::<Vec<_>>());
+        assert!(opened.wal_frames_from(29).unwrap().is_none());
     }
 
     /// Log kept for replicas is given back once it is no longer kept: by a later checkpoint
