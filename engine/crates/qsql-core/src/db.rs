@@ -44,7 +44,7 @@ use crate::retrieval::{self, Embedder};
 use crate::state::{Layout, Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
 use crate::table::{Fill, Overlay, RetrievalDef, TableOp, VectorSource, View};
 use crate::store::io::{FileIo, Io};
-use crate::store::{SparsePages, Store, StoreStats, PAGE};
+use crate::store::{SparsePages, Store, StoreStats, PAGE, WAL_FRAME_HEADER};
 use crate::text::Analyzer;
 
 /// The format of the files this engine writes. E12 and E13 (0.12.0, 0.13.0) changed nothing
@@ -221,6 +221,26 @@ enum LogOp {
     Meta(u32, String, Vec<String>, Vec<AttrValue>),
 }
 
+/// A `LogOp` as a commit writes it: the same bytes, from the commit's own rows, texts and
+/// vectors instead of a copy of them (see `Core::log_step`). The two are held against each
+/// other by the test `a_commit_is_logged_as_it_is_replayed`: a kind added to one belongs in
+/// the other at the same place.
+#[derive(Serialize)]
+enum LogRef<'a> {
+    Put { doc_id: &'a str, version: i64, tenant: &'a str, acl: &'a [String], attrs: &'a [AttrValue], chunks: Vec<(u32, &'a str, &'a [f32])> },
+    Delete(&'a str),
+    Grant(&'a str, &'a str),
+    Revoke(&'a str, &'a str),
+    Members(&'a str, &'a [String]),
+    FusionProfile(Option<&'a str>),
+    Table(&'a TableOp),
+    In(u32, Box<LogRef<'a>>),
+    Vectors(u32, &'a [(String, i64, u32, Vec<f32>)]),
+    Failed(u32, &'a [(String, i64, u32)], &'a str),
+    Retry(u32),
+    Meta(u32, &'a str, &'a [String], &'a [AttrValue]),
+}
+
 /// One operation of a commit, in the order the commit logs and applies them.
 enum Step {
     Space(SpaceOp),
@@ -235,13 +255,16 @@ fn plan(state: &State, steps: &mut [Step]) {
     }));
 }
 
-fn apply_steps(state: &mut State, steps: &[Step], csn: u64) -> Result<()> {
+/// Apply a commit's operations. Each is let go as soon as the state holds what it brought:
+/// the state takes its own copy of the rows and the documents, and a large commit used to
+/// lie in memory twice until the last of it was applied.
+fn apply_steps(state: &mut State, steps: Vec<Step>, csn: u64) -> Result<()> {
     for s in steps {
         match s {
-            Step::Space(o) => state.apply(o)?,
+            Step::Space(o) => state.apply(&o)?,
             Step::Table(t) => {
                 let _p = span(P::TableApply);
-                state.apply_table(t)?
+                state.apply_table(&t)?
             }
         }
     }
@@ -272,8 +295,19 @@ impl Txn {
     }
 }
 
-fn encode<T: Serialize>(v: &T) -> Vec<u8> {
-    postcard::to_allocvec(v).expect("in-memory serialization cannot fail")
+/// The log frame of a commit: its operations, written once and at their size, behind the
+/// room the store's header takes (`Store::wal_append_frame`). The operations are read where
+/// they lie. On the way to a frame of 90 MiB (5,000 rows with vectors of 2048) a commit used
+/// to take 286 MiB more: a copy of every operation and a buffer that doubled until it held
+/// them, which was then copied into the frame.
+fn encode_frame(steps: &[Step]) -> Vec<u8> {
+    let ops: Vec<LogRef> = steps.iter().map(Core::log_step).collect();
+    let size = postcard::experimental::serialized_size(&ops).expect("in-memory serialization cannot fail");
+    let mut frame = Vec::with_capacity(WAL_FRAME_HEADER + size);
+    frame.resize(WAL_FRAME_HEADER, 0);
+    let frame = postcard::to_extend(&ops, frame).expect("in-memory serialization cannot fail");
+    debug_assert_eq!(frame.len(), WAL_FRAME_HEADER + size);
+    frame
 }
 
 fn decode<'a, T: Deserialize<'a>>(what: &str, bytes: &'a [u8]) -> Result<T> {
@@ -937,34 +971,34 @@ impl Core {
         Ok(Step::Space(SpaceOp { space, op }))
     }
 
-    fn log_step(step: &Step) -> LogOp {
+    fn log_step(step: &Step) -> LogRef<'_> {
         let (space, op) = match step {
-            Step::Table(t) => return LogOp::Table(t.clone()),
+            Step::Table(t) => return LogRef::Table(t),
             Step::Space(o) => (o.space, &o.op),
         };
         let inner = match op {
-            Op::Put(d) => LogOp::Put {
-                doc_id: d.doc_id.clone(),
+            Op::Put(d) => LogRef::Put {
+                doc_id: &d.doc_id,
                 version: d.version,
-                tenant: d.tenant.clone(),
-                acl: d.acl.clone(),
-                attrs: d.attrs.clone(),
-                chunks: d.chunks.iter().map(|c| (c.ordinal, c.text.clone(), c.vector.clone())).collect(),
+                tenant: &d.tenant,
+                acl: &d.acl,
+                attrs: &d.attrs,
+                chunks: d.chunks.iter().map(|c| (c.ordinal, c.text.as_str(), c.vector.as_slice())).collect(),
             },
-            Op::Delete(d) => LogOp::Delete(d.clone()),
-            Op::Grant(d, g) => LogOp::Grant(d.clone(), g.clone()),
-            Op::Revoke(d, g) => LogOp::Revoke(d.clone(), g.clone()),
-            Op::Profile(json) => LogOp::FusionProfile(json.clone()),
-            Op::Members(p, g) => return LogOp::Members(p.clone(), g.clone()),
-            Op::Vectors(items) => return LogOp::Vectors(space, items.clone()),
-            Op::Failed(items, error) => return LogOp::Failed(space, items.clone(), error.clone()),
-            Op::Retry => return LogOp::Retry(space),
-            Op::Meta { doc_id, acl, attrs } => return LogOp::Meta(space, doc_id.clone(), acl.clone(), attrs.clone()),
+            Op::Delete(d) => LogRef::Delete(d),
+            Op::Grant(d, g) => LogRef::Grant(d, g),
+            Op::Revoke(d, g) => LogRef::Revoke(d, g),
+            Op::Profile(json) => LogRef::FusionProfile(json.as_deref()),
+            Op::Members(p, g) => return LogRef::Members(p, g),
+            Op::Vectors(items) => return LogRef::Vectors(space, items),
+            Op::Failed(items, error) => return LogRef::Failed(space, items, error),
+            Op::Retry => return LogRef::Retry(space),
+            Op::Meta { doc_id, acl, attrs } => return LogRef::Meta(space, doc_id, acl, attrs),
         };
         if space == 0 {
             inner
         } else {
-            LogOp::In(space, Box::new(inner))
+            LogRef::In(space, Box::new(inner))
         }
     }
 
@@ -1067,11 +1101,10 @@ impl Core {
             plan(&st, &mut steps);
             st.csn + 1
         };
-        let payload = encode(&steps.iter().map(Self::log_step).collect::<Vec<_>>());
-        self.store.wal_append(csn, &payload)?;
+        self.store.wal_append_frame(csn, encode_frame(&steps))?;
         let applied = {
             let mut state = self.state.write().unwrap();
-            apply_steps(&mut state, &steps, csn)
+            apply_steps(&mut state, steps, csn)
         };
         if let Err(e) = applied {
             self.poisoned.store(true, Atomic::SeqCst);
@@ -1918,19 +1951,18 @@ impl Core {
             plan(&st, &mut steps);
             csn
         };
-        let payload = {
+        let frame = {
             let _p = span(P::LogEncode);
-            encode(&steps.iter().map(Self::log_step).collect::<Vec<_>>())
+            encode_frame(&steps)
         };
         {
             let _p = span(P::WalAppend);
-            self.store.wal_append(csn, &payload)?;
+            self.store.wal_append_frame(csn, frame)?;
         }
-        drop(payload);
         let applied = {
             let _p = span(P::Apply);
             let mut state = self.state.write().unwrap();
-            apply_steps(&mut state, &steps, csn)
+            apply_steps(&mut state, steps, csn)
         };
         if let Err(e) = applied {
             // the commit is durable; the state in memory is not trusted any more
@@ -2916,7 +2948,7 @@ fn apply_logged(state: &mut State, csn: u64, payload: &[u8]) -> Result<()> {
         steps.push(Core::replay_step(state, &mut fresh, op)?);
     }
     plan(state, &mut steps);
-    apply_steps(state, &steps, csn)
+    apply_steps(state, steps, csn)
 }
 
 fn validate_schema(schema: &Schema) -> Result<()> {
@@ -2979,4 +3011,93 @@ pub(crate) fn prepare_chunk(analyzer: Analyzer, ordinal: u32, text: String, vect
     };
     let len = terms.tokens;
     PreparedChunk { ordinal, text, vector, terms, len, part }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a commit writes to the log is what a replay reads: one of every operation, as
+    /// the commit holds it (`LogRef`, which borrows) and as the replay decodes it (`LogOp`),
+    /// are the same bytes, and those bytes come back as the operations they were. The frame
+    /// is as long as it was sized, and its payload begins behind the header's room.
+    #[test]
+    fn a_commit_is_logged_as_it_is_replayed() {
+        let vector = |n: usize| (0..n).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<f32>>();
+        let chunk = |ordinal: u32, text: &str, v: Vec<f32>| PreparedChunk { ordinal, text: text.into(), vector: v, terms: Default::default(), len: 0, part: NONE };
+        let doc = |id: &str| PreparedDoc {
+            doc_id: id.into(),
+            version: 7,
+            tenant: "t".into(),
+            acl: vec!["staff".into(), "board".into()],
+            attrs: vec![AttrValue::Int(-3), AttrValue::Text("財務".into())],
+            chunks: vec![chunk(0, "颱風停班停課", vector(5)), chunk(1, "", Vec::new()), chunk(2, "third", vector(300))],
+        };
+        let space = |space: u32, op: Op| Step::Space(SpaceOp { space, op });
+        let steps = vec![
+            space(0, Op::Put(doc("a"))),
+            space(0, Op::Delete("a".into())),
+            space(0, Op::Grant("a".into(), "staff".into())),
+            space(0, Op::Revoke("a".into(), "staff".into())),
+            space(0, Op::Members("alice".into(), vec!["staff".into(), "board".into()])),
+            space(0, Op::Profile(Some("{\"weights\": [1, 2]}".into()))),
+            space(0, Op::Profile(None)),
+            Step::Table(TableOp::Put { table: 3, key: vec![1, 2, 3], row: (0..=255).collect() }),
+            Step::Table(TableOp::Delete { table: 3, key: vec![9] }),
+            Step::Table(TableOp::DropTable(4)),
+            Step::Table(TableOp::Filled { id: 5, after: Some(vec![7, 7]), rows: 1 << 40, done: true }),
+            space(9, Op::Put(doc("b"))),
+            space(9, Op::Delete("b".into())),
+            space(9, Op::Grant("b".into(), "g".into())),
+            space(9, Op::Revoke("b".into(), "g".into())),
+            space(9, Op::Profile(Some("{}".into()))),
+            space(9, Op::Members("bob".into(), Vec::new())),
+            space(9, Op::Vectors(vec![("b".into(), 7, 2, vector(4)), ("c".into(), -1, 0, Vec::new())])),
+            space(9, Op::Failed(vec![("b".into(), 7, 2)], "the model said no".into())),
+            space(9, Op::Retry),
+            space(9, Op::Meta { doc_id: "b".into(), acl: vec!["g".into()], attrs: vec![AttrValue::Text("x".into())] }),
+        ];
+        let frame = encode_frame(&steps);
+        assert_eq!(frame.capacity(), frame.len(), "the frame is allocated once, at its size");
+        assert!(frame[..WAL_FRAME_HEADER].iter().all(|&b| b == 0));
+        let payload = &frame[WAL_FRAME_HEADER..];
+
+        // the replay's types read it, and write the same bytes
+        let logged: Vec<LogOp> = decode("log frame", payload).unwrap();
+        assert_eq!(logged.len(), steps.len());
+        assert_eq!(postcard::to_allocvec(&logged).unwrap(), payload);
+        assert!(matches!(&logged[0], LogOp::Put { doc_id, version: 7, chunks, .. } if doc_id == "a" && chunks.len() == 3 && chunks[2] == (2, "third".to_string(), vector(300))));
+        assert!(matches!(&logged[6], LogOp::FusionProfile(None)));
+        assert!(matches!(&logged[7], LogOp::Table(TableOp::Put { table: 3, row, .. }) if row.len() == 256));
+        assert!(matches!(&logged[11], LogOp::In(9, inner) if matches!(&**inner, LogOp::Put { doc_id, .. } if doc_id == "b")));
+        assert!(matches!(&logged[16], LogOp::Members(p, g) if p == "bob" && g.is_empty()));
+        assert!(matches!(&logged[17], LogOp::Vectors(9, items) if items.len() == 2 && items[0].3 == vector(4)));
+        assert!(matches!(&logged[19], LogOp::Retry(9)));
+        assert!(matches!(&logged[20], LogOp::Meta(9, d, acl, attrs) if d == "b" && acl.len() == 1 && attrs.len() == 1));
+
+        // every kind of operation there is has been through it: a new kind does not compile
+        // here until it is named, and fails until the commit above writes one
+        fn kind(l: &LogOp) -> usize {
+            match l {
+                LogOp::Put { .. } => 0,
+                LogOp::Delete(_) => 1,
+                LogOp::Grant(..) => 2,
+                LogOp::Revoke(..) => 3,
+                LogOp::Members(..) => 4,
+                LogOp::FusionProfile(_) => 5,
+                LogOp::Table(_) => 6,
+                LogOp::In(..) => 7,
+                LogOp::Vectors(..) => 8,
+                LogOp::Failed(..) => 9,
+                LogOp::Retry(_) => 10,
+                LogOp::Meta(..) => 11,
+            }
+        }
+        const KINDS: usize = 12;
+        let mut seen: HashSet<usize> = logged.iter().map(kind).collect();
+        // and inside a space's operation, the document operations again
+        seen.extend(logged.iter().filter_map(|l| if let LogOp::In(_, inner) = l { Some(100 + kind(inner)) } else { None }));
+        assert!((0..KINDS).all(|k| seen.contains(&k)), "a kind of logged operation this test does not write: {seen:?}");
+        assert!([0, 1, 2, 3, 5].iter().all(|k| seen.contains(&(100 + k))), "{seen:?}");
+    }
 }

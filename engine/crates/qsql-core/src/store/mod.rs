@@ -32,6 +32,8 @@ const SB_MAGIC: u32 = 0x5153_5342;
 const SB_LEN: usize = 96;
 const WAL_MAGIC: u32 = 0x4C41_5751;
 const FRAME_HDR: usize = 24;
+/// Bytes a caller of `Store::wal_append_frame` leaves at the start of its frame.
+pub const WAL_FRAME_HEADER: usize = FRAME_HDR;
 const LINK_LEN: usize = FRAME_HDR + 8;
 const KIND_COMMIT: u8 = 1;
 const KIND_LINK: u8 = 2;
@@ -1010,14 +1012,23 @@ impl Store {
 
     fn frame(prev_crc: u32, kind: u8, csn: u64, payload: &[u8]) -> Vec<u8> {
         let mut f = vec![0u8; FRAME_HDR + payload.len()];
-        put_u32(&mut f, 0, WAL_MAGIC);
-        f[4] = kind;
-        put_u32(&mut f, 8, payload.len() as u32);
-        put_u64(&mut f, 12, csn);
-        let crc = Self::frame_crc(prev_crc, kind, csn, payload);
-        put_u32(&mut f, 20, crc);
         f[FRAME_HDR..].copy_from_slice(payload);
+        Self::seal(&mut f, prev_crc, kind, csn);
         f
+    }
+
+    /// Write the header of a frame whose payload lies behind the `FRAME_HDR` bytes left for
+    /// it. Returns the frame's checksum, which the next frame's continues.
+    fn seal(f: &mut [u8], prev_crc: u32, kind: u8, csn: u64) -> u32 {
+        let len = f.len() - FRAME_HDR;
+        let crc = Self::frame_crc(prev_crc, kind, csn, &f[FRAME_HDR..]);
+        f[..FRAME_HDR].fill(0);
+        put_u32(f, 0, WAL_MAGIC);
+        f[4] = kind;
+        put_u32(f, 8, len as u32);
+        put_u64(f, 12, csn);
+        put_u32(f, 20, crc);
+        crc
     }
 
     fn frame_crc(prev_crc: u32, kind: u8, csn: u64, payload: &[u8]) -> u32 {
@@ -1032,8 +1043,19 @@ impl Store {
 
     /// Append one commit to the log and make it durable: one frame, one sync.
     pub fn wal_append(&self, csn: u64, payload: &[u8]) -> Result<()> {
+        let mut frame = Vec::with_capacity(FRAME_HDR + payload.len());
+        frame.resize(FRAME_HDR, 0);
+        frame.extend_from_slice(payload);
+        self.wal_append_frame(csn, frame)
+    }
+
+    /// `wal_append` of a payload its caller wrote behind `WAL_FRAME_HEADER` bytes left for
+    /// the frame's header: the frame is written from where it lies. (A commit used to be
+    /// copied into its frame, a second time the size of everything it changed.)
+    pub fn wal_append_frame(&self, csn: u64, mut frame: Vec<u8>) -> Result<()> {
         self.check_poison()?;
-        let need = FRAME_HDR + payload.len();
+        assert!(frame.len() >= FRAME_HDR, "a log frame without room for its header");
+        let need = frame.len();
         let (writes, since) = {
             let mut g = self.inner.lock().unwrap();
             let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -1057,9 +1079,8 @@ impl Store {
             if g.wal.off == 0 {
                 g.seg_start = (g.wal.prev_crc, csn);
             }
-            let f = Self::frame(g.wal.prev_crc, KIND_COMMIT, csn, payload);
-            let crc = get_u32(&f, 20);
-            writes.push((g.wal.page as u64 * PAGE as u64 + g.wal.off as u64, f));
+            let crc = Self::seal(&mut frame, g.wal.prev_crc, KIND_COMMIT, csn);
+            writes.push((g.wal.page as u64 * PAGE as u64 + g.wal.off as u64, frame));
             g.wal.off += need as u32;
             g.wal.prev_crc = crc;
             g.wal_since += need as u64;

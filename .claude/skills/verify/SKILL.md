@@ -249,6 +249,56 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   (3 against 2 for `SELECT amount FROM o WHERE id = ?`: 146,700 against 149,900 a second
   through Python, the new build behind in nine runs of ten); it has 2 again, and no query
   without ORDER BY may have more than 0.13.0 had.
+- Memory. Measure what the process allocated for itself (`PagefileUsage` of
+  `K32GetProcessMemoryInfo`, "private bytes"), not its working set: a script that reads
+  its vectors from a memory-mapped `.npy` has every page it touched counted in the
+  working set (60,000 vectors of 2048: 490 MB more), which is what the comparison of
+  2026-12-02 measured for every system. Take the level after the script's own data is
+  loaded and before `qsql.connect`, sample every 20 ms from a thread, and print
+  `status()["storage"]` beside it (`pool_pages` * 16 KiB, `resident_bytes`). With the
+  comparison's passages and vectors (`eval/build/passages.all.jsonl`,
+  `eval/vectors/nemotron-1b.passages.npy`, the first 60,000; the table and index of
+  `harness/src/qsql_at/compare/systems.py`), `memory_budget` 192 MiB:
+  loading in transactions of 5,000 rows, the first one takes the process to 314 to 317
+  MiB over its level and the whole load to 479 to 494 (the build before: 466 and 565 to
+  572), in 55 to 64 s (57 to 69); in transactions of 1,000 rows 289 (330 to 335) in 20 s.
+  The file is 1,608 MiB. Asking it the comparison's queries (lexical, dense exact and
+  approximate, both hybrids, `WHERE bucket < 1 / 10 / 50`, 100 or 10 rows each) leaves
+  the engine's own count at 169 MiB every time (pool 156, the rest 13) and the process
+  somewhere above it, differently from run to run: 189 to 195 MiB over its level
+  throughout one day (202 at the most), 199 to 236 in four runs of another (254 at the
+  most; this build and the one before alike); one query that returns 970,000 rows goes
+  to 251 to 270. Without a budget the same queries end at 1,800 to 1,900 MiB, with 4 GiB
+  at 1,230 to 1,300, with 512 MiB at 490 to 550. So a figure of the process says
+  something about a change only beside the other build's figure of the same hour.
+  What a transaction takes does not depend on the budget: tell the two apart by loading
+  with another size of transaction. `cargo test -p qsql-core --test memory` holds the
+  engine's part (a commit of 9.7 MB of rows: 53.3 MB at the most, the same in every
+  run; 82.0 before).
+- What a commit writes into the log (0.14.0 writes it from the commit's own data, through
+  a type of borrowed fields beside the one replay decodes). A child process of one build
+  writes every kind of operation and prints its answers, is killed with the commits still
+  in the log, and another build opens the file: tables with long rows; an index whose
+  model is asked in the background (`background=False` and `embed_pending()`; a stand-in
+  endpoint in the child that answers 400 for texts with a marker, so that some chunks
+  fail; `REFRESH RETRIEVAL INDEX`, and they fail again); one with given vectors; one
+  with a model at commit that is rebuilt (`REBUILD`, `SWITCH`, `ROLLBACK`, `SWITCH`,
+  `DROP GENERATION 1`); `ACL` and `FILTER` columns, with an `UPDATE` of the groups alone,
+  of a filter value alone, and of the text; `SET MEMBERSHIP`; `SET FUSION PROFILE` on an
+  index, for the database, and `NONE`; deletes; an index and its table dropped. Both
+  directions between this build and the one before, and this build with itself: the
+  number of the commit (51), the bytes of log replayed (1,543,423, equal on both
+  builds), `retrieval_indexes()` (chunks, with vectors, waiting, failed: 186, 181, 0, 5)
+  and every answer are what the writer printed, `check()` passes, a row written after
+  the replay is found, and the same after closing and opening. The files two killed
+  writers leave have the same length and differ in some 180 bytes in 40 places, between
+  two runs of one build just as between the two builds. The same between servers: a
+  primary of one build and a replica of the other, each way round.
+- A load that is killed: transactions of 1,500 rows with vectors of 256 under a budget
+  of 24 MiB, the process killed 0.05 to 2.3 s after it began, a dozen times. Each time
+  the file holds whole transactions only (count, sum of the keys and of the lengths of
+  the texts), the last row is the nearest to its own vector, `check()` passes, and a
+  second process loads on from there to the end.
 - `docs/check_examples.py` runs every example of the documentation; for docs/server.md it
   starts `engine/target/release/qsql-server` unless `QSQL_SERVER_EXE` names another: set it
   to the build under test, or the examples run against whatever was built there last.
@@ -256,6 +306,13 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
 ## Gotchas
 
 - `python -I` ignores `PYTHONIOENCODING`; use `-X utf8` or Chinese output is mojibake.
+- The scratch directory does not outlive a session of several days: on 2026-12-14 every
+  file in it older than that morning was gone in the middle of a run (the builds of both
+  commits, every flow script, the files of 0.13.0), and the first sign was a flow that
+  failed for no reason of its own (a child that could not start, so the parent opened a
+  new empty file and found no table). When a flow fails, check first that the build
+  under test still imports. Then export the staged files again (`git write-tree` says
+  whether they are the same) and go on from there.
 - A probe that makes qsql-server start (e.g. an accepted `--embedder` value) never exits:
   use `Popen` with a timeout and kill it, and check for leftover `qsql-server.exe`
   processes afterwards (`tasklist /FI "IMAGENAME eq qsql-server.exe"`).
