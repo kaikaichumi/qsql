@@ -23,7 +23,7 @@ qsql-server --data-dir data --port 7433
 | `--data-dir 目錄` | `qsql-data` | 資料庫 `NAME` 就是這個目錄下的 `NAME.qsql` |
 | `--host 位址` | `127.0.0.1` | 監聽的位址 |
 | `--port 埠號` | `7433` | |
-| `--memory-budget 位元組` | 不限 | 每個資料庫的記憶體預算 |
+| `--memory-budget 大小` | 1 GiB | 每個資料庫的記憶體預算：位元組數、`512M`、`4G` 這樣的寫法，或 `unlimited`（不設上限）。機器的記憶體不到 4 GiB 時，預設是四分之一。開了幾個資料庫，總量就是幾份。見[維運](operations.md#記憶體預算) |
 | `--checkpoint-bytes 位元組` | 64 MiB | 日誌累積多少就自動 checkpoint |
 | `--log-retain 位元組` | 0 | checkpoint 之後替副本保留多少日誌；有副本時一定要設 |
 | `--session-timeout 秒數` | 60 | 開著交易的 session 超過這麼久沒有送出請求，就視為已經消失：別的 session 要寫入時，它的交易會被取消。0 表示永遠不取消（見 [session 與交易](#session-與交易)） |

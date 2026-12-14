@@ -20,7 +20,7 @@ db = qsql.connect("app.qsql")
 |---|---|---|
 | `path` | | 資料庫檔案。不存在就建立 |
 | `create` | `True` | 設成 `False` 時，檔案不存在是錯誤 |
-| `memory_budget` | `None` | 開啟期間最多用多少位元組的記憶體。`None` 表示讀過的都留在記憶體；設了之後其餘的需要時再從檔案讀。見[維運](operations.md) |
+| `memory_budget` | `None` | 開啟期間引擎最多用多少記憶體：位元組數，或 `"512M"`、`"4G"` 這樣的寫法；放不下的資料需要時再從檔案讀。不指定時是 1 GiB（機器的記憶體不到 4 GiB 時取四分之一；`qsql.default_memory_budget()` 回傳這個數字）。`"unlimited"` 表示不設上限，讀過的都留在記憶體。見[維運](operations.md#記憶體預算) |
 | `analyzer` | `"zh_tw"` | 新檔案預設的斷詞方式（檢索索引可以各自指定） |
 | `busy_timeout` | `5.0` | 等待其他執行緒的寫入交易最多幾秒，超過就丟 `BusyError` |
 | `background` | `True` | 是否由資料庫自己的執行緒補算 `ASYNC` 索引的向量、建置新世代。設成 `False` 時由您呼叫 `embed_pending()` |

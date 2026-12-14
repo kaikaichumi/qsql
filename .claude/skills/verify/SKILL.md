@@ -275,6 +275,40 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   with another size of transaction. `cargo test -p qsql-core --test memory` holds the
   engine's part (a commit of 9.7 MB of rows: 53.3 MB at the most, the same in every
   run; 82.0 before).
+- The budget a database has when none is named (0.14.0: a gibibyte, a quarter of the
+  machine's memory where that is less; before, none at all). `qsql.connect(path)` and
+  `status()["storage"]["memory_budget"]`: `qsql.default_memory_budget()`, 1073741824 on a
+  machine of 4 GiB or more. `memory_budget="unlimited"` gives `None`; `"64MB"`, `" 1.5g "`,
+  `"268435456"` and a number give their bytes; `"lots"`, `"2T"`, `""`, `"1.5"`, `-1`,
+  `1.5` and `True` raise `InvalidError`, which names the ways to write one. A second
+  `connect` to the open file with the default written out in bytes is one more connection
+  to the same database; with `"unlimited"` it is refused, and the message shows both
+  budgets. The server: its first line ends in `memory budget of a database 1024 MiB` (or
+  the size given, or `unlimited`), `GET /db/NAME/status` shows `storage.memory_budget` for
+  every database it makes, and `--memory-budget lots` ends it with code 2 and the ways to
+  write one. A build before this takes a number only (a string is a `TypeError`, the
+  server panics on `64M`) and says `None` without one.
+  What the default costs is measured by `harness/scripts/budget_compare.py` (`load`, then
+  `query` in another process; `unlimited`, `4G`, `default`, `512M`, `192M` in turn,
+  twice): 60,000 passages with vectors of 2048 load in 26 to 28 s by default and 25 s
+  unlimited (the process 1,270 and 1,190 MiB at the most); three passes of its queries
+  leave the process at 552 MiB by default and with `4G`, 950 unlimited, 484 to 492 with
+  `512M`, 222 to 228 with `192M`; lexical 0.60 to 0.64 ms by default against 0.52 to 0.55
+  unlimited, dense 4.6 against 4.4 to 4.5, hybrid 5.1 to 5.3 against 4.8 to 5.1 (`192M`:
+  0.71 to 0.78, 11, 11). On 20,000 passages with vectors of 1024, loaded and queried by
+  one process: 188 to 204 MiB against 275 to 302 (the lower figures of each on one day,
+  the higher on another), lexical top 10 0.09 ms against 0.07, opening 25 to 29 ms
+  against 36 to 42. `qsql-at bench relational` gives the same nine speeds either way
+  (wrap `qsql.connect` to pass `memory_budget="unlimited"` for the other side).
+  A budget must change no answer: some hundred queries on the 60,000 passages (text,
+  vector, both, with filters, a join with the table, ranges of the key, `GROUP BY`,
+  `check()`; vectors that are in the file and vectors that are not), each in a process
+  of its own with no budget named, `unlimited`, `4G`, `192M`, `24M` and `4M`, and by the
+  build before: the same rows with the same scores every time, and the file the same
+  bytes afterwards. Logs go both ways too: the flow of "What a commit writes into the
+  log" with the writer under one budget and the opener under another (`unlimited` and
+  `8M` each way, this build's default against the build before with none), and the
+  servers of the two builds as primary and replica with different budgets.
 - What a commit writes into the log (0.14.0 writes it from the commit's own data, through
   a type of borrowed fields beside the one replay decodes). A child process of one build
   writes every kind of operation and prints its answers, is killed with the commits still

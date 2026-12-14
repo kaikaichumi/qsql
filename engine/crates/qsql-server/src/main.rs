@@ -4,7 +4,10 @@
 //! primary hands out its committed log frames, a replica process pulls and applies them.
 //!
 //! ```text
-//! qsql-server --data-dir DIR [--host 127.0.0.1] [--port 7433] [--memory-budget BYTES]
+//! qsql-server --data-dir DIR [--host 127.0.0.1] [--port 7433]
+//!             [--memory-budget SIZE]         what each database may keep in memory: bytes,
+//!                                            512M, 4G, or unlimited. Without it a gibibyte,
+//!                                            or a quarter of the machine's memory if less
 //!             [--log-retain BYTES] [--checkpoint-bytes BYTES]
 //!             [--session-timeout SECONDS]    a session that has sent nothing for this long
 //!                                            (60) loses its open transaction when another
@@ -399,7 +402,8 @@ fn write_reply(stream: &mut TcpStream, r: Reply) -> std::io::Result<()> {
 
 fn serve(server: Arc<Server>, host: &str, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind((host, port))?;
-    eprintln!("qsql-server listening on http://{host}:{port}, data in {}", server.dir.display());
+    let budget = server.options.memory_budget.map_or("unlimited".to_string(), |b| format!("{} MiB", b >> 20));
+    eprintln!("qsql-server listening on http://{host}:{port}, data in {}, memory budget of a database {budget}", server.dir.display());
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
@@ -534,7 +538,8 @@ fn main() {
     let mut db_name: Option<String> = None;
     let mut pull_ms = 500u64;
     let mut session_timeout = Some(SESSION_TIMEOUT);
-    let mut options = Options::default();
+    // a database of the server is bounded unless the operator says otherwise
+    let mut options = Options { memory_budget: Some(qsql_core::default_memory_budget()), ..Options::default() };
     let mut i = 0;
     while i < args.len() {
         let next = |i: &mut usize| -> String {
@@ -545,7 +550,16 @@ fn main() {
             "--data-dir" => dir = PathBuf::from(next(&mut i)),
             "--host" => host = next(&mut i),
             "--port" => port = next(&mut i).parse().expect("--port"),
-            "--memory-budget" => options.memory_budget = Some(next(&mut i).parse().expect("--memory-budget")),
+            "--memory-budget" => {
+                let given = next(&mut i);
+                options.memory_budget = match qsql_core::parse_memory_budget(&given) {
+                    Ok(budget) => budget,
+                    Err(e) => {
+                        eprintln!("--memory-budget: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            }
             "--log-retain" => options.log_retain_bytes = next(&mut i).parse().expect("--log-retain"),
             "--checkpoint-bytes" => options.checkpoint_bytes = Some(next(&mut i).parse().expect("--checkpoint-bytes")),
             "--replica-of" => replica_of = Some(next(&mut i).trim_end_matches('/').to_string()),

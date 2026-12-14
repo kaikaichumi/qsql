@@ -107,12 +107,17 @@ class QsqlSystem(System):
     suffix = ".qsql"
     channels = ("lexical", "dense", "hybrid", "hybrid_linear", "dense_approx")
 
-    BUDGET = 1 << 30   # the "budget" variant: memory_budget = 1 GiB (docs/operations.md)
+    # "default" is what qsql.connect gives when no budget is named: since 0.14.0 a gibibyte,
+    # or a quarter of the machine's memory if that is less. "unlimited" asks for no budget.
+    # (The comparison of 2026-12-02 ran 0.13.0, whose default was no budget: its
+    # qsql:default is today's qsql:unlimited, and its qsql:budget, a gibibyte named,
+    # today's qsql:default.)
+    BUDGETS = {"default": None, "unlimited": "unlimited"}
 
     def _connect(self, path):
         import qsql
 
-        return qsql.connect(str(path), memory_budget=self.BUDGET if self.variant == "budget" else None)
+        return qsql.connect(str(path), memory_budget=self.BUDGETS[self.variant])
 
     def create(self, path: Path, dim: int) -> None:
         remove(path)
@@ -141,7 +146,11 @@ class QsqlSystem(System):
                       "CREATE RETRIEVAL INDEX p_ri ON passages (body) VECTOR emb FILTER (source, bucket)",
             "analyzer": ix.get("analyzer"), "load": f"executemany, {BATCH} rows per call (one transaction each)",
             "dense": "exact by default; dense_approx = FETCH APPROX FIRST k ROWS ONLY", "hybrid": "fusion => rrf(60), window => 100; hybrid_linear = the default fusion (linear, lexical weight 0.5)",
-            "memory_budget": "1 GiB" if self.variant == "budget" else "none (the default)"}}
+            "memory_budget": self._budget()}}
+
+    def _budget(self) -> str:
+        b = self.db.status()["storage"]["memory_budget"]
+        return ("unlimited" if b is None else f"{b / 2**20:.0f} MiB") + (" (the default)" if self.variant == "default" else "")
 
     def _where(self, t):
         return "" if t is None else f" WHERE bucket < {int(t)}"
@@ -698,7 +707,7 @@ class ChromaSystem(System):
 
 
 SYSTEMS = {
-    "qsql": (QsqlSystem, ("default", "budget")),
+    "qsql": (QsqlSystem, ("default", "unlimited")),
     "sqlite": (SqliteSystem, ("default", "trigram", "jieba")),
     "duckdb": (DuckdbSystem, ("default", "tuned")),
     "lancedb": (LancedbSystem, ("default", "tuned")),

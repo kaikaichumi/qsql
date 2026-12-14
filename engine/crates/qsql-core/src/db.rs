@@ -120,7 +120,9 @@ pub type LogFrames = Vec<(u64, Vec<u8>)>;
 #[derive(Clone, Default)]
 pub struct Options {
     /// Bytes the open database may hold in memory: the page pool plus the resident columns
-    /// and maps. None (the default) keeps everything loaded in memory.
+    /// and maps. None (the default of this structure) keeps everything loaded in memory. The
+    /// Python package and the server give a database `machine::default_memory_budget()`
+    /// unless they are told otherwise.
     pub memory_budget: Option<usize>,
     /// Log bytes between automatic checkpoints (default 64 MiB).
     pub checkpoint_bytes: Option<u64>,

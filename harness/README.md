@@ -21,6 +21,8 @@
 
 **在 Linux 上執行**（E13）：測試工具本身不分平台。`qsql-http` 預設找 `engine/target/release/qsql-server`（Windows 上是 `.exe`），也可以用 `QSQL_SERVER_EXE` 指定。E13 在 WSL2 的 Ubuntu 24.04 上跑過三個受測系統的 smoke 與 SQLite 對照，報告在 `runs/e13-linux`，和 Windows 的 `runs/e13-smoke` 用 `at7-p1` 逐項比對相同。
 
+**記憶體預算下的用量與速度**：`scripts/budget_compare.py` 用 Python 套件載入段落與向量、再用另一個行程查詢，印出行程自己配置的記憶體（不含它自己映射的向量檔）與各種查詢的時間；`docs/operations.md` 記憶體預算那張表的數字來自它。
+
 **跨版本的寫入速率**：`scripts/write_ab.py` 用 Python 綁定把語料寫進帶檢索索引的資料表（可設記憶體預算、帶不帶向量），印出每秒列數。引擎的 Rust 基準只能對現在這一版編譯；這支程式裝哪一版的 wheel 就量哪一版，例如 `uv run --isolated --no-project --with <wheel> python scripts\write_ab.py <passages.jsonl> --budget-mb 256`。`scripts/cross_open.py` 用同樣的方式驗證一個版本寫的檔案能被另一個版本開啟：`write` 建檔並記下幾個問題的答案，`read`（換一個版本的 wheel）開檔、比對每個 id 與分數、再寫入並檢查。
 
 **和常見方案比較**（`src/qsql_at/compare/`）：同一份真實語料與問題，分別交給 Qsql、SQLite（FTS5 + sqlite-vec）、DuckDB（fts + vss）、LanceDB 與 Chroma，量載入時間、檔案大小、記憶體、全文／向量／混合檢索的品質與延遲、帶過濾條件時答案是否精確，以及寫入、修改、刪除、回滾之後立即查詢看到什麼。每個系統先照它的文件用預設設定跑一次；熟悉的人會為中文或速度改設定的，再跑一組「調校」（例如先用 jieba 斷詞、改用 trigram 或 ICU 斷詞、加 HNSW 或 IVF_PQ 索引），兩組分開列。`relational` 另外用同樣的 SQL 敘述比 Qsql 與 SQLite 的一般資料表操作。

@@ -388,6 +388,29 @@ def test_one_opener_per_file(tmp_path):
         qsql.connect(tmp_path / "missing.qsql", create=False)
 
 
+def test_a_database_has_a_memory_budget_unless_it_is_told_to_have_none(tmp_path):
+    path = tmp_path / "m.qsql"
+    default = qsql.default_memory_budget()
+    assert 32 << 20 <= default <= 1 << 30
+    # a gibibyte, or a quarter of the machine's memory: nothing a database of a few rows notices
+    with qsql.connect(path) as db:
+        assert db.status()["storage"]["memory_budget"] == default
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+        db.executemany("INSERT INTO t VALUES (?, ?)", [(i, "颱風" * 50) for i in range(300)])
+    for given, wanted in (("unlimited", None), ("64MB", 64 << 20), (" 1.5g ", 3 << 29), ("268435456", 1 << 28), (48 << 20, 48 << 20), (None, default)):
+        with qsql.connect(path, memory_budget=given) as db:
+            assert db.status()["storage"]["memory_budget"] == wanted, given
+            assert db.execute("SELECT count(*), sum(length(body)) FROM t").first() == (300, 30000)
+    for bad in ("lots", "2T", "", "1.5", -1, 1.5, True):
+        with pytest.raises(qsql.InvalidError, match="unlimited"):
+            qsql.connect(path, memory_budget=bad)
+    # the default named in bytes is the default: one more connection to the same open database
+    with qsql.connect(path) as a, qsql.connect(path, memory_budget=default) as b:
+        assert a.raw is b.raw
+        with pytest.raises(qsql.InvalidError, match="already open in this process with .*'memory_budget': %d.*'memory_budget': 'unlimited'" % default):
+            qsql.connect(path, memory_budget="unlimited")
+
+
 def test_a_file_gives_back_the_room_of_rows_that_are_gone(tmp_path):
     path = tmp_path / "v.qsql"
 

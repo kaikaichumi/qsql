@@ -547,6 +547,20 @@ fn analyzers() -> Vec<&'static str> {
     qsql_core::ANALYZERS.to_vec()
 }
 
+/// The memory budget, in bytes, of a database opened without one being named: a gibibyte,
+/// or a quarter of the machine's memory where that is less.
+#[pyfunction]
+fn default_memory_budget() -> usize {
+    qsql_core::default_memory_budget()
+}
+
+/// A memory budget written as text ("512M", "2G", "268435456", "unlimited"): its bytes, or
+/// None for no budget. Raises InvalidError for anything else.
+#[pyfunction]
+fn parse_memory_budget(text: &str) -> PyResult<Option<usize>> {
+    qsql_core::parse_memory_budget(text).map_err(|e| err(Error::Invalid(e)))
+}
+
 /// Run the deterministic power-loss simulation (spec AT-1 C2): `rounds` rounds of `crashes`
 /// simulated power losses each, against a device that keeps, drops or tears every unsynced
 /// write; returns the report as JSON (crash points, outcomes, violations).
@@ -562,6 +576,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabase>()?;
     m.add_function(wrap_pyfunction!(analyze, m)?)?;
     m.add_function(wrap_pyfunction!(analyzers, m)?)?;
+    m.add_function(wrap_pyfunction!(default_memory_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_memory_budget, m)?)?;
     m.add_function(wrap_pyfunction!(powercut_simulation, m)?)?;
     let stop = wrap_pyfunction!(_stop_background, m)?;
     m.py().import("atexit")?.call_method1("register", (&stop,))?;

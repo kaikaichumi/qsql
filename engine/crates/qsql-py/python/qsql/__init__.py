@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 from ._errors import BusyError, CorruptError, Error, InvalidError, StorageError, TransactionError
-from ._native import FORMAT, Database, __version__, analyze, analyzers, powercut_simulation
+from ._native import FORMAT, Database, __version__, analyze, analyzers, default_memory_budget, parse_memory_budget, powercut_simulation
 
 __all__ = [
     "connect",
@@ -42,6 +42,7 @@ __all__ = [
     "CorruptError",
     "analyze",
     "analyzers",
+    "default_memory_budget",
     "powercut_simulation",
     "FORMAT",
     "__version__",
@@ -138,11 +139,27 @@ _open: dict[str, _Shared] = {}
 _open_lock = threading.Lock()
 
 
+def _budget(given: "int | str | None") -> Optional[int]:
+    """The memory budget `connect` was given, as the engine takes it: bytes, or None for no budget."""
+    if given is None:
+        return default_memory_budget()
+    if isinstance(given, str):
+        return parse_memory_budget(given)
+    if isinstance(given, bool) or not isinstance(given, int) or given < 0:
+        raise InvalidError(f'memory_budget is a number of bytes, a size such as "512M" or "4G", or "unlimited"; got {given!r}')
+    return given
+
+
+def _shown(options: dict) -> dict:
+    """Options as a message names them: no budget reads "unlimited", as it is asked for."""
+    return {**options, "memory_budget": "unlimited" if options["memory_budget"] is None else options["memory_budget"]}
+
+
 def connect(
     path: "str | os.PathLike[str]",
     *,
     create: bool = True,
-    memory_budget: Optional[int] = None,
+    memory_budget: "int | str | None" = None,
     analyzer: str = "zh_tw",
     busy_timeout: float = 5.0,
     background: bool = True,
@@ -150,8 +167,11 @@ def connect(
 ) -> "Connection":
     """Open the database file at `path`, making it if it is not there (unless `create` is false).
 
-    memory_budget: bytes the open database may keep in memory; None keeps everything it has
-        read. With a budget the rest is read from the file as needed.
+    memory_budget: how much memory the open database may keep, as a number of bytes or a
+        size such as "512M" or "4G"; what does not fit is read from the file as needed.
+        None, the default, is a gibibyte, or a quarter of the machine's memory where that
+        is less (`qsql.default_memory_budget()`). "unlimited" keeps everything the database
+        has read, which is fastest and takes more memory than the file is large.
     analyzer: how the text of a new file's documents is cut into terms ("zh_tw" or
         "cjk_bigram"); a retrieval index may name its own.
     busy_timeout: seconds a statement waits for another thread's write transaction before
@@ -172,6 +192,7 @@ def connect(
     file = os.path.realpath(os.fspath(path))
     # one entry per file, however its name was written
     key = os.path.normcase(file)
+    memory_budget = _budget(memory_budget)
     options = {"memory_budget": memory_budget, "background": background, "keep_free_pages": keep_free_pages}
     with _open_lock:
         shared = _open.get(key)
@@ -187,7 +208,7 @@ def connect(
                 raise InvalidError(f"{os.fspath(path)} does not exist (and create is False)")
             shared = _open[key] = _Shared(db, options)
         elif shared.options != options:
-            raise InvalidError(f"{os.fspath(path)} is already open in this process with {shared.options}; it cannot also be opened with {options}")
+            raise InvalidError(f"{os.fspath(path)} is already open in this process with {_shown(shared.options)}; it cannot also be opened with {_shown(options)}")
         shared.users += 1
         return Connection(file, key, shared)
 

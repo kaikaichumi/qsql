@@ -10,9 +10,11 @@ from pathlib import Path
 from . import NotReady
 from .data import FILTER_K, SELECTIVITY
 
-ORDER = ["qsql-default", "qsql-budget", "sqlite-default", "sqlite-trigram", "sqlite-jieba", "duckdb-default", "duckdb-tuned", "lancedb-default", "lancedb-tuned", "chroma-default"]
+ORDER = ["qsql-default", "qsql-unlimited", "qsql-budget", "sqlite-default", "sqlite-trigram", "sqlite-jieba", "duckdb-default", "duckdb-tuned", "lancedb-default", "lancedb-tuned", "chroma-default"]
 NAMES = {
     "qsql-default": "Qsql",
+    "qsql-unlimited": "Qsql（不設記憶體上限）",
+    # results of 0.13.0, whose default had no budget
     "qsql-budget": "Qsql（記憶體預算 1 GB）",
     "sqlite-default": "SQLite（預設）",
     "sqlite-trigram": "SQLite（trigram）",

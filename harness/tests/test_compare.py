@@ -121,7 +121,7 @@ def test_bench_says_what_to_do_instead_of_a_traceback(tiny, tmp_path, capsys):
     code, err = said("run", "--data", str(tiny.dir), "--out", str(out), "--systems", "nosuch:thing,qsql:default")
     assert code == 2 and "nosuch:thing" in err and "sqlite:jieba" in err, err
     code, err = said("run", "--data", str(tiny.dir), "--out", str(out), "--systems", "qsql:nosuch")
-    assert code == 2 and "qsql:nosuch" in err and "qsql:budget" in err, err
+    assert code == 2 and "qsql:nosuch" in err and "qsql:unlimited" in err, err
     code, err = said("run", "--data", str(tiny.dir), "--out", str(out), "--systems", "qsql:default", "--phases", "load,warm")
     assert code == 2 and "warm" in err and "fresh" in err, err
     code, err = said("run", "--data", str(tmp_path / "no-data"), "--out", str(out), "--systems", "qsql:default")
