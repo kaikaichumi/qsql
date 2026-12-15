@@ -42,6 +42,21 @@ def _mb(b) -> str:
     return "—" if b is None else f"{b / 1e6:,.0f} MB"
 
 
+# what a run measured as "private", in the words of the report (worker.PRIVATE_IS)
+PRIVATE_IS = {"private bytes": "私有位元組，也就是程序自己配置的量", "resident, not of a file": "常駐記憶體裡不屬於任何檔案的頁", "resident": "常駐記憶體"}
+
+
+def _grew(r: dict, what: str) -> tuple[str, bool]:
+    """How far `what` (peak, open, after) lies above the level the phase began at: of the
+    private bytes, or of the resident set where a result has no others (one of before
+    2026-12-15), and whether it is the latter."""
+    if not r.get("ok"):
+        return "—", False
+    if "base_private" in r:
+        return _mb(r[f"{what}_private" if what == "peak" else f"private_{what}"] - r["base_private"]), False
+    return _mb(r[f"{what}_rss" if what == "peak" else f"rss_{what}"] - r["base_rss"]) + "＊", True
+
+
 def _f(x, d=3) -> str:
     return "—" if x is None else f"{x:.{d}f}"
 
@@ -130,17 +145,28 @@ def write_report(out_dir: str, report: str | None = None) -> Path:
     a("")
     a("## 載入、大小、記憶體")
     a("")
-    a("| 系統 | 寫入 | 建索引 | 每秒列數 | 檔案大小 | 開檔 | 查詢時記憶體（開檔後增加／峰值增加） |")
-    a("|---|---|---|---|---|---|---|")
+    a("| 系統 | 寫入 | 建索引 | 每秒列數 | 檔案大小 | 開檔 | 載入時記憶體（峰值增加） | 查詢時記憶體（開檔後增加／峰值增加） | 查詢時常駐記憶體（峰值增加） |")
+    a("|---|---|---|---|---|---|---|---|---|")
+    old, measured = False, set()
     for k in keys:
         ld, q = res[k].get("load", {}), res[k].get("query", {})
         if not ld.get("ok"):
-            a(f"| {NAMES.get(k, k)} | 失敗：{ld.get('error', '未執行')[:80]} | | | | | |")
+            a(f"| {NAMES.get(k, k)} | 失敗：{ld.get('error', '未執行')[:80]} | | | | | | | |")
             continue
-        mem = "—" if not q.get("ok") else f"{_mb(q['rss_open'] - q['base_rss'])}／{_mb(q['peak_rss'] - q['base_rss'])}"
+        (at_load, o1), (at_open, o2), (at_peak, o3) = _grew(ld, "peak"), _grew(q, "open"), _grew(q, "peak")
+        old = old or o1 or o2 or o3
+        measured |= {r["private_is"] for r in (ld, q) if r.get("ok") and "private_is" in r}
+        resident = _mb(q["peak_rss"] - q["base_rss"]) + ("" if "base_private" in q else "＊") if q.get("ok") else "—"
         a(f"| {NAMES.get(k, k)} | {ld['load_s']:,.0f} 秒 | {ld['finish_s']:,.0f} 秒 | {ld['rows_per_s']:,.0f} | {_mb(ld['bytes'])} | "
-          f"{_ms(q.get('open_s', 0) * 1000) + ' ms' if q.get('ok') else '—'} | {mem} |")
+          f"{_ms(q.get('open_s', 0) * 1000) + ' ms' if q.get('ok') else '—'} | {at_load} | {at_open}／{at_peak} | {resident} |")
     a("")
+    if measured:
+        a(f"記憶體是{'、'.join(PRIVATE_IS.get(m, m) for m in sorted(measured))}，比該階段開始時多出來的部分，每 20 ms 取樣一次。"
+          "作業系統的檔案快取不在裡面，程序映射的檔案也不在（常駐記憶體那一欄有）。載入時的數字含比較程式手上那一批還沒寫入的列。")
+        a("")
+    if old:
+        a("＊ 2026-12-15 之前量的結果：是常駐記憶體，而且含比較程式自己映射的向量檔（載入時是整個檔，查詢時是核對答案讀到的部分），不是這個系統用的。")
+        a("")
 
     def channel_table(title, chs, cols):
         a(f"## {title}")

@@ -188,6 +188,37 @@ def prepare(manifest_path: str, out: str, n_queries: int = 2000, n_filter_querie
     return out_dir
 
 
+class Vectors:
+    """The passage vectors, read from their file a stretch of rows at a time.
+
+    Not mapped into the process: every page of a mapped file that a worker touches counts as
+    resident memory of that process, which is where the systems are measured. The comparison
+    of 2026-12-02 did map it, so with 367,285 vectors of 1024 every load had the whole 1.5 GB
+    of the file in its figure, and every query run with a vector channel the pages of the
+    vectors its answers were checked against (105,000 of them, some 0.6 GB: what SQLite's
+    run showed, which holds next to nothing itself)."""
+
+    def __init__(self, path: Path):
+        m = np.load(path, mmap_mode="r")        # for the header alone: shape, type, where the rows begin
+        self.shape, self.dtype, self._at = m.shape, m.dtype, m.offset
+        del m
+        self._width = self.shape[1] * self.dtype.itemsize
+        self._f = open(path, "rb")
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def rows(self, lo: int, hi: int) -> np.ndarray:
+        """Rows lo to hi (not included), read now; nothing of them is kept here."""
+        if not 0 <= lo <= hi <= self.shape[0]:
+            raise IndexError(f"rows {lo} to {hi} of {self.shape[0]}")
+        self._f.seek(self._at + lo * self._width)
+        return np.frombuffer(self._f.read((hi - lo) * self._width), dtype=self.dtype).reshape(hi - lo, self.shape[1])
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        return self.rows(i, i + 1)[0]
+
+
 class Data:
     """What a worker reads back."""
 
@@ -204,8 +235,8 @@ class Data:
             self._corpus = list(_read_jsonl(self.dir / "corpus.jsonl"))
         return self._corpus
 
-    def vectors(self) -> np.ndarray:
-        return np.load(self.dir / "passages.npy", mmap_mode="r")
+    def vectors(self) -> Vectors:
+        return Vectors(self.dir / "passages.npy")
 
     def tokens(self) -> list[str]:
         with open(self.dir / "tokens.txt", encoding="utf-8") as f:

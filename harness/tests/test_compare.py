@@ -189,3 +189,47 @@ def test_report_renders(tiny, tmp_path):
         (out / "results" / f"qsql-default-{phase}.json").write_text(json.dumps(res, default=float), encoding="utf-8")
     text = write_report(str(out)).read_text(encoding="utf-8")
     assert "| Qsql | lexical |" in text and "寫入後立即查詢" in text
+    # memory: what the process allocated for itself, and no result of the earlier kind
+    assert "載入時記憶體（峰值增加）" in text and "比該階段開始時多出來的部分" in text and "＊" not in text
+
+    # a result of before 2026-12-15 has the resident set alone, and the report says what that is
+    for phase in ("load", "query"):
+        path = out / "results" / f"qsql-default-{phase}.json"
+        res = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({k: v for k, v in res.items() if "private" not in k}), encoding="utf-8")
+    text = write_report(str(out)).read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith("| Qsql | ") and " 秒 | " in line)
+    assert row.count("＊") == 4, row
+    assert "＊ 2026-12-15 之前量的結果" in text and "比該階段開始時多出來的部分" not in text
+
+
+def test_the_vectors_a_worker_reads_are_not_in_its_memory(tmp_path):
+    """The worker hands out every vector of the file while it loads a system, and reads the
+    vectors of the answers while it checks them. Neither may show in the figures, which are
+    the system's: the file was mapped once, and every page read of it was counted as resident
+    memory of the process."""
+    from qsql_at.compare.worker import Peak
+
+    n, dim = 16384, 1024                                   # 64 MiB
+    r = np.random.default_rng(5)
+    path = tmp_path / "passages.npy"
+    np.save(path, r.standard_normal((n, dim), dtype=np.float32))
+    whole = np.load(path)
+    vectors = bench_data.Vectors(path)
+    assert len(vectors) == n and vectors.shape == (n, dim) and vectors.dtype == np.float32
+    assert np.array_equal(vectors.rows(0, 7), whole[:7]) and np.array_equal(vectors.rows(n - 3, n), whole[-3:])
+    assert np.array_equal(vectors[4321], whole[4321]) and vectors.rows(5, 5).shape == (0, dim)
+    with pytest.raises(IndexError):
+        vectors.rows(n - 1, n + 1)
+    del whole
+
+    peak = Peak()
+    total = 0.0
+    for lo in range(0, n, 1024):
+        total += float(vectors.rows(lo, lo + 1024)[:, 0].sum())
+    for i in r.integers(0, n, 3000):
+        total += float(vectors[int(i)][0])
+    m = peak.stop()
+    assert m["private_is"] and total == total
+    assert m["peak_private"] - m["base_private"] < 24 << 20, m
+    assert m["peak_rss"] - m["base_rss"] < 24 << 20, m

@@ -29,34 +29,62 @@ from .data import DEPTH, FILTER_K, SELECTIVITY, Data
 from .systems import BATCH, disk_bytes, make
 
 
+def _private(m) -> int:
+    """What a process allocated for itself, out of psutil's memory_info. Windows: its commit
+    charge (the "private bytes"). Linux: the resident pages that belong to no file. Elsewhere
+    one cheap call gives no such figure, and it is the resident set."""
+    if hasattr(m, "private"):
+        return m.private
+    if hasattr(m, "shared"):
+        return m.rss - m.shared
+    return m.rss
+
+
+PRIVATE_IS = "private bytes" if sys.platform == "win32" else "resident, not of a file" if sys.platform.startswith("linux") else "resident"
+
+
 class Peak:
-    """Peak resident memory of this process, sampled every 20 ms."""
+    """The memory of this process, sampled every 20 ms: what it allocated for itself (the
+    figure the tables show) and its resident set beside that.
+
+    A resident set also holds the pages of every file the process has mapped, and on Windows
+    the system takes pages out of it when memory is short elsewhere, so that its peak can be
+    less than what the process held. The comparison of 2026-12-02 reported the resident set,
+    and the worker mapped the vector file then (see data.Vectors)."""
 
     def __init__(self):
         self.p = psutil.Process()
-        self.base = self.p.memory_info().rss
-        self.peak = self.base
+        self.base, self.base_private = self.now()
+        self.peak, self.peak_private = self.base, self.base_private
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
+    def now(self) -> tuple[int, int]:
+        """(resident, private) bytes at this moment."""
+        m = self.p.memory_info()
+        return m.rss, _private(m)
+
+    def _sample(self) -> None:
+        rss, private = self.now()
+        self.peak, self.peak_private = max(self.peak, rss), max(self.peak_private, private)
+
     def _run(self):
         while not self._stop.is_set():
-            self.peak = max(self.peak, self.p.memory_info().rss)
+            self._sample()
             time.sleep(0.02)
 
-    def now(self) -> int:
-        return self.p.memory_info().rss
-
-    def stop(self) -> int:
+    def stop(self) -> dict:
+        """Ends the sampling; the peaks and the levels they are counted from."""
         self._stop.set()
         self._t.join()
-        self.peak = max(self.peak, self.p.memory_info().rss)
-        return self.peak
+        self._sample()
+        return {"peak_rss": self.peak, "base_rss": self.base, "peak_private": self.peak_private, "base_private": self.base_private, "private_is": PRIVATE_IS}
 
 
 def _rows(data: Data, sys_, lo: int, hi: int, corpus, vectors, tokens):
-    return [(i, corpus[i]["id"], corpus[i]["source"], corpus[i]["bucket"], corpus[i]["text"], tokens[i] if tokens else None, np.asarray(vectors[i], dtype=np.float32))
+    block = np.asarray(vectors.rows(lo, hi), dtype=np.float32)
+    return [(i, corpus[i]["id"], corpus[i]["source"], corpus[i]["bucket"], corpus[i]["text"], tokens[i] if tokens else None, block[i - lo])
             for i in range(lo, hi)]
 
 
@@ -85,9 +113,8 @@ def phase_load(s, data: Data, work: Path, limit: int | None = None) -> dict:
     t0 = time.perf_counter()
     s.close()
     close_s = time.perf_counter() - t0
-    peak_rss = peak.stop()
     return {"rows": n, "create_s": create_s, "load_s": load_s, "finish_s": finish_s, "close_s": close_s, "rows_per_s": n / load_s if load_s else None,
-            "batches_s": batches, "bytes": disk_bytes(path), "peak_rss": peak_rss, "base_rss": peak.base, "info": info, "path": str(path)}
+            "batches_s": batches, "bytes": disk_bytes(path), **peak.stop(), "info": info, "path": str(path)}
 
 
 def _metrics(ranked: list[str], relevant: set[str]) -> dict:
@@ -129,7 +156,7 @@ def phase_query(s, data: Data, work: Path) -> dict:
     t0 = time.perf_counter()
     s.open(path, data.dim)
     open_s = time.perf_counter() - t0
-    rss_open = peak.now()
+    rss_open, private_open = peak.now()
     out = {"open_s": open_s, "info": s.info(), "channels": {}, "filters": {}}
 
     def call(ch, q, v, k, t=None):
@@ -230,10 +257,9 @@ def phase_query(s, data: Data, work: Path) -> dict:
         out["filters"][str(t)] = fres
         print(f"  filter {t}: " + ", ".join(f"{c} exact {fres[c]['exact']}/{fres[c]['conclusive']} short {fres[c]['shortfall']}" for c in fres if c != "rows"), flush=True)
 
-    out["rss_open"] = rss_open
-    out["rss_after"] = peak.now()
-    out["peak_rss"] = peak.stop()
-    out["base_rss"] = peak.base
+    out["rss_open"], out["private_open"] = rss_open, private_open
+    out["rss_after"], out["private_after"] = peak.now()
+    out.update(peak.stop())
     s.close()
     with open(work / f"raw-{s.name}-{s.variant}.jsonl", "w", encoding="utf-8") as f:
         for r in raw:
