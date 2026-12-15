@@ -271,10 +271,24 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   to 251 to 270. Without a budget the same queries end at 1,800 to 1,900 MiB, with 4 GiB
   at 1,230 to 1,300, with 512 MiB at 490 to 550. So a figure of the process says
   something about a change only beside the other build's figure of the same hour.
+  And read it a second after anything large was freed (the last commit of a load, a large
+  result, a close): until then it shows what Windows has not taken back yet, 150 to 180
+  MiB after a commit of 5,000 rows in most runs and nothing in others, on every build
+  (sampled every 100 ms it falls 0.2 to 0.9 s after the load, whether the process rests
+  or queries). `flows/memory_after.py` prints both readings beside the engine's count,
+  for 60,000 passages in transactions of 5,000 under 192 MiB: loaded, 210 to 386 MiB at
+  once and 199 to 200 settled (the engine 168: resident 21, pool 146; the build before
+  kept the buffers its postings are sorted in: resident 68, pool 106); after 20,000 rows
+  with their vectors were fetched and let go, 167 to 380 and 40 (the build before: 87);
+  closed, 37 and 13. `budget_compare.py` prints both readings too. A call that makes
+  Windows give it back at once (`HeapSetInformation`, `HeapOptimizeResources`) was tried
+  and left out: after every commit of 1,000 rows it made a load 2 to 4% longer, after
+  every answer of 4 MiB it made the server's answers 15 to 20% later.
   What a transaction takes does not depend on the budget: tell the two apart by loading
   with another size of transaction. `cargo test -p qsql-core --test memory` holds the
-  engine's part (a commit of 9.7 MB of rows: 53.3 MB at the most, the same in every
-  run; 82.0 before).
+  engine's part (a commit of 9.7 MB of rows: 47.8 MB at the most, the same in every
+  run, and once it is checkpointed nothing more than before it; 53.3 MB and 13.6 left
+  behind before those buffers were given back at the end of a commit, 82.0 before that).
 - The budget a database has when none is named (0.14.0: a gibibyte, a quarter of the
   machine's memory where that is less; before, none at all). `qsql.connect(path)` and
   `status()["storage"]["memory_budget"]`: `qsql.default_memory_budget()`, 1073741824 on a
@@ -404,6 +418,7 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `budget_server.py EXE DIR` | `--memory-budget`: the first line, `status`, the exit code of a bad size |
 | `same_answers.py FILE VECTORS.npy ROWS OUT.json BUDGET`, `same_answers_diff.py` | some hundred queries on the file `harness/scripts/budget_compare.py load` made, written to JSON; then compared between budgets and builds |
 | `log_kinds.py FILE WRITER_PYTHON WRITER_BUDGET OPENER_BUDGET` | every kind of logged operation written by a child that is killed, replayed by the build that runs the script |
+| `memory_after.py FILE PASSAGES.jsonl VECTORS.npy ROWS BUDGET ROWS_A_TRANSACTION` | what the process holds after a load, a large result and a close, at once and settled, beside the engine's count (needs numpy and psutil) |
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
 | `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a replica that follows, `VACUUM`, both killed and started |
 | `log_after_restart.py EXE DIR STEPS` | what a primary hands out of its log around a kill |

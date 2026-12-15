@@ -602,3 +602,64 @@ def test_the_low_level_class_is_still_there(tmp_path):
     assert json.loads(db.sql("SELECT 1 + 1"))[-1]["rows"] == [[2]]
     assert qsql.analyze("zh_tw", "停班停課")[:1] and "zh_tw" in qsql.analyzers()
     assert qsql.FORMAT.startswith("qsql-") and qsql.__version__.count(".") == 2
+
+
+# A load in large transactions, in a process of its own. Prints what the engine counts as
+# its memory at the end (its structures and its page pool), what the process has committed
+# for itself since before the database was opened once that has settled, the rows, and what
+# the process held at the moment the load ended.
+AFTER_A_LOAD = r"""
+import ctypes, random, sys, time
+from ctypes import wintypes
+import qsql
+
+class Counters(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(n, ctypes.c_size_t) for n in (
+        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+k32 = ctypes.WinDLL("kernel32")
+k32.GetCurrentProcess.restype = ctypes.c_void_p
+k32.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), wintypes.DWORD]
+
+def private():
+    c = Counters()
+    c.cb = ctypes.sizeof(c)
+    k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb)
+    return c.PagefileUsage
+
+ROWS, DIM, AT_ONCE = 10000, 1024, 2500
+r = random.Random(1)
+words = "颱風 停班 停課 公告 所得稅 申報 期限 捷運 路線 半導體 製程 憲法 修正 棒球 聯盟 地震 規模 鐵路 車站 大學 入學 選舉 投票 疫苗 接種 氣候 變遷 河川 汙染 銀行 利率".split()
+vectors = [[r.uniform(-1, 1) for _ in range(DIM)] for _ in range(64)]
+before = private()
+db = qsql.connect(sys.argv[1], memory_budget="64M")
+db.execute(f"CREATE TABLE p (id INTEGER PRIMARY KEY, body TEXT, emb VECTOR({DIM}))")
+db.execute("CREATE RETRIEVAL INDEX p_ri ON p (body) VECTOR emb")
+for first in range(0, ROWS, AT_ONCE):
+    db.executemany("INSERT INTO p VALUES (?, ?, ?)", [(i, "".join(r.choices(words, k=60)), vectors[i % 64]) for i in range(first, first + AT_ONCE)])
+at_once = private() - before
+storage = db.status()["storage"]
+engine = storage["resident_bytes"] + storage["pool_pages"] * 16384
+until = time.monotonic() + 10
+while (held := private() - before) - engine > int(sys.argv[2]) and time.monotonic() < until:
+    time.sleep(0.1)
+print(engine, held, db.execute("SELECT count(*) FROM p").scalar(), at_once)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="what the allocators of other systems keep after a load has not been measured")
+def test_a_process_holds_what_the_engine_counts_after_a_load(tmp_path):
+    # The engine frees what a large commit took as soon as it is done, and under a budget of
+    # 64 MiB it counts some 54 here at the end. The process holds more at that moment (some
+    # 150 MiB, in most runs): the heaps of Windows keep what was freed, and give it back by
+    # themselves within a second, whether the process then rests or works. After that the
+    # process holds what the engine counts and some 11 MiB (the interpreter's own, and the
+    # holes between the pool's pages). A figure read right after a load says the first.
+    over = 40 << 20
+    child = subprocess.run([sys.executable, "-X", "utf8", "-c", AFTER_A_LOAD, str(tmp_path / "load.qsql"), str(over)], capture_output=True, text=True, encoding="utf-8", timeout=600)
+    assert child.returncode == 0, child.stderr
+    engine, held, rows, _at_once = map(int, child.stdout.split())
+    assert rows == 10000
+    assert engine <= 64 << 20, f"the engine counts {engine >> 20} MiB under a budget of 64"
+    assert held - engine <= over, f"the process holds {held >> 20} MiB ten seconds after the load, the engine counts {engine >> 20}"

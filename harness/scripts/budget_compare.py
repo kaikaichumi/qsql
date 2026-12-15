@@ -12,9 +12,12 @@ are the comparison's (qsql_at/compare/systems.py).
 
 Memory is what the process allocated for itself (its private bytes) over its level just before
 the file is opened, sampled every 20 ms. Not its working set: that also counts the pages of
-the memory-mapped vector file this script has read. The figures of the process differ by some
-tens of MiB between runs of one build, so compare two builds, or two budgets, in runs that
-take turns. One line of JSON is printed.
+the memory-mapped vector file this script has read. The level is read twice: at once, and
+`settled`, 1.5 s later. At once it holds what the process has just freed (the last commit of
+a load, a large result) and Windows has not taken back yet, which it does within a second:
+150 to 180 MiB after a load in transactions of 5,000 rows, in most runs and not in all. So
+compare the settled figures, and two builds or two budgets in runs that take turns. One line
+of JSON is printed.
 """
 import json
 import os
@@ -29,6 +32,10 @@ import qsql
 
 WORDS = ["颱風", "所得稅 申報", "捷運 路線", "半導體 製程", "憲法 條文", "健保 給付", "地震 災害", "大學 入學", "選舉 投票", "鐵路 車站",
          "颱風 停班 停課", "銀行 利率", "電影 導演", "棒球 比賽", "氣候 變遷", "人工智慧 模型", "古蹟 修復", "河川 汙染", "疫苗 接種", "國會 法案"]
+
+
+# How long after a load or a pass of queries the level of the process is read again.
+SETTLE = 1.5
 
 
 class Level:
@@ -82,6 +89,10 @@ def load(budget, path, passages, npy, n, txn):
         db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?)", [(f"p{i:07d}", f"s{i % 7}", i % 100, texts[i], vecs[i]) for i in range(s, min(n, s + txn))])
     out["load s"] = round(time.perf_counter() - t0, 1)
     out["MiB after the load"] = level.now()
+    time.sleep(SETTLE)
+    out["MiB after the load, settled"] = level.now()
+    storage = db.status()["storage"]
+    out["the engine's own count MiB"] = round((storage["pool_pages"] * 16384 + storage["resident_bytes"]) / 2**20)
     db.close()
     out["highest MiB"] = level.highest()
     out["file MiB"] = round(os.path.getsize(path) / 2**20)
@@ -112,6 +123,8 @@ def query(budget, path, npy, n):
                 fn(i)
             out[f"{name} ms ({turn})"] = round((time.perf_counter() - t) * 1000 / count, 3)
         out[f"MiB after the {turn} pass"] = level.now()
+    time.sleep(SETTLE)
+    out["MiB after the third pass, settled"] = level.now()
     storage = db.status()["storage"]
     out["the engine's own count MiB"] = round((storage["pool_pages"] * 16384 + storage["resident_bytes"]) / 2**20)
     out["highest MiB"] = level.highest()

@@ -34,8 +34,10 @@ fn highest_during(f: impl FnOnce()) -> usize {
 /// the database held before it began. It used to be more than eight: the commit copied
 /// every row, text and vector to write them to the log, into a buffer that doubled until it
 /// held them, then copied that into the log's frame, and kept all of its operations until
-/// the last of them was applied (2,000 rows with vectors of 1024, 9.7 MB: 82.0 MB, now
-/// 53.3; the count is the same in every run).
+/// the last of them was applied (2,000 rows with vectors of 1024, 9.7 MB: 82.0 MB, then
+/// 53.3, and 47.8 since the buffers its postings are sorted in are given back before the
+/// approximate index is kept up; the count is the same in every run). And it leaves nothing
+/// behind.
 #[test]
 fn a_commit_takes_some_times_the_size_of_its_rows_and_not_ten() {
     const ROWS: usize = 2000;
@@ -60,6 +62,7 @@ fn a_commit_takes_some_times_the_size_of_its_rows_and_not_ten() {
     }
     db.sql("COMMIT", &[]).unwrap();
     db.checkpoint().unwrap();
+    let held = db.status().storage.resident_bytes;
 
     let before = alloc::live_bytes();
     let mut raw = 0usize;
@@ -79,6 +82,15 @@ fn a_commit_takes_some_times_the_size_of_its_rows_and_not_ten() {
     println!("rows of {:.1} MB: {:.1} MB staged, {:.1} MB at the most while committing ({:.1} times the rows), {:.1} MB after", mb(raw), mb(staged), mb(high), high as f64 / raw as f64, mb(after));
     assert!(staged <= 2 * raw, "the transaction's rows lie in memory {:.1} times", staged as f64 / raw as f64);
     assert!(high <= 7 * raw, "the commit took {:.1} times the size of its rows", high as f64 / raw as f64);
+
+    // What the commit leaves behind once a checkpoint has written its rows: next to nothing.
+    // The engine holds what it held before, apart from the page pool, and not the buffers
+    // the commit gathered and sorted its postings in (they were kept for the next commit:
+    // 13.6 MB here, and 46 MiB for an index after 5,000 passages of text in one commit).
+    db.checkpoint().unwrap();
+    let left = db.status().storage.resident_bytes.saturating_sub(held);
+    println!("{:.2} MB more than before the commit once it is checkpointed", mb(left));
+    assert!(left <= raw / 10, "{:.1} MB stay allocated after a commit of {:.1} MB and its checkpoint", mb(left), mb(raw));
 
     // and they are there
     let n = db.sql("SELECT count(*) FROM p", &[]).unwrap().pop().unwrap().rows;

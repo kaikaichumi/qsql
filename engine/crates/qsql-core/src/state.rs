@@ -613,6 +613,14 @@ const WARM_DEFAULT: usize = 1 << 20;
 /// Pending postings a commit may gather before they are applied (16 bytes each).
 const SETTLE_AT: usize = 1 << 20;
 
+/// The pending postings whose buffers a space keeps from one commit to the next (16 bytes
+/// each, and as many again to sort them in): those of a commit of some dozens of chunks, so
+/// that single rows do not allocate them every time. What a larger commit gathered its
+/// postings in goes back when the commit is done. (Buffers of up to two million entries
+/// were kept once: a database that had taken 5,000 passages in one commit held 46 MiB for
+/// that index for as long as it was open, out of its memory budget.)
+const SETTLE_KEEP: usize = 1 << 14;
+
 /// Sort a commit's pending postings by term, keeping the order within each term: a radix sort
 /// over the term number, 11 bits a pass (two passes for up to four million terms), which for
 /// the million entries of a large commit is several times faster than a comparison sort.
@@ -1202,6 +1210,7 @@ impl Space {
         let members: usize = self.members.iter().map(|(p, g)| p.len() + g.iter().map(|x| x.len() + 32).sum::<usize>() + 64).sum();
         self.alive.len() / 8
             + (self.free.len() + self.free_pending.len()) * 4
+            + (self.pending.capacity() + self.pending_scratch.capacity()) * std::mem::size_of::<(u32, Posting)>()
             + self.docs.resident_bytes()
             + self.slots.resident_bytes()
             + self.slot_tenant.resident_bytes()
@@ -1374,11 +1383,25 @@ impl Space {
             }
             self.open_term(t)?.apply(&store, &group)?;
         }
-        // keep the buffers for the next commit unless this one was unusually large
+        // the buffers serve the rest of the commit (a very large one settles several times)
+        // unless this part of it was unusually large; `settled` lets go of them at its end
         pending.clear();
         if pending.capacity() <= 1 << 21 {
             self.pending = pending;
         } else {
+            self.pending_scratch = Vec::new();
+        }
+        Ok(())
+    }
+
+    /// The end of a commit: what is pending is applied, and the buffers it was gathered and
+    /// sorted in are given back unless they are small (`SETTLE_KEEP`).
+    pub fn settled(&mut self) -> Result<()> {
+        self.settle()?;
+        if self.pending.capacity() > SETTLE_KEEP {
+            self.pending = Vec::new();
+        }
+        if self.pending_scratch.capacity() > SETTLE_KEEP {
             self.pending_scratch = Vec::new();
         }
         Ok(())
@@ -2515,7 +2538,7 @@ impl State {
         self.csn = csn;
         for sp in self.spaces.values_mut() {
             sp.csn = csn;
-            sp.settle()?;
+            sp.settled()?;
         }
         for sp in self.spaces.values_mut() {
             sp.maintain_ann(budget)?;
