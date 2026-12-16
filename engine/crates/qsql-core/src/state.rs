@@ -207,6 +207,13 @@ struct ChunkBlob {
     text: String,
 }
 
+/// A `ChunkBlob` of borrowed parts: the same bytes when written before E14.
+#[derive(Serialize)]
+struct ChunkBlobRef<'a> {
+    terms: &'a [(u32, u32)],
+    text: &'a str,
+}
+
 impl ChunkBlob {
     /// As a space of `layout` writes it. Before E14: every term with its frequency in the
     /// order of the text (postcard), then the text. Of the list only the terms are ever
@@ -214,19 +221,35 @@ impl ChunkBlob {
     /// order, each as the difference to the one before, and take half the room (968 bytes
     /// a passage before, of whose text 800).
     fn encode(&self, layout: Layout) -> Result<Vec<u8>> {
+        Self::encode_parts(&self.terms, &self.text, layout, &mut Vec::new())
+    }
+
+    /// `encode` of a chunk with these terms and this text, made from the parts (`ids` is
+    /// room to sort the terms in, kept by the caller from one chunk to the next).
+    fn encode_parts(terms: &[(u32, u32)], text: &str, layout: Layout, ids: &mut Vec<u32>) -> Result<Vec<u8>> {
         if layout.chunk_blobs == 0 {
-            return postcard::to_allocvec(self).map_err(|e| Error::Storage(e.to_string()));
+            return postcard::to_allocvec(&ChunkBlobRef { terms, text }).map_err(|e| Error::Storage(e.to_string()));
         }
-        let mut ids: Vec<u32> = self.terms.iter().map(|&(t, _)| t).collect();
+        ids.clear();
+        ids.extend(terms.iter().map(|&(t, _)| t));
         ids.sort_unstable();
-        let mut out = Vec::with_capacity(ids.len() * 2 + self.text.len() + 5);
+        // exactly as long as it gets: it is kept as it is until the checkpoint writes it
+        let varint = |x: u32| (32 - (x | 1).leading_zeros()).div_ceil(7) as usize;
+        let mut size = varint(ids.len() as u32) + text.len();
+        let mut last = 0;
+        for &t in ids.iter() {
+            size += varint(t - last);
+            last = t;
+        }
+        let mut out = Vec::with_capacity(size);
         put_varint(&mut out, ids.len() as u32);
         let mut last = 0;
-        for t in ids {
+        for &t in ids.iter() {
             put_varint(&mut out, t - last);
             last = t;
         }
-        out.extend_from_slice(self.text.as_bytes());
+        out.extend_from_slice(text.as_bytes());
+        debug_assert_eq!(out.len(), size);
         Ok(out)
     }
 
@@ -543,8 +566,13 @@ pub struct Space {
     /// The statistics scope of each tenant id.
     tenant_scope: Vec<u32>,
     columns: Vec<Column>,
-    /// Chunks whose terms and text are not written yet.
-    fresh: FastMap<u32, ChunkBlob>,
+    /// Chunks whose terms and text are not written yet, each as the checkpoint will write it
+    /// (`ChunkBlob::encode`). They were kept as they are used, every term in eight bytes:
+    /// some 3 KiB for a passage of 435 characters where its blob has 0.6 beside the text, and
+    /// of what a load of such passages left in memory until its checkpoint, a sixth.
+    fresh: FastMap<u32, Box<[u8]>>,
+    /// Room to sort a chunk's terms in while its blob is made.
+    blob_ids: Vec<u32>,
     /// Blobs of removed chunks, released by the next checkpoint.
     released: Vec<BlobRef>,
     vectors: PagedArray<f32>,
@@ -564,13 +592,17 @@ pub struct Space {
     term_rows: TermRows,
     /// How this space writes what E14 changed.
     layout: Layout,
-    /// Terms changed since the last checkpoint.
-    open: FastMap<u32, Postings>,
-    /// The changes of the commit being applied, as (term, posting) in the order they were
-    /// made (frequency 0: the slot's posting is deleted); `settle` applies them, each term's
-    /// together.
-    pending: Vec<(u32, Posting)>,
-    pending_scratch: Vec<(u32, Posting)>,
+    /// Terms changed since the last checkpoint. Each in a box: the table is as large as its
+    /// fullest moment asks for and twice that while it grows, and a term is 240 bytes.
+    open: FastMap<u32, Box<Postings>>,
+    /// The changes of the commit being applied, in the order they were made; `settle` applies
+    /// them, each term's together.
+    pending: Vec<Pending>,
+    pending_scratch: Vec<Pending>,
+    /// The chunks those changes belong to.
+    pending_chunks: Vec<PendingChunk>,
+    /// Room for the terms of the chunk being added.
+    chunk_terms: Vec<(u32, u32)>,
     /// Terms loaded by queries, decoded, kept until they change: all of them without a
     /// budget, up to `warm_cap` bytes of them under one (a query's common terms are the
     /// long runs, and the same ones in query after query).
@@ -610,35 +642,58 @@ pub struct Space {
 /// database sets another share of its budget (`State::set_warm_cap`).
 const WARM_DEFAULT: usize = 1 << 20;
 
-/// Pending postings a commit may gather before they are applied (16 bytes each).
+/// One change a commit makes to a term and has not applied yet: a posting of the frequency
+/// `tf` for the chunk at `chunk` of `Space::pending_chunks`, or with frequency 0 the end of
+/// that chunk's posting. Eight bytes: what all the postings of a chunk have in common (its
+/// slot, its length, its statistics scope) is kept once for the chunk. As a term with its
+/// whole posting an entry took 16, and a commit of 5,000 passages 32 MiB in them and in the
+/// room they are sorted in.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Pending {
+    term: u32,
+    tf: u16,
+    chunk: u16,
+}
+
+/// A chunk whose changes are pending: `len` is 0 when the chunk is being removed.
+#[derive(Clone, Copy)]
+struct PendingChunk {
+    slot: u32,
+    scope: u32,
+    len: u16,
+}
+
+/// Pending changes a commit may gather before they are applied (8 bytes each), unless it
+/// gathers them for 65,536 chunks first.
 const SETTLE_AT: usize = 1 << 20;
 
-/// The pending postings whose buffers a space keeps from one commit to the next (16 bytes
+/// The pending changes whose buffers a space keeps from one commit to the next (8 bytes
 /// each, and as many again to sort them in): those of a commit of some dozens of chunks, so
 /// that single rows do not allocate them every time. What a larger commit gathered its
-/// postings in goes back when the commit is done. (Buffers of up to two million entries
-/// were kept once: a database that had taken 5,000 passages in one commit held 46 MiB for
-/// that index for as long as it was open, out of its memory budget.)
+/// changes in goes back when the commit is done. (Buffers of up to two million entries of
+/// 16 bytes were kept once: a database that had taken 5,000 passages in one commit held 46
+/// MiB for that index for as long as it was open, out of its memory budget.)
 const SETTLE_KEEP: usize = 1 << 14;
 
-/// Sort a commit's pending postings by term, keeping the order within each term: a radix sort
+/// Sort a commit's pending changes by term, keeping the order within each term: a radix sort
 /// over the term number, 11 bits a pass (two passes for up to four million terms), which for
 /// the million entries of a large commit is several times faster than a comparison sort.
-fn sort_by_term(v: &mut Vec<(u32, Posting)>, scratch: &mut Vec<(u32, Posting)>) {
+fn sort_by_term(v: &mut Vec<Pending>, scratch: &mut Vec<Pending>) {
     const BITS: u32 = 11;
     if v.len() < 4096 {
-        v.sort_by_key(|e| e.0);
+        v.sort_by_key(|e| e.term);
         return;
     }
-    let max = v.iter().map(|e| e.0).max().unwrap_or(0);
+    let max = v.iter().map(|e| e.term).max().unwrap_or(0);
     let passes = (32 - max.leading_zeros()).div_ceil(BITS).max(1);
     scratch.clear();
-    scratch.resize(v.len(), (0, Posting::default()));
+    scratch.resize(v.len(), Pending::default());
     for pass in 0..passes {
         let shift = pass * BITS;
         let mut starts = [0usize; 1 << BITS];
         for e in v.iter() {
-            starts[(e.0 >> shift) as usize & ((1 << BITS) - 1)] += 1;
+            starts[(e.term >> shift) as usize & ((1 << BITS) - 1)] += 1;
         }
         let mut at = 0;
         for s in starts.iter_mut() {
@@ -647,7 +702,7 @@ fn sort_by_term(v: &mut Vec<(u32, Posting)>, scratch: &mut Vec<(u32, Posting)>) 
             at += n;
         }
         for e in v.iter() {
-            let d = (e.0 >> shift) as usize & ((1 << BITS) - 1);
+            let d = (e.term >> shift) as usize & ((1 << BITS) - 1);
             scratch[starts[d]] = *e;
             starts[d] += 1;
         }
@@ -771,8 +826,11 @@ impl Space {
             term_rows: TermRows::new(&store, keep, layout.sized_term_rows),
             layout,
             open: FastMap::default(),
+            blob_ids: Vec::new(),
             pending: Vec::new(),
             pending_scratch: Vec::new(),
+            pending_chunks: Vec::new(),
+            chunk_terms: Vec::new(),
             warm: Mutex::new(Warm::default()),
             warm_cap: if keep { usize::MAX } else { WARM_DEFAULT },
             scope_ids: HashMap::new(),
@@ -922,6 +980,11 @@ impl Space {
                     self.slots.flush_below(cp, (s + 1) / per_page)?;
                 }
             }
+            // and the chunks this checkpoint writes for the first time
+            for (s, bytes) in self.fresh.iter_mut() {
+                let blob = ChunkBlob::decode(bytes, self.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))?;
+                *bytes = blob.encode(layout)?.into_boxed_slice();
+            }
         }
         self.layout = layout;
         Ok(())
@@ -938,11 +1001,11 @@ impl Space {
             cp.release_blob(blob);
         }
         let chunks = span(P::CpChunks);
-        let mut fresh: Vec<(u32, ChunkBlob)> = std::mem::take(&mut self.fresh).into_iter().collect();
+        let mut fresh: Vec<(u32, Box<[u8]>)> = std::mem::take(&mut self.fresh).into_iter().collect();
         fresh.sort_by_key(|(s, _)| *s);
         for (s, blob) in fresh {
             if self.alive.get(s as usize) {
-                let r = cp.blob(&blob.encode(self.layout)?)?;
+                let r = cp.blob(&blob)?;
                 r.to_words(&mut self.slots.row_mut(s as usize)?[6..10]);
             }
         }
@@ -1203,14 +1266,15 @@ impl Space {
 
     /// The same, estimated from the structures' sizes (for comparison in status).
     pub fn estimated_resident_bytes(&self) -> usize {
-        let fresh: usize = self.fresh.values().map(|b| b.terms.len() * 8 + b.text.len() + 64).sum();
-        let open: usize = self.open.values().map(Postings::resident_bytes).sum::<usize>() + self.open.len() * 48;
+        let fresh: usize = self.fresh.values().map(|b| b.len() + 64).sum();
+        let open: usize = self.open.values().map(|p| p.resident_bytes()).sum::<usize>() + self.open.len() * (std::mem::size_of::<Postings>() + 32);
         let warm: usize = self.warm.lock().unwrap().bytes;
         let groups: usize = self.group_slots.iter().map(|b| b.serialized_size()).sum();
         let members: usize = self.members.iter().map(|(p, g)| p.len() + g.iter().map(|x| x.len() + 32).sum::<usize>() + 64).sum();
         self.alive.len() / 8
             + (self.free.len() + self.free_pending.len()) * 4
-            + (self.pending.capacity() + self.pending_scratch.capacity()) * std::mem::size_of::<(u32, Posting)>()
+            + (self.pending.capacity() + self.pending_scratch.capacity()) * std::mem::size_of::<Pending>()
+            + self.pending_chunks.capacity() * std::mem::size_of::<PendingChunk>()
             + self.docs.resident_bytes()
             + self.slots.resident_bytes()
             + self.slot_tenant.resident_bytes()
@@ -1233,8 +1297,8 @@ impl Space {
     /// Bytes held only until the next checkpoint: fresh chunks and documents, changed terms,
     /// dirty pages and rows.
     pub fn dirty_bytes(&self) -> usize {
-        let fresh: usize = self.fresh.values().map(|b| b.terms.len() * 8 + b.text.len() + 64).sum();
-        let open: usize = self.open.values().map(Postings::resident_bytes).sum();
+        let fresh: usize = self.fresh.values().map(|b| b.len() + 64).sum();
+        let open: usize = self.open.values().map(|p| p.resident_bytes()).sum();
         let pages = if self.keep {
             0
         } else {
@@ -1324,14 +1388,15 @@ impl Space {
     }
 
     fn chunk_blob(&self, s: u32) -> Result<ChunkBlob> {
+        let corrupt = || Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into());
         if let Some(b) = self.fresh.get(&s) {
-            return Ok(b.clone());
+            return ChunkBlob::decode(b, self.layout).ok_or_else(corrupt);
         }
         let r = self.slot_meta(s)?.blob;
         if r.is_none() {
             return Ok(ChunkBlob { terms: Vec::new(), text: String::new() });
         }
-        ChunkBlob::decode(&self.store.read_blob(r)?, self.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))
+        ChunkBlob::decode(&self.store.read_blob(r)?, self.layout).ok_or_else(corrupt)
     }
 
     /// The text of a live chunk.
@@ -1355,20 +1420,24 @@ impl Space {
     /// is changed there, in the row's page; only the others are opened.
     pub fn settle(&mut self) -> Result<()> {
         if self.pending.is_empty() {
+            // chunks without a term
+            self.pending_chunks.clear();
             return Ok(());
         }
         let _p = span(P::Postings);
         let mut pending = std::mem::take(&mut self.pending);
+        let mut chunks = std::mem::take(&mut self.pending_chunks);
         sort_by_term(&mut pending, &mut self.pending_scratch);
         let store = self.store.clone();
         let mut group: Vec<Posting> = Vec::new();
         let mut scratch: Vec<Posting> = Vec::new();
         let mut i = 0;
         while i < pending.len() {
-            let t = pending[i].0;
+            let t = pending[i].term;
             group.clear();
-            while i < pending.len() && pending[i].0 == t {
-                group.push(pending[i].1);
+            while i < pending.len() && pending[i].term == t {
+                let c = chunks[pending[i].chunk as usize];
+                group.push(Posting { slot: c.slot, tf: pending[i].tf, len: c.len, scope: c.scope });
                 i += 1;
             }
             if !self.open.contains_key(&t) && lexical::row_is_inline(&self.term_rows.row(t as usize)?) {
@@ -1377,7 +1446,7 @@ impl Space {
                     if asked {
                         grown.set_hot();
                     }
-                    self.open.insert(t, grown);
+                    self.open.insert(t, Box::new(grown));
                 }
                 continue;
             }
@@ -1386,6 +1455,8 @@ impl Space {
         // the buffers serve the rest of the commit (a very large one settles several times)
         // unless this part of it was unusually large; `settled` lets go of them at its end
         pending.clear();
+        chunks.clear();
+        self.pending_chunks = chunks;
         if pending.capacity() <= 1 << 21 {
             self.pending = pending;
         } else {
@@ -1404,7 +1475,34 @@ impl Space {
         if self.pending_scratch.capacity() > SETTLE_KEEP {
             self.pending_scratch = Vec::new();
         }
+        if self.pending_chunks.capacity() > SETTLE_KEEP / 16 {
+            self.pending_chunks = Vec::new();
+        }
+        if self.chunk_terms.capacity() > SETTLE_KEEP {
+            self.chunk_terms = Vec::new();
+        }
+        if self.blob_ids.capacity() > SETTLE_KEEP {
+            self.blob_ids = Vec::new();
+        }
         Ok(())
+    }
+
+    /// The chunk in `slot` joins those whose changes are pending, with room for `terms` of
+    /// them, and its place among them is returned: `len` 0 for a chunk that is being
+    /// removed. A batch holds 65,536 chunks (an entry has 16 bits for the place): what is
+    /// pending is applied first when this one would be one more.
+    fn pending_chunk(&mut self, slot: u32, len: u16, scope: u32, terms: usize) -> Result<u16> {
+        if self.pending_chunks.len() > u16::MAX as usize {
+            self.settle()?;
+        }
+        let need = self.pending.len() + terms;
+        if need > self.pending.capacity() {
+            // twice the room each time, and not far beyond what is applied at once
+            let room = (self.pending.capacity() * 2).min(SETTLE_AT + SETTLE_AT / 16).max(need);
+            self.pending.reserve_exact(room - self.pending.len());
+        }
+        self.pending_chunks.push(PendingChunk { slot, scope, len });
+        Ok((self.pending_chunks.len() - 1) as u16)
     }
 
     /// The term for a change: built from its row if it is not open yet. What queries held
@@ -1415,9 +1513,9 @@ impl Space {
             if let Some(l) = self.warm.get_mut().unwrap().take(t) {
                 p.adopt(&l, self.keep);
             }
-            self.open.insert(t, p);
+            self.open.insert(t, Box::new(p));
         }
-        Ok(self.open.get_mut(&t).unwrap())
+        Ok(&mut **self.open.get_mut(&t).unwrap())
     }
 
     /// A term's runs for reading, without warming it.
@@ -1586,14 +1684,16 @@ impl Space {
         }
 
         drop(columns);
-        let mut terms = Vec::with_capacity(c.terms.len());
+        let mut terms = std::mem::take(&mut self.chunk_terms);
+        terms.clear();
+        terms.reserve(c.terms.len());
         {
             let _p = span(P::TermIds);
-            self.pending.reserve(c.terms.len());
+            let chunk = self.pending_chunk(s, len as u16, scope, c.terms.len())?;
             for (term, tf) in c.terms.iter() {
                 let t = self.term_id(term)?;
                 let tf = tf.min(MAX_TF);
-                self.pending.push((t, Posting { slot: s, tf: tf as u16, len: len as u16, scope }));
+                self.pending.push(Pending { term: t, tf: tf as u16, chunk });
                 terms.push((t, tf));
             }
         }
@@ -1601,9 +1701,12 @@ impl Space {
         st.n += 1;
         st.total_len += len as u64;
         {
+            // as the checkpoint will write it, which is a fifth of the list of its terms
             let _p = span(P::FreshChunk);
-            self.fresh.insert(s, ChunkBlob { terms, text: c.text.clone() });
+            let blob = ChunkBlob::encode_parts(&terms, &c.text, self.layout, &mut self.blob_ids)?;
+            self.fresh.insert(s, blob.into_boxed_slice());
         }
+        self.chunk_terms = terms;
         if c.vector.is_empty() {
             // in a space with vectors, this chunk waits for its own
             if self.schema.dim > 0 {
@@ -1618,10 +1721,8 @@ impl Space {
 
     fn kill_slot(&mut self, s: u32) -> Result<()> {
         let i = s as usize;
-        let blob = match self.fresh.remove(&s) {
-            Some(b) => b,
-            None => self.chunk_blob(s)?,
-        };
+        let blob = self.chunk_blob(s)?;
+        self.fresh.remove(&s);
         let meta = self.slot_meta(s)?;
         if !meta.blob.is_none() {
             self.released.push(meta.blob);
@@ -1634,7 +1735,8 @@ impl Space {
             st.total_len -= meta.len as u64;
         }
         // a tombstone for each of the chunk's postings
-        self.pending.extend(blob.terms.iter().map(|&(t, _)| (t, Posting { slot: s, tf: 0, len: 0, scope })));
+        let chunk = self.pending_chunk(s, 0, scope, blob.terms.len())?;
+        self.pending.extend(blob.terms.iter().map(|&(t, _)| Pending { term: t, tf: 0, chunk }));
         for gid in self.acl_of(meta.doc)? {
             self.group_slots[gid as usize].remove(s);
             self.group_dirty[gid as usize] = true;
@@ -2659,13 +2761,107 @@ mod tests {
 
     #[test]
     fn pending_postings_sort_by_term_and_keep_their_order() {
+        assert_eq!(std::mem::size_of::<Pending>(), 8);
         let mut x = 5u64;
         for (n, terms) in [(0usize, 1u64), (100, 50), (5000, 7), (5000, 3000), (200_000, 5_000_000), (50_000, 1 << 31)] {
-            let mut v: Vec<(u32, Posting)> = (0..n).map(|i| ((rand(&mut x) % terms) as u32, Posting { slot: i as u32, tf: 1, len: 2, scope: 0 })).collect();
+            // the two other fields say which entry it was
+            let mut v: Vec<Pending> = (0..n).map(|i| Pending { term: (rand(&mut x) % terms) as u32, tf: (i >> 16) as u16, chunk: i as u16 }).collect();
             let mut want = v.clone();
-            want.sort_by_key(|e| e.0);
+            want.sort_by_key(|e| e.term);
             sort_by_term(&mut v, &mut Vec::new());
             assert_eq!(v, want, "{n} entries over {terms} terms");
+        }
+    }
+
+    /// A chunk's blob is made when the chunk is, from its parts, and is what `encode` makes
+    /// of the whole: the bytes of the file do not depend on when they were made.
+    #[test]
+    fn a_chunk_blob_made_from_its_parts_is_the_same_bytes() {
+        let mut x = 9u64;
+        let mut ids = vec![7, 7, 7];
+        for n in [0usize, 1, 2, 40, 700] {
+            let terms: Vec<(u32, u32)> = (0..n).map(|_| ((rand(&mut x) % 3_000_000) as u32, 1 + (rand(&mut x) % 9) as u32)).collect();
+            let text: String = (0..n * 2).map(|i| ["停課", "颱風", "a ", "路線"][i % 4]).collect();
+            for layout in [Layout::BEFORE_E14, Layout::E14] {
+                let whole = ChunkBlob { terms: terms.clone(), text: text.clone() }.encode(layout).unwrap();
+                let parts = ChunkBlob::encode_parts(&terms, &text, layout, &mut ids).unwrap();
+                assert_eq!(parts, whole, "{n} terms, {layout:?}");
+                if layout == Layout::E14 {
+                    assert_eq!(parts.capacity(), parts.len(), "no room it does not use");
+                }
+                let back = ChunkBlob::decode(&parts, layout).unwrap();
+                assert_eq!(back.text, text);
+                let mut want: Vec<u32> = terms.iter().map(|t| t.0).collect();
+                let mut got: Vec<u32> = back.terms.iter().map(|t| t.0).collect();
+                want.sort_unstable();
+                got.sort_unstable();
+                assert_eq!(got, want);
+                if layout == Layout::BEFORE_E14 {
+                    assert_eq!(back.terms, terms, "with their frequencies, in their order");
+                }
+            }
+        }
+    }
+
+    /// A commit's changes are gathered in batches of 65,536 chunks at the most (an entry
+    /// has 16 bits to say which chunk it belongs to): one of more chunks, and one document
+    /// of more chunks, are applied in several batches and come out as if every operation had
+    /// been applied by itself. So does the removal of that many chunks.
+    #[test]
+    fn a_commit_of_more_chunks_than_a_batch_holds() {
+        const DOCS: usize = 70_000;
+        const CHUNKS: usize = 66_000;
+        let schema = Schema { dim: 0, attrs: vec![], analyzer: "zh_tw".into(), stats_scope: StatsScope::Global };
+        let small = |i: usize, version: i64| {
+            let terms = vec![(["alpha", "beta", "gamma"][i % 3].to_string(), 1 + (i % 4) as u32), (format!("w{}", i % 1000), 1)];
+            let len = 3 + (i % 17) as u32;
+            PreparedDoc { doc_id: format!("d{i:06}"), version, tenant: String::new(), acl: vec![], attrs: vec![], chunks: vec![PreparedChunk { ordinal: 0, text: format!("text {i}"), vector: vec![], terms: TermCounts::from_pairs(&terms, len), len, part: NONE }] }
+        };
+        let long = |version: i64| {
+            let chunks = (0..CHUNKS)
+                .map(|o| {
+                    let terms = vec![("long".to_string(), 1 + (o % 3) as u32), (format!("w{}", o % 1000), 2)];
+                    PreparedChunk { ordinal: o as u32, text: String::new(), vector: vec![], terms: TermCounts::from_pairs(&terms, 5), len: 5, part: NONE }
+                })
+                .collect();
+            PreparedDoc { doc_id: "long".into(), version, tenant: String::new(), acl: vec![], attrs: vec![], chunks }
+        };
+        for layout in [Layout::E14, Layout::BEFORE_E14] {
+            // one space takes everything as one commit, the other applies each operation
+            let mut whole = Space::new(schema.clone(), 1, store(), true, layout).unwrap();
+            let mut single = Space::new(schema.clone(), 1, store(), true, layout).unwrap();
+            let mut ops: Vec<Op> = (0..DOCS).map(|i| Op::Put(small(i, 1))).collect();
+            ops.push(Op::Put(long(1)));
+            // the long document again (its chunks removed, and as many added), every seventh
+            // small one removed, every eleventh written again
+            ops.push(Op::Put(long(2)));
+            ops.extend((0..DOCS).step_by(7).map(|i| Op::Delete(format!("d{i:06}"))));
+            ops.extend((0..DOCS).step_by(11).map(|i| Op::Put(small(i, 2))));
+            for op in &ops {
+                whole.apply(op).unwrap();
+                single.apply(op).unwrap();
+                single.settle().unwrap();
+            }
+            assert!(whole.pending_chunks.len() <= u16::MAX as usize + 1);
+            whole.settled().unwrap();
+            single.settled().unwrap();
+            assert!(whole.pending.capacity() <= SETTLE_KEEP && whole.pending_chunks.capacity() <= SETTLE_KEEP / 16, "the buffers of a large commit go back");
+            whole.check_lexical().unwrap();
+            assert_eq!(whole.chunks(), single.chunks());
+            let all = whole.alive.clone();
+            let t = |ws: &[&str]| ws.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+            for terms in [t(&["alpha"]), t(&["long", "w7"]), t(&["beta", "gamma", "w999"]), t(&["w0"])] {
+                let got = whole.lexical_ranked(&terms, &all).unwrap();
+                assert!(!got.is_empty(), "{terms:?}");
+                assert_eq!(got, single.lexical_ranked(&terms, &all).unwrap(), "{terms:?}");
+                assert_eq!(got, reference(&whole, &terms, &all), "{terms:?}");
+            }
+            // and after a checkpoint, which writes the chunks' blobs as they were made
+            checkpoint(&mut whole);
+            whole.check_lexical().unwrap();
+            let terms = t(&["long", "w7"]);
+            assert_eq!(whole.lexical_ranked(&terms, &all).unwrap(), single.lexical_ranked(&terms, &all).unwrap());
+            assert_eq!(whole.text(whole.slot_of("d000001#1#0").unwrap().unwrap()).unwrap(), "text 1");
         }
     }
 

@@ -289,6 +289,24 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   engine's part (a commit of 9.7 MB of rows: 47.8 MB at the most, the same in every
   run, and once it is checkpointed nothing more than before it; 53.3 MB and 13.6 left
   behind before those buffers were given back at the end of a commit, 82.0 before that).
+  A load far below the budget is another matter: no checkpoint happens during it (one is
+  due at 64 MiB of log, or when what waits for it is more than a quarter of the budget),
+  so the text index of everything loaded stays in memory as it is while it can change.
+  `flows/small_load.py` with the first 8,000 passages, 256 numbers of each vector,
+  transactions of 5,000 and no budget named: the first commit takes 169 to 180 MiB over
+  the level before it, the load 202 to 210 at the most, and it leaves the engine at
+  `resident` 139.4 MiB (the build before: 184 to 222, 242 to 250, 168.4); with `novec`
+  179 to 183 at the most and `resident` 121.1 (227 to 237 and 150.1), for 9.6 MiB of
+  text. The file is the same either way (35.5 MiB open, 85.7 closed): write one with
+  each build and compare the bytes, they differ in some 60 of the first page, as two
+  runs of one build do. `checkpoint()` then takes 0.3 to 0.7 s and leaves the process
+  some 39 MiB over its level (`resident` 13), 74 after 400 queries. Loads and small
+  commits take what they took (8,000 passages 1.05 to 1.17 s on both; 60,000 with
+  vectors of 2048 28 s; commits of 20, 100 and 200 rows within 4% either way over six
+  alternating rounds, which is what that measure gives). `cargo test -p qsql-core
+  --test memory_text` holds the engine's part: a commit of 3.6 MB of text takes 79.4 MB
+  at the most and leaves 62.1 until the checkpoint, the same in every run (116.0 and
+  77.2 before, which fails it).
 - The budget a database has when none is named (0.14.0: a gibibyte, a quarter of the
   machine's memory where that is less; before, none at all). `qsql.connect(path)` and
   `status()["storage"]["memory_budget"]`: `qsql.default_memory_budget()`, 1073741824 on a
@@ -392,12 +410,15 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   and older than this: after `VACUUM` a primary that keeps log has free pages left in
   the file (79 of 446 there, 144 of 766 in a primary that was never stopped), and the
   next `VACUUM` gives 0.
-  `cargo test -p qsql-server --test replica` holds three things: the replica that goes
+  `cargo test -p qsql-server --test replica` holds four things: the replica that goes
   on through four restarts; the one whose copy is older than the primary's checkpoint,
   which ends with code 2 and `copy the file again` within seconds instead of running
   on; and, before a stand-in primary that answers "ahead of you, and no frame", the
   replica that says nothing after one such answer, says it once after several, and
   goes on when the true answers come again.
+  The fourth: a replica whose own port is taken prints `serve: ...` and ends with code
+  1, as a primary does (until 0.14.0 it went on pulling the log, and nothing could ask
+  it anything). Start one on a port something listens on to see it.
   A replica that has commits its primary lacks (the primary's file was put back to an
   older one) is answered 400, `the log after commit 31 was asked for, and this database
   is at commit 21`, and prints that at every pull; the build before answered it with no
@@ -419,6 +440,8 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `same_answers.py FILE VECTORS.npy ROWS OUT.json BUDGET`, `same_answers_diff.py` | some hundred queries on the file `harness/scripts/budget_compare.py load` made, written to JSON; then compared between budgets and builds |
 | `log_kinds.py FILE WRITER_PYTHON WRITER_BUDGET OPENER_BUDGET` | every kind of logged operation written by a child that is killed, replayed by the build that runs the script |
 | `memory_after.py FILE PASSAGES.jsonl VECTORS.npy ROWS BUDGET ROWS_A_TRANSACTION` | what the process holds after a load, a large result and a close, at once and settled, beside the engine's count (needs numpy and psutil) |
+| `small_load.py FILE PASSAGES.jsonl VECTORS.npy ROWS DIM ROWS_A_TRANSACTION [BUDGET] [novec]` | a load far below the budget, transaction by transaction: what each commit takes, what stays until a checkpoint, and what `checkpoint()` gives back (needs numpy and psutil) |
+| `lexical_edges.py DIR FIXTURES OUT.json` | commits of more chunks than a batch holds, one row of 68,000 chunks, very frequent terms, rows without a term, files of 0.13.0 written to and vacuumed; run it with two builds and `cmp` what they wrote |
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
 | `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a replica that follows, `VACUUM`, both killed and started |
 | `log_after_restart.py EXE DIR STEPS` | what a primary hands out of its log around a kill |
@@ -490,6 +513,17 @@ A budget of `-` names none. Run them with `-X utf8`.
 - The numbers of rows above are of one day. On another day the same machine gave 3,500
   and 3,700 for eight clients, 4,100 and 5,450 for 32, 2,700 and 3,950 in the Python
   package: what holds is the relation between the two builds run in turn.
+- A server is listening when it has printed `qsql-server listening on`, not when a
+  connection to its port is accepted: whatever listens there accepts it. The replica
+  test failed once in CI on Linux (`Connection refused` from a server that had been
+  waited for, and nothing in the log to say which, or what it had printed); that test
+  picked its ports by binding port 0 and letting go, long before the replica's was
+  used and across the primary's restarts, while the other tests of the program did
+  the same, and a replica that could not listen ran on. What fits is one test given
+  the port of another (Linux draws from some 7,000), talking to that one's server
+  until it was stopped; it could not be shown. The test now hands every port out
+  once, waits for the server's own line, and prints what a server said when a request
+  to it fails; a server's output goes to a file for that, as said above.
 - `cargo test` links qsql-server again: give it a `CARGO_TARGET_DIR` of its own, or it
   fails with "failed to remove file ... qsql-server.exe" while a probe has that server
   running, and replaces the program the flows were driven with.
