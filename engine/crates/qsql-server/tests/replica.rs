@@ -10,10 +10,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -21,6 +21,9 @@ use serde_json::{json, Value};
 struct Server {
     child: Child,
     port: u16,
+    /// The file that takes what it prints, and how long that file was before it started
+    /// (a server that is started again in the same directory writes on in the same file).
+    log: (PathBuf, usize),
 }
 
 /// One request to a server on this machine, and its status and JSON answer.
@@ -46,28 +49,53 @@ impl Drop for Server {
     }
 }
 
+/// A port nothing listens on, which no other test of this program was given.
+///
+/// A port is not taken until its server listens, and it is free again whenever that
+/// server is stopped: a replica's for as long as its primary is filled, a primary's
+/// between its stop and its start. The tests run side by side, and the system may give one
+/// of them the port another was given and does not hold at that moment (Linux draws it at
+/// random from some 7,000). The server that comes second then cannot listen, its test
+/// talks to the other test's server, and fails on whatever that one answers, or on a
+/// refused connection once it is stopped.
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 impl Server {
     /// Start a server on `port` and wait until it listens. A replica listens too.
     fn start(dir: &Path, port: u16, more: &[&str]) -> Server {
-        Server::spawn(dir, port, more, Stdio::null()).listening()
+        Server::spawn(dir, port, more).listening()
     }
 
-    fn listening(self) -> Server {
+    /// Wait for the line the server prints once it listens. That a connection to its port
+    /// is accepted does not say as much: whatever listens there accepts it.
+    fn listening(mut self) -> Server {
         let started = Instant::now();
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            assert!(started.elapsed() < Duration::from_secs(30), "the server did not start");
-            std::thread::sleep(Duration::from_millis(20));
+        while !self.said().contains("qsql-server listening on") {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("the server for port {} ended before it listened ({status}); it said:\n{}", self.port, self.said());
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "the server for port {} did not start; it said:\n{}", self.port, self.said());
+            std::thread::sleep(Duration::from_millis(5));
         }
         self
     }
 
-    /// `said` is where what the server prints goes: a pipe only for a server that ends
-    /// soon, since nobody reads it while the server runs.
-    fn spawn(dir: &Path, port: u16, more: &[&str], said: Stdio) -> Server {
+    /// What the server prints goes to a file beside its directory (a pipe would have to be
+    /// read while the server runs).
+    fn spawn(dir: &Path, port: u16, more: &[&str]) -> Server {
+        let log = dir.with_extension("log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        let before = file.metadata().unwrap().len() as usize;
         let child = Command::new(env!("CARGO_BIN_EXE_qsql-server"))
             .arg("--data-dir")
             .arg(dir)
@@ -75,10 +103,16 @@ impl Server {
             .arg(port.to_string())
             .args(more)
             .stdout(Stdio::null())
-            .stderr(said)
+            .stderr(file)
             .spawn()
             .unwrap();
-        Server { child, port }
+        Server { child, port, log: (log, before) }
+    }
+
+    /// What this server has printed so far.
+    fn said(&self) -> String {
+        let all = std::fs::read(&self.log.0).unwrap_or_default();
+        String::from_utf8_lossy(&all[self.log.1.min(all.len())..]).into_owned()
     }
 
     fn primary(dir: &Path, port: u16) -> Server {
@@ -94,7 +128,10 @@ impl Server {
     }
 
     fn call(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
-        ask(self.port, method, path, body).unwrap()
+        match ask(self.port, method, path, body) {
+            Ok(answer) => answer,
+            Err(e) => panic!("{method} {path} to the server on port {}: {e}; it said:\n{}", self.port, self.said()),
+        }
     }
 
     fn sql(&self, sql: &str) -> Value {
@@ -131,8 +168,8 @@ struct StandIn {
 
 impl StandIn {
     fn before(primary: u16) -> StandIn {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = free_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let (lies, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (left, count) = (lies.clone(), asked.clone());
         std::thread::spawn(move || {
@@ -242,7 +279,7 @@ fn a_replica_that_lacks_what_the_primary_no_longer_has_is_told_to_start_over() {
     let primary = Server::primary(&dir.path().join("p"), p);
 
     // the copy is from before that checkpoint: the log between is gone with the process
-    let mut replica = Server::spawn(&dir.path().join("r"), r, &Server::replica_of(p).iter().map(String::as_str).collect::<Vec<_>>(), Stdio::piped());
+    let mut replica = Server::spawn(&dir.path().join("r"), r, &Server::replica_of(p).iter().map(String::as_str).collect::<Vec<_>>());
     let started = Instant::now();
     let code = loop {
         if let Some(status) = replica.child.try_wait().unwrap() {
@@ -251,8 +288,7 @@ fn a_replica_that_lacks_what_the_primary_no_longer_has_is_told_to_start_over() {
         assert!(started.elapsed() < Duration::from_secs(20), "the replica runs on, behind a primary at commit {} that hands it nothing", primary.csn());
         std::thread::sleep(Duration::from_millis(50));
     };
-    let mut said = String::new();
-    replica.child.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    let said = replica.said();
     assert_eq!(code, Some(2), "{said}");
     assert!(said.contains("no longer retains the log") && said.contains("copy the file again"), "{said}");
 
@@ -274,7 +310,7 @@ fn a_replica_says_when_its_primary_is_ahead_and_hands_it_nothing() {
     let (p, r) = (free_port(), free_port());
     let primary = primary_and_a_copy(dir.path(), p);
     let stand_in = StandIn::before(p);
-    let mut replica = Server::spawn(&dir.path().join("r"), r, &Server::replica_of(stand_in.port).iter().map(String::as_str).collect::<Vec<_>>(), Stdio::piped()).listening();
+    let mut replica = Server::spawn(&dir.path().join("r"), r, &Server::replica_of(stand_in.port).iter().map(String::as_str).collect::<Vec<_>>()).listening();
     primary.insert(40, 50);
     assert!(follows(&primary, &replica));
 
@@ -296,12 +332,40 @@ fn a_replica_says_when_its_primary_is_ahead_and_hands_it_nothing() {
     assert!(follows(&primary, &replica));
 
     replica.child.kill().unwrap();
-    let mut said = String::new();
-    replica.child.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    replica.child.wait().unwrap();
+    let said = replica.said();
     let told: Vec<&str> = said.lines().filter(|l| l.contains("hands out nothing")).collect();
     assert_eq!(told.len(), 2, "{said}");
     assert!(told[0].contains(&format!("is at csn {} and hands out nothing after csn {first};", first + 1)), "{said}");
     assert!(told[1].contains(&format!("is at csn {} and hands out nothing after csn {second};", second + 1)), "{said}");
     assert!(!said.contains(&format!("after csn {passed};")), "{said}");
     assert!(!said.contains("no longer retains"), "{said}");
+}
+
+/// A replica whose port is taken ends and says so, as a primary does. (It went on pulling
+/// the log and answered nobody: whoever had started it saw a process that ran.)
+#[test]
+fn a_replica_that_cannot_listen_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, r) = (free_port(), free_port());
+    let primary = primary_and_a_copy(dir.path(), p);
+    let _taken = TcpListener::bind(("127.0.0.1", r)).unwrap();
+    let mut replica = Server::spawn(&dir.path().join("r"), r, &Server::replica_of(p).iter().map(String::as_str).collect::<Vec<_>>());
+    let started = Instant::now();
+    let code = loop {
+        if let Some(status) = replica.child.try_wait().unwrap() {
+            break status.code();
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "the replica runs on without its port; it said:\n{}", replica.said());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let said = replica.said();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("serve: "), "{said}");
+
+    // and with the port free it is a replica
+    drop(_taken);
+    let replica = Server::replica(&dir.path().join("r"), r, p);
+    primary.insert(40, 45);
+    assert!(follows(&primary, &replica));
 }

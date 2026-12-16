@@ -254,6 +254,7 @@ qsql-server --data-dir replica --port 7434 --replica-of http://127.0.0.1:7433 --
 - 副本不需要 embedding 模型：向量隨日誌一起過來。
 - 副本與主要 server 請用同一個版本的 `qsql-server`。副本是從主要 server 的檔案複本開始的，而 0.14.0 寫過的檔案，0.13.0 以前的版本打不開。升級時兩邊都換成新版，再重新複製一份檔案給副本。
 - 副本落後太多、主要 server 已經不保留那段日誌時，副本會結束（結束碼 2）並要求重新複製檔案。
+- 副本自己的 `--port` 被別的程式佔用時，副本會印出原因並結束（結束碼 1），和主要 server 一樣。0.13.0 的副本這時會留著繼續拉日誌，但沒有人連得上它。
 - 主要 server 重新啟動之後，副本自己接著跟，不需要處理：重啟後的主要 server 還有最後一次 checkpoint 之後的日誌。只有重啟的當下落後到那次 checkpoint 之前的副本（例如主要 server 剛做完 `CHECKPOINT` 或 `VACUUM` 就重啟，副本還沒拉到）會結束並要求重新複製檔案：`--log-retain` 保留的日誌只在執行期間有效。
 - 保留的日誌存在主要 server 的檔案裡：檔案會比資料本身多出最多約 `--log-retain` 這麼多，`VACUUM` 不會收回這一段（`freed_bytes` 是檔案實際縮小的量）。重新啟動之後留著的是最後一次 checkpoint 之後的日誌，之後照 `--log-retain` 的上限汰換。
 - 要確認副本有沒有跟上，比較兩邊 `GET /db/NAME/status` 的 `csn`。

@@ -680,7 +680,10 @@ fn main() {
         let (h, p) = (host.clone(), port);
         std::thread::spawn(move || {
             if let Err(e) = serve(server, &h, p) {
+                // as a primary: a replica that cannot listen (its port is taken) ends, and
+                // does not go on pulling the log where nobody can ask it anything
                 eprintln!("serve: {e}");
+                std::process::exit(1);
             }
         });
         std::process::exit(replicate(db, &name, &primary, pull_ms));
