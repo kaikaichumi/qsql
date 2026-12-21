@@ -1,0 +1,27 @@
+{
+  "name": "qsql",
+  "version": "0.14.0",
+  "private": true,
+  "description": "Qsql for Node.js: an embedded database of tables, full text (BM25) and vectors in one file",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaikaichumi/qsql.git",
+    "directory": "bindings/node"
+  },
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib/",
+    "prebuilds/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "build:debug": "node scripts/build.js --debug",
+    "test": "node --test",
+    "bench": "node --experimental-sqlite bench/bench.js"
+  }
+}

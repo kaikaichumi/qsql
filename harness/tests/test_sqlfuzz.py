@@ -21,3 +21,20 @@ def test_qsql_answers_like_sqlite(tmp_path):
         sqlfuzz.run_seed(seed, statements=250, report=report, workdir=str(tmp_path))
     assert report.queries > 800 and report.writes > 500 and report.reopens > 5
     assert not report.mismatches, "\n".join(report.mismatches[:5])
+
+
+def test_keys_and_indexes_find_what_a_comparison_finds():
+    # values of every type against columns of every type: through an index, without one, by
+    # a key that is a text, in joins and in IN (SELECT ...), as literals and as parameters
+    report = sqlfuzz.run_keys(12, queries=150)
+    assert report.queries > 3000
+    assert not report.mismatches, "\n".join(report.mismatches[:5])
+
+
+def test_joins_of_larger_tables_give_what_sqlite_gives():
+    # tables of hundreds and thousands of rows, with some indexes or none: joined in another
+    # order than written, looked up or hashed, outer joins that their conditions make inner
+    # ones, pages of an ORDER BY along a key
+    report = sqlfuzz.run_joins(10, queries=40)
+    assert report.queries == 400 and report.both_failed == 0 and report.too_long < 20
+    assert not report.mismatches, "\n".join(report.mismatches[:5])

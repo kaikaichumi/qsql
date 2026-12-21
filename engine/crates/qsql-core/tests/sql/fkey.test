@@ -1,0 +1,1226 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Foreign keys with every action, deferred ones, foreign_key_check and foreign_key_list; and
+# transactions: BEGIN, COMMIT, ROLLBACK, savepoints, and what a failing statement leaves.
+
+## off until turned on
+CREATE TABLE p0 (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE c0 (pid INTEGER REFERENCES p0 (id));
+----
+ok
+
+INSERT INTO c0 VALUES (1);
+----
+changes 1
+
+SELECT pid FROM c0;
+----
+1
+
+PRAGMA foreign_keys;
+----
+0
+
+PRAGMA foreign_keys = ON;
+----
+ok
+
+PRAGMA foreign_keys;
+----
+1
+
+INSERT INTO c0 VALUES (2);
+----
+error: FOREIGN KEY constraint failed
+
+PRAGMA foreign_key_check;
+----
+"c0" 1 "p0" 0
+
+PRAGMA foreign_key_check(c0);
+----
+"c0" 1 "p0" 0
+
+DELETE FROM c0;
+----
+changes 1
+
+## RESTRICT and NO ACTION
+CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+----
+ok
+
+INSERT INTO p VALUES (1, 'one'), (2, 'two'), (3, 'three');
+----
+changes 3
+
+CREATE TABLE c_na (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id));
+----
+ok
+
+CREATE TABLE c_r (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id) ON DELETE RESTRICT ON UPDATE RESTRICT);
+----
+ok
+
+INSERT INTO c_na VALUES (1, 1), (2, NULL);
+----
+changes 2
+
+INSERT INTO c_na VALUES (3, 9);
+----
+error: FOREIGN KEY constraint failed
+
+INSERT INTO c_r VALUES (1, 2);
+----
+changes 1
+
+DELETE FROM p WHERE id = 1;
+----
+error: FOREIGN KEY constraint failed
+
+DELETE FROM p WHERE id = 2;
+----
+error: FOREIGN KEY constraint failed
+
+UPDATE p SET id = 20 WHERE id = 2;
+----
+error: FOREIGN KEY constraint failed
+
+UPDATE p SET id = 10 WHERE id = 1;
+----
+error: FOREIGN KEY constraint failed
+
+DELETE FROM p WHERE id = 3;
+----
+changes 1
+
+INSERT INTO p VALUES (3, 'three');
+----
+changes 1
+
+UPDATE c_na SET pid = 7 WHERE id = 1;
+----
+error: FOREIGN KEY constraint failed
+
+UPDATE c_na SET pid = 2 WHERE id = 1;
+----
+changes 1
+
+SELECT id, pid FROM c_na ORDER BY id;
+----
+1 2
+2 NULL
+
+DROP TABLE p;
+----
+error: FOREIGN KEY constraint failed
+
+## CASCADE
+CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT);
+----
+ok
+
+CREATE TABLE book (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES author (id) ON DELETE CASCADE ON UPDATE CASCADE, title TEXT);
+----
+ok
+
+CREATE TABLE chapter (id INTEGER PRIMARY KEY, book_id INTEGER REFERENCES book ON DELETE CASCADE, n INTEGER);
+----
+ok
+
+INSERT INTO author VALUES (1, 'ann'), (2, 'bo');
+----
+changes 2
+
+INSERT INTO book VALUES (10, 1, 'a1'), (11, 1, 'a2'), (12, 2, 'b1');
+----
+changes 3
+
+INSERT INTO chapter VALUES (100, 10, 1), (101, 10, 2), (102, 12, 1);
+----
+changes 3
+
+DELETE FROM author WHERE id = 1;
+----
+changes 1
+
+SELECT id, author_id FROM book ORDER BY id;
+----
+12 2
+
+SELECT id, book_id FROM chapter ORDER BY id;
+----
+102 12
+
+UPDATE author SET id = 20 WHERE id = 2;
+----
+changes 1
+
+SELECT id, author_id FROM book ORDER BY id;
+----
+12 20
+
+SELECT changes();
+----
+1
+
+DELETE FROM author;
+----
+changes 1
+
+SELECT count(*) FROM book;
+----
+0
+
+SELECT count(*) FROM chapter;
+----
+0
+
+## SET NULL and SET DEFAULT
+CREATE TABLE team (code TEXT PRIMARY KEY);
+----
+ok
+
+INSERT INTO team VALUES ('a'), ('b'), ('none');
+----
+changes 3
+
+CREATE TABLE player (id INTEGER PRIMARY KEY, t1 TEXT REFERENCES team ON DELETE SET NULL ON UPDATE SET NULL, t2 TEXT DEFAULT 'none' REFERENCES team ON DELETE SET DEFAULT ON UPDATE SET DEFAULT);
+----
+ok
+
+INSERT INTO player VALUES (1, 'a', 'a'), (2, 'b', 'b'), (3, 'a', 'b');
+----
+changes 3
+
+DELETE FROM team WHERE code = 'a';
+----
+changes 1
+
+SELECT id, t1, t2 FROM player ORDER BY id;
+----
+1 NULL "none"
+2 "b" "b"
+3 NULL "b"
+
+UPDATE team SET code = 'B' WHERE code = 'b';
+----
+changes 1
+
+SELECT id, t1, t2 FROM player ORDER BY id;
+----
+1 NULL "none"
+2 NULL "none"
+3 NULL "none"
+
+DELETE FROM team WHERE code = 'none';
+----
+error: FOREIGN KEY constraint failed
+
+SELECT count(*) FROM team WHERE code = 'none';
+----
+1
+
+PRAGMA foreign_key_check;
+----
+
+UPDATE team SET code = 'NONE' WHERE code = 'none';
+----
+error: FOREIGN KEY constraint failed
+
+INSERT INTO team VALUES ('c');
+----
+changes 1
+
+UPDATE player SET t2 = 'c' WHERE id = 3;
+----
+changes 1
+
+CREATE TRIGGER keep_player BEFORE UPDATE ON player WHEN OLD.id = 3 BEGIN SELECT RAISE(IGNORE); END;
+----
+ok
+
+DELETE FROM team WHERE code = 'c';
+----
+error: FOREIGN KEY constraint failed
+
+UPDATE team SET code = 'C' WHERE code = 'c';
+----
+error: FOREIGN KEY constraint failed
+
+DROP TRIGGER keep_player;
+----
+ok
+
+DELETE FROM team WHERE code = 'c';
+----
+changes 1
+
+SELECT id, t1, t2 FROM player ORDER BY id;
+----
+1 NULL "none"
+2 NULL "none"
+3 NULL "none"
+
+PRAGMA foreign_key_check;
+----
+
+DROP TABLE player;
+----
+ok
+
+INSERT INTO team VALUES ('x');
+----
+changes 1
+
+CREATE TABLE player2 (id INTEGER PRIMARY KEY, t TEXT DEFAULT 'gone' REFERENCES team ON DELETE SET DEFAULT);
+----
+ok
+
+INSERT INTO player2 VALUES (1, 'x');
+----
+changes 1
+
+DELETE FROM team WHERE code = 'x';
+----
+error: FOREIGN KEY constraint failed
+
+SELECT id, t FROM player2;
+----
+1 "x"
+
+## composite keys and keys that are not the primary key
+CREATE TABLE pc (a INTEGER, b TEXT, v TEXT, PRIMARY KEY (a, b));
+----
+ok
+
+INSERT INTO pc VALUES (1, 'x', 'v1'), (1, 'y', 'v2');
+----
+changes 2
+
+CREATE TABLE cc (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, FOREIGN KEY (a, b) REFERENCES pc (a, b) ON UPDATE CASCADE ON DELETE SET NULL);
+----
+ok
+
+INSERT INTO cc VALUES (1, 1, 'x'), (2, 1, 'y'), (3, NULL, 'z'), (4, 1, NULL);
+----
+changes 4
+
+INSERT INTO cc VALUES (5, 2, 'x');
+----
+error: FOREIGN KEY constraint failed
+
+UPDATE pc SET b = 'xx' WHERE b = 'x';
+----
+changes 1
+
+SELECT id, a, b FROM cc ORDER BY id;
+----
+1 1 "xx"
+2 1 "y"
+3 NULL "z"
+4 1 NULL
+
+DELETE FROM pc WHERE b = 'y';
+----
+changes 1
+
+SELECT id, a, b FROM cc ORDER BY id;
+----
+1 1 "xx"
+2 NULL NULL
+3 NULL "z"
+4 1 NULL
+
+CREATE TABLE pu (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+----
+ok
+
+INSERT INTO pu VALUES (1, 'k1'), (2, 'k2');
+----
+changes 2
+
+CREATE TABLE cu (code TEXT REFERENCES pu (code) ON UPDATE CASCADE);
+----
+ok
+
+INSERT INTO cu VALUES ('k1'), ('k2');
+----
+changes 2
+
+INSERT INTO cu VALUES ('k3');
+----
+error: FOREIGN KEY constraint failed
+
+UPDATE pu SET code = 'K1' WHERE id = 1;
+----
+changes 1
+
+SELECT code FROM cu ORDER BY code;
+----
+"K1"
+"k2"
+
+DELETE FROM pu WHERE id = 2;
+----
+error: FOREIGN KEY constraint failed
+
+CREATE TABLE self (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES self (id) ON DELETE CASCADE);
+----
+ok
+
+INSERT INTO self VALUES (1, NULL), (2, 1), (3, 2), (4, 1), (5, NULL);
+----
+changes 5
+
+DELETE FROM self WHERE id = 1;
+----
+changes 1
+
+SELECT id FROM self ORDER BY id;
+----
+5
+
+INSERT INTO self VALUES (6, 6);
+----
+changes 1
+
+INSERT INTO self VALUES (7, 8);
+----
+error: FOREIGN KEY constraint failed
+
+## deferred
+CREATE TABLE dp (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE dc (pid INTEGER REFERENCES dp (id) DEFERRABLE INITIALLY DEFERRED);
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO dc VALUES (1);
+----
+changes 1
+
+INSERT INTO dp VALUES (1);
+----
+changes 1
+
+COMMIT;
+----
+ok
+
+SELECT pid FROM dc;
+----
+1
+
+BEGIN;
+----
+ok
+
+INSERT INTO dc VALUES (2);
+----
+changes 1
+
+COMMIT;
+----
+error: FOREIGN KEY constraint failed
+
+SELECT count(*) FROM dc;
+----
+2
+
+ROLLBACK;
+----
+ok
+
+SELECT count(*) FROM dc;
+----
+1
+
+INSERT INTO dc VALUES (3);
+----
+error: FOREIGN KEY constraint failed
+
+BEGIN;
+----
+ok
+
+DELETE FROM dp WHERE id = 1;
+----
+changes 1
+
+INSERT INTO dp VALUES (1);
+----
+changes 1
+
+COMMIT;
+----
+ok
+
+BEGIN;
+----
+ok
+
+DELETE FROM dp;
+----
+changes 1
+
+DELETE FROM dc;
+----
+changes 1
+
+COMMIT;
+----
+ok
+
+SELECT count(*) FROM dp, dc;
+----
+0
+
+CREATE TABLE ip (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE ic (pid INTEGER REFERENCES ip (id));
+----
+ok
+
+PRAGMA defer_foreign_keys = ON;
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO ic VALUES (5);
+----
+changes 1
+
+INSERT INTO ip VALUES (5);
+----
+changes 1
+
+COMMIT;
+----
+ok
+
+PRAGMA defer_foreign_keys;
+----
+0
+
+SELECT pid FROM ic;
+----
+5
+
+PRAGMA defer_foreign_keys = OFF;
+----
+ok
+
+## savepoints and transactions
+CREATE TABLE sv (n INTEGER);
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO sv VALUES (1);
+----
+changes 1
+
+SAVEPOINT a;
+----
+ok
+
+INSERT INTO sv VALUES (2);
+----
+changes 1
+
+SAVEPOINT b;
+----
+ok
+
+INSERT INTO sv VALUES (3);
+----
+changes 1
+
+ROLLBACK TO b;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+2
+
+INSERT INTO sv VALUES (4);
+----
+changes 1
+
+ROLLBACK TO SAVEPOINT a;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+
+RELEASE a;
+----
+ok
+
+COMMIT;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+
+SAVEPOINT outer1;
+----
+ok
+
+INSERT INTO sv VALUES (5);
+----
+changes 1
+
+SAVEPOINT inner1;
+----
+ok
+
+INSERT INTO sv VALUES (6);
+----
+changes 1
+
+RELEASE inner1;
+----
+ok
+
+ROLLBACK TO outer1;
+----
+ok
+
+INSERT INTO sv VALUES (7);
+----
+changes 1
+
+RELEASE outer1;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+7
+
+RELEASE nope;
+----
+error: no such savepoint: nope
+
+ROLLBACK TO nope;
+----
+error: no such savepoint: nope
+
+BEGIN;
+----
+ok
+
+BEGIN;
+----
+error: cannot start a transaction within a transaction
+
+INSERT INTO sv VALUES (8);
+----
+changes 1
+
+ROLLBACK;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+7
+
+COMMIT;
+----
+error: cannot commit - no transaction is active
+
+ROLLBACK;
+----
+error: cannot rollback - no transaction is active
+
+BEGIN IMMEDIATE;
+----
+ok
+
+INSERT INTO sv VALUES (9);
+----
+changes 1
+
+END;
+----
+ok
+
+BEGIN EXCLUSIVE TRANSACTION;
+----
+ok
+
+DELETE FROM sv WHERE n = 9;
+----
+changes 1
+
+COMMIT TRANSACTION;
+----
+ok
+
+BEGIN DEFERRED;
+----
+ok
+
+ROLLBACK TRANSACTION;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+7
+
+SAVEPOINT s1;
+----
+ok
+
+SAVEPOINT s1;
+----
+ok
+
+INSERT INTO sv VALUES (10);
+----
+changes 1
+
+RELEASE s1;
+----
+ok
+
+INSERT INTO sv VALUES (11);
+----
+changes 1
+
+ROLLBACK TO s1;
+----
+ok
+
+RELEASE s1;
+----
+ok
+
+SELECT n FROM sv ORDER BY n;
+----
+1
+7
+
+## a statement that fails takes back only itself
+CREATE TABLE once (k INTEGER PRIMARY KEY);
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO once VALUES (1);
+----
+changes 1
+
+INSERT INTO once VALUES (2), (1), (3);
+----
+error: UNIQUE constraint failed: once.k
+
+INSERT INTO once VALUES (4);
+----
+changes 1
+
+COMMIT;
+----
+ok
+
+SELECT k FROM once ORDER BY k;
+----
+1
+4
+
+INSERT INTO once VALUES (5), (6), (5);
+----
+error: UNIQUE constraint failed: once.k
+
+SELECT k FROM once ORDER BY k;
+----
+1
+4
+
+UPDATE once SET k = k + 1;
+----
+changes 2
+
+SELECT k FROM once ORDER BY k;
+----
+2
+5
+
+BEGIN;
+----
+ok
+
+INSERT INTO once VALUES (10);
+----
+changes 1
+
+SAVEPOINT x;
+----
+ok
+
+INSERT INTO once VALUES (11);
+----
+changes 1
+
+INSERT INTO once VALUES (11);
+----
+error: UNIQUE constraint failed: once.k
+
+ROLLBACK TO x;
+----
+ok
+
+COMMIT;
+----
+ok
+
+SELECT k FROM once ORDER BY k;
+----
+2
+5
+10
+
+## foreign keys and savepoints
+CREATE TABLE fp (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE fc (pid INTEGER REFERENCES fp (id) DEFERRABLE INITIALLY DEFERRED);
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO fc VALUES (1);
+----
+changes 1
+
+SAVEPOINT s;
+----
+ok
+
+INSERT INTO fp VALUES (1);
+----
+changes 1
+
+ROLLBACK TO s;
+----
+ok
+
+COMMIT;
+----
+error: FOREIGN KEY constraint failed
+
+ROLLBACK;
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO fc VALUES (1);
+----
+changes 1
+
+SAVEPOINT s;
+----
+ok
+
+INSERT INTO fp VALUES (1);
+----
+changes 1
+
+RELEASE s;
+----
+ok
+
+COMMIT;
+----
+ok
+
+SELECT pid FROM fc;
+----
+1
+
+## foreign_key_list and foreign_key_check
+PRAGMA foreign_key_list(book);
+----
+0 0 "author" "author_id" "id" "CASCADE" "CASCADE" "NONE"
+
+PRAGMA foreign_key_list(cc);
+----
+0 0 "pc" "a" "a" "CASCADE" "SET NULL" "NONE"
+0 1 "pc" "b" "b" "CASCADE" "SET NULL" "NONE"
+
+PRAGMA foreign_key_list(player);
+----
+
+PRAGMA foreign_key_list(p);
+----
+
+SELECT "table", "from", "to", on_update, on_delete FROM pragma_foreign_key_list('cu');
+----
+"pu" "code" "code" "CASCADE" "NO ACTION"
+
+PRAGMA foreign_keys = OFF;
+----
+ok
+
+CREATE TABLE kp (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE kc (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES kp (id), other INTEGER REFERENCES kc (id));
+----
+ok
+
+INSERT INTO kp VALUES (1);
+----
+changes 1
+
+INSERT INTO kc VALUES (1, 1, NULL), (2, 5, 1), (3, 1, 9), (4, 6, 7);
+----
+changes 4
+
+PRAGMA foreign_key_check(kc);
+----
+"kc" 2 "kp" 1
+"kc" 3 "kc" 0
+"kc" 4 "kc" 0
+"kc" 4 "kp" 1
+
+PRAGMA foreign_key_check;
+----
+"kc" 2 "kp" 1
+"kc" 3 "kc" 0
+"kc" 4 "kc" 0
+"kc" 4 "kp" 1
+
+SELECT "table", rowid, parent, fkid FROM pragma_foreign_key_check('kc') ORDER BY rowid, fkid;
+----
+"kc" 2 "kp" 1
+"kc" 3 "kc" 0
+"kc" 4 "kc" 0
+"kc" 4 "kp" 1
+
+DELETE FROM kp;
+----
+changes 1
+
+PRAGMA foreign_keys = ON;
+----
+ok
+
+DELETE FROM kc;
+----
+changes 4
+
+INSERT INTO kp VALUES (1);
+----
+changes 1
+
+## a reference to a table or column that is not there
+CREATE TABLE orphan (pid INTEGER REFERENCES ghost (id));
+----
+ok
+
+INSERT INTO orphan VALUES (1);
+----
+error: no such table: main.ghost
+
+INSERT INTO orphan VALUES (NULL);
+----
+error: no such table: main.ghost
+
+PRAGMA foreign_keys = OFF;
+----
+ok
+
+INSERT INTO orphan VALUES (NULL), (5);
+----
+changes 2
+
+PRAGMA foreign_keys = ON;
+----
+ok
+
+SELECT rowid, pid FROM orphan WHERE pid IS NULL;
+----
+1 NULL
+
+UPDATE orphan SET pid = NULL;
+----
+error: no such table: main.ghost
+
+DELETE FROM orphan WHERE 0;
+----
+error: no such table: main.ghost
+
+PRAGMA foreign_key_check(orphan);
+----
+"orphan" 2 "ghost" 0
+
+CREATE TABLE ghostly (id INTEGER PRIMARY KEY, other INTEGER, pid INTEGER REFERENCES ghost (id));
+----
+ok
+
+INSERT INTO ghostly (id) VALUES (1);
+----
+error: no such table: main.ghost
+
+PRAGMA foreign_keys = OFF;
+----
+ok
+
+INSERT INTO ghostly (id) VALUES (1);
+----
+changes 1
+
+PRAGMA foreign_keys = ON;
+----
+ok
+
+UPDATE ghostly SET other = 2;
+----
+changes 1
+
+UPDATE ghostly SET pid = 3;
+----
+error: no such table: main.ghost
+
+DROP TABLE ghostly;
+----
+ok
+
+CREATE TABLE badcol (pid INTEGER REFERENCES kp (nope));
+----
+ok
+
+INSERT INTO badcol VALUES (1);
+----
+error: foreign key mismatch - "badcol" referencing "kp"
+
+DELETE FROM kp WHERE 0;
+----
+error: foreign key mismatch - "badcol" referencing "kp"
+
+UPDATE kp SET id = id + 10;
+----
+error: foreign key mismatch - "badcol" referencing "kp"
+
+UPDATE kp SET id = id - 10;
+----
+error: foreign key mismatch - "badcol" referencing "kp"
+
+CREATE TABLE nokey (a INTEGER);
+----
+ok
+
+CREATE TABLE refnokey (x INTEGER REFERENCES nokey (a));
+----
+ok
+
+INSERT INTO refnokey VALUES (1);
+----
+error: foreign key mismatch - "refnokey" referencing "nokey"
+
+INSERT INTO refnokey VALUES (NULL);
+----
+error: foreign key mismatch - "refnokey" referencing "nokey"
+
+DELETE FROM refnokey;
+----
+error: foreign key mismatch - "refnokey" referencing "nokey"
+
+INSERT INTO nokey VALUES (1);
+----
+changes 1
+
+DELETE FROM nokey WHERE 0;
+----
+error: foreign key mismatch - "refnokey" referencing "nokey"
+
+UPDATE nokey SET a = 2;
+----
+error: foreign key mismatch - "refnokey" referencing "nokey"
+
+DROP TABLE kp;
+----
+ok
+
+## a RAISE(FAIL) in what a CASCADE sets off keeps what was done before it
+CREATE TABLE rfp (id INTEGER PRIMARY KEY, v TEXT);
+----
+ok
+
+CREATE TABLE rfc (pid INTEGER REFERENCES rfp ON DELETE CASCADE, w INTEGER);
+----
+ok
+
+CREATE TABLE rflog (what TEXT);
+----
+ok
+
+INSERT INTO rfp VALUES (1, 'a'), (2, 'b');
+----
+changes 2
+
+INSERT INTO rfc VALUES (1, 1), (2, 9);
+----
+changes 2
+
+CREATE TRIGGER fc_ad AFTER DELETE ON rfc BEGIN INSERT INTO rflog VALUES ('gone ' || OLD.w); SELECT RAISE(FAIL, 'stop') WHERE OLD.w > 5; END;
+----
+ok
+
+DELETE FROM rfp WHERE id = 2;
+----
+error: stop
+
+SELECT id FROM rfp ORDER BY id;
+----
+1
+
+SELECT pid, w FROM rfc ORDER BY pid;
+----
+1 1
+
+SELECT what FROM rflog;
+----
+"gone 9"
+
+CREATE TABLE rfr (k INTEGER PRIMARY KEY, u INTEGER UNIQUE, pid INTEGER REFERENCES rfgone);
+----
+ok
+
+UPDATE OR REPLACE rfr SET u = 1 WHERE 0;
+----
+error: no such table: main.rfgone
+
+UPDATE rfr SET u = 1 WHERE 0;
+----
+changes 0
+
+INSERT OR REPLACE INTO rfr (k, u) VALUES (1, 1);
+----
+error: no such table: main.rfgone
+
+DROP TABLE rfr;
+----
+ok
+
+DROP TABLE rfc;
+----
+ok
+
+DROP TABLE rfp;
+----
+ok
+
+DROP TABLE rflog;
+----
+ok
+
+## dropping a table prepares what its rows' going asks of the rows that refer to them
+PRAGMA foreign_keys = ON;
+----
+ok
+
+CREATE TABLE gp1 (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE gc1 (pid INTEGER REFERENCES gp1 ON DELETE CASCADE, g INTEGER REFERENCES ggone);
+----
+ok
+
+DROP TABLE gp1;
+----
+error: no such table: main.ggone
+
+DELETE FROM gp1;
+----
+error: no such table: main.ggone
+
+CREATE TABLE gp2 (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE gc2 (pid INTEGER REFERENCES gp2 ON DELETE SET NULL, g INTEGER REFERENCES ggone);
+----
+ok
+
+DROP TABLE gp2;
+----
+ok
+
+CREATE TABLE gp3 (id INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE gc3 (pid INTEGER REFERENCES gp3, g INTEGER REFERENCES ggone);
+----
+ok
+
+DROP TABLE gp3;
+----
+ok
+
+CREATE TABLE ggone (id INTEGER PRIMARY KEY);
+----
+ok
+
+DROP TABLE gp1;
+----
+ok
+
+DROP TABLE gc1;
+----
+ok
+
+DROP TABLE gc2;
+----
+ok
+
+DROP TABLE gc3;
+----
+ok
+
+DROP TABLE ggone;
+----
+ok

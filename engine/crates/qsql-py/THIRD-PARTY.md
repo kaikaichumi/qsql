@@ -1,8 +1,9 @@
 # Third-party software
 
-The Qsql wheel and `qsql-server` are built from the Qsql sources and the Rust crates below
-(every target platform together; a given platform uses a part of them). This file is made by
-`engine/tools/third_party.py` from `cargo tree` and from the license files each crate ships.
+The Qsql wheel, `qsql-server`, the C library and the Node.js addon are built from the Qsql
+sources and the Rust crates below (all of them on every platform together; each uses a part).
+This file is made by `engine/tools/third_party.py` from `cargo tree` and from the license
+files each crate ships.
 
 The text analysis data in `engine/crates/qsql-core/data/opencc` comes from OpenCC
 (https://github.com/BYVoid/OpenCC, Apache-2.0); its license is beside it.
@@ -18,18 +19,22 @@ The text analysis data in `engine/crates/qsql-core/data/opencc` comes from OpenC
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cobs | 0.3.0 | MIT OR Apache-2.0 |
 | combine | 4.6.9 | MIT |
-| core-foundation | 0.10.1 | MIT OR Apache-2.0 (*) |
+| core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.4 | MIT OR Apache-2.0 |
 | critical-section | 1.2.0 | MIT OR Apache-2.0 |
+| equivalent | 1.0.2 | Apache-2.0 OR MIT |
 | fearless_simd | 1.2.0 | Apache-2.0 OR MIT |
 | fearless_simd_macros | 0.1.0 | Apache-2.0 OR MIT |
+| foldhash | 0.2.0 | Zlib |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | hash32 | 0.2.1 | MIT OR Apache-2.0 |
+| hashbrown | 0.16.1 | MIT OR Apache-2.0 |
 | heapless | 0.7.17 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
 | http | 1.5.0 | MIT OR Apache-2.0 |
 | httparse | 1.10.1 | MIT OR Apache-2.0 |
+| indexmap | 2.13.0 | Apache-2.0 OR MIT |
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
 | jni | 0.22.4 | MIT OR Apache-2.0 |
 | jni-macros | 0.22.4 | MIT OR Apache-2.0 |
@@ -45,36 +50,36 @@ The text analysis data in `engine/crates/qsql-core/data/opencc` comes from OpenC
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT |
 | postcard | 1.1.3 | MIT OR Apache-2.0 |
-| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 (*) |
+| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | pyo3 | 0.30.1 | MIT OR Apache-2.0 |
 | pyo3-ffi | 0.30.1 | MIT OR Apache-2.0 |
 | pyo3-macros | 0.30.1 | MIT OR Apache-2.0 |
 | pyo3-macros-backend | 0.30.1 | MIT OR Apache-2.0 |
-| quote | 1.0.47 | MIT OR Apache-2.0 (*) |
-| ring | 0.17.14 | Apache-2.0 AND ISC (*) |
+| quote | 1.0.47 | MIT OR Apache-2.0 |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
 | roaring | 0.12.0 | MIT OR Apache-2.0 |
-| rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT (*) |
+| rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT |
 | rustls-native-certs | 0.8.5 | Apache-2.0 OR ISC OR MIT |
-| rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 (*) |
+| rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 |
 | rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 |
 | rustls-platform-verifier-android | 0.2.0 | MIT OR Apache-2.0 |
-| rustls-webpki | 0.103.17 | ISC (*) |
+| rustls-webpki | 0.103.17 | ISC |
 | schannel | 0.1.30 | MIT |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 |
-| security-framework | 3.7.0 | MIT OR Apache-2.0 (*) |
-| security-framework-sys | 2.17.0 | MIT OR Apache-2.0 (*) |
-| serde | 1.0.229 | MIT OR Apache-2.0 (*) |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 (*) |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 (*) |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 (*) |
-| simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT (*) |
+| security-framework | 3.7.0 | MIT OR Apache-2.0 |
+| security-framework-sys | 2.17.0 | MIT OR Apache-2.0 |
+| serde | 1.0.229 | MIT OR Apache-2.0 |
+| serde_core | 1.0.229 | MIT OR Apache-2.0 |
+| serde_derive | 1.0.229 | MIT OR Apache-2.0 |
+| serde_json | 1.0.154 | MIT OR Apache-2.0 |
+| simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | spin | 0.9.9 | MIT |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | subtle | 2.6.1 | BSD-3-Clause |
-| syn | 2.0.119 | MIT OR Apache-2.0 (*) |
-| syn | 3.0.9 | MIT OR Apache-2.0 (*) |
-| thiserror | 2.0.21 | MIT OR Apache-2.0 (*) |
+| syn | 2.0.119 | MIT OR Apache-2.0 |
+| syn | 3.0.9 | MIT OR Apache-2.0 |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 |
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
@@ -88,7 +93,7 @@ The text analysis data in `engine/crates/qsql-core/data/opencc` comes from OpenC
 | webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.52.0 | MIT OR Apache-2.0 |
-| windows-sys | 0.61.2 | MIT OR Apache-2.0 (*) |
+| windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 |
 | windows_aarch64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
 | windows_aarch64_msvc | 0.52.6 | MIT OR Apache-2.0 |
@@ -105,9 +110,9 @@ The text analysis data in `engine/crates/qsql-core/data/opencc` comes from OpenC
 
 Each text is followed by the crates that ship it.
 
-### atomic-polyfill 1.0.3 (LICENSE-APACHE) and 26 more
+### atomic-polyfill 1.0.3 (LICENSE-APACHE) and 29 more
 
-Shipped by: atomic-polyfill 1.0.3 (LICENSE-APACHE), base64 0.23.1 (LICENSE-APACHE), bitflags 2.13.2 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), core-foundation 0.10.1 (LICENSE-APACHE), core-foundation-sys 0.8.7 (LICENSE-APACHE), critical-section 1.2.0 (LICENSE-APACHE), hash32 0.2.1 (LICENSE-APACHE), heapless 0.7.17 (LICENSE-APACHE), heck 0.5.0 (LICENSE-APACHE), httparse 1.10.1 (LICENSE-APACHE), lock_api 0.4.14 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), once_cell 1.21.4 (LICENSE-APACHE), openssl-probe 0.2.2 (LICENSE-APACHE), percent-encoding 2.3.2 (LICENSE-APACHE), postcard 1.1.3 (LICENSE-APACHE), roaring 0.12.0 (LICENSE-APACHE), rustls 0.23.46 (LICENSE-APACHE), rustls-native-certs 0.8.5 (LICENSE-APACHE), scopeguard 1.2.0 (LICENSE-APACHE), security-framework 3.7.0 (LICENSE-APACHE), security-framework-sys 2.17.0 (LICENSE-APACHE), simd_cesu8 1.2.0 (LICENSE-APACHE), stable_deref_trait 1.2.1 (LICENSE-APACHE), unicode-normalization 0.1.26 (LICENSE-APACHE), wasi 0.11.1+wasi-snapshot-preview1 (LICENSE-APACHE).
+Shipped by: atomic-polyfill 1.0.3 (LICENSE-APACHE), base64 0.23.1 (LICENSE-APACHE), bitflags 2.13.2 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), core-foundation 0.10.1 (LICENSE-APACHE), core-foundation-sys 0.8.7 (LICENSE-APACHE), critical-section 1.2.0 (LICENSE-APACHE), equivalent 1.0.2 (LICENSE-APACHE), hash32 0.2.1 (LICENSE-APACHE), hashbrown 0.16.1 (LICENSE-APACHE), heapless 0.7.17 (LICENSE-APACHE), heck 0.5.0 (LICENSE-APACHE), httparse 1.10.1 (LICENSE-APACHE), indexmap 2.13.0 (LICENSE-APACHE), lock_api 0.4.14 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), once_cell 1.21.4 (LICENSE-APACHE), openssl-probe 0.2.2 (LICENSE-APACHE), percent-encoding 2.3.2 (LICENSE-APACHE), postcard 1.1.3 (LICENSE-APACHE), roaring 0.12.0 (LICENSE-APACHE), rustls 0.23.46 (LICENSE-APACHE), rustls-native-certs 0.8.5 (LICENSE-APACHE), scopeguard 1.2.0 (LICENSE-APACHE), security-framework 3.7.0 (LICENSE-APACHE), security-framework-sys 2.17.0 (LICENSE-APACHE), simd_cesu8 1.2.0 (LICENSE-APACHE), stable_deref_trait 1.2.1 (LICENSE-APACHE), unicode-normalization 0.1.26 (LICENSE-APACHE), wasi 0.11.1+wasi-snapshot-preview1 (LICENSE-APACHE).
 
 ~~~~text
                               Apache License
@@ -2260,6 +2265,36 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ~~~~
 
+### equivalent 1.0.2 (LICENSE-MIT)
+
+~~~~text
+Copyright (c) 2016--2023
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+~~~~
+
 ### fearless_simd 1.2.0 (LICENSE-MIT)
 
 ~~~~text
@@ -2318,6 +2353,30 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+~~~~
+
+### foldhash 0.2.0 (LICENSE)
+
+~~~~text
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
 ~~~~
 
 ### getrandom 0.2.17 (LICENSE-APACHE)
@@ -2561,6 +2620,36 @@ DEALINGS IN THE SOFTWARE.
 
 ~~~~text
 Copyright (c) 2018 Jorge Aparicio
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+~~~~
+
+### hashbrown 0.16.1 (LICENSE-MIT)
+
+~~~~text
+Copyright (c) 2016 Amanieu d'Antras
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2875,6 +2964,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+~~~~
+
+### indexmap 2.13.0 (LICENSE-MIT)
+
+~~~~text
+Copyright (c) 2016--2017
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ~~~~
 
 ### jni-sys 0.4.1 (LICENSE-MIT)

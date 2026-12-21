@@ -1,0 +1,353 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# JSON: the functions, -> and ->>, paths, the aggregates, json_each and json_tree.
+
+## json and json_valid
+SELECT json('{"a":1}'), json(' { "a" : [1, 2] } '), json('[]'), json('"x"'), json('3'), json('null'), json(NULL);
+----
+"{\"a\":1}" "{\"a\":[1,2]}" "[]" "\"x\"" "3" "null" NULL
+
+SELECT json('[1,2'), json('nope');
+----
+error: malformed JSON
+
+SELECT json_valid('{"a":1}'), json_valid('[1,2'), json_valid('3'), json_valid(''), json_valid(NULL), json_valid('{"a":tru}');
+----
+1 0 1 0 NULL 0
+
+SELECT json_valid('{a:1}'), json_valid('[1,]'), json_valid('''x'''), json_valid('{"a":1}', 1);
+----
+0 0 0 1
+
+SELECT json_quote('abc'), json_quote(1), json_quote(1.5), json_quote(NULL), json_quote('a"b\c'), json_quote(json('[1]'));
+----
+"\"abc\"" "1" "1.5" "null" "\"a\\\"b\\\\c\"" "[1]"
+
+SELECT json('{"a":true,"b":false,"c":null,"d":[],"e":{}}'), json('{"x":"中文"}'), json('["a\nb"]');
+----
+"{\"a\":true,\"b\":false,\"c\":null,\"d\":[],\"e\":{}}" "{\"x\":\"中文\"}" "[\"a\\nb\"]"
+
+## json_type and json_array_length
+SELECT json_type('{"a":1}'), json_type('[1]'), json_type('1'), json_type('1.5'), json_type('"s"'), json_type('true'), json_type('false'), json_type('null');
+----
+"object" "array" "integer" "real" "text" "true" "false" "null"
+
+SELECT json_type('{"a":1,"b":[1,2],"c":{"d":null}}', '$.a'), json_type('{"a":1,"b":[1,2]}', '$.b'), json_type('{"c":{"d":null}}', '$.c.d'), json_type('{"a":1}', '$.z');
+----
+"integer" "array" "null" NULL
+
+SELECT json_array_length('[1,2,3]'), json_array_length('[]'), json_array_length('{"a":1}'), json_array_length('{"a":[1,2]}', '$.a'), json_array_length('[1,[2,3]]', '$[1]'), json_array_length('[1]', '$.x');
+----
+3 0 0 2 2 NULL
+
+## json_extract and paths
+SELECT json_extract('{"a":1,"b":"x","c":1.5,"d":null,"e":true}', '$.a'), json_extract('{"b":"x"}', '$.b'), json_extract('{"c":1.5}', '$.c'), json_extract('{"d":null}', '$.d'), json_extract('{"e":true}', '$.e');
+----
+1 "x" 1.5 NULL 1
+
+SELECT typeof(json_extract('{"a":1}', '$.a')), typeof(json_extract('{"a":1.5}', '$.a')), typeof(json_extract('{"a":"x"}', '$.a')), typeof(json_extract('{"a":true}', '$.a')), typeof(json_extract('{"a":[1]}', '$.a'));
+----
+"integer" "real" "text" "integer" "text"
+---- qsql meant: Qsql has a BOOLEAN type, which JSON's true and false are (their values are 1 and 0 as in SQLite)
+"integer" "real" "text" "boolean" "text"
+
+SELECT json_extract('{"a":[1,2,{"b":3}]}', '$.a[2].b'), json_extract('[10,20,30]', '$[1]'), json_extract('[10,20,30]', '$[#-1]'), json_extract('[10,20,30]', '$[#-3]'), json_extract('[10,20,30]', '$[5]');
+----
+3 20 30 10 NULL
+
+SELECT json_extract('{"a":{"b":{"c":"deep"}}}', '$.a.b.c'), json_extract('{"a":[]}', '$.a'), json_extract('{"a":{}}', '$.a'), json_extract('{"x y":1}', '$."x y"'), json_extract('{"z.w":2}', '$."z.w"');
+----
+"deep" "[]" "{}" 1 2
+
+SELECT json_extract('{"a":1,"b":2}', '$.a', '$.b'), json_extract('[1,2]', '$[0]', '$[9]'), json_extract('{"a":1}', '$'), json_extract('3', '$');
+----
+"[1,2]" "[1,null]" "{\"a\":1}" 3
+
+SELECT json_extract('{"a":1}', 'a');
+----
+error: bad JSON path: 'a'
+
+SELECT json_extract(NULL, '$.a'), json_extract('{"a":1}', NULL);
+----
+NULL NULL
+
+SELECT json_extract('{"a":"中文","b":"x\ty"}', '$.a'), json_extract('{"b":"x\ty"}', '$.b'), json_extract('{"a":-0.0}', '$.a'), json_extract('{"a":1e2}', '$.a');
+----
+"中文" "x\ty" -0.0 100.0
+
+## -> and ->>
+SELECT '{"a":{"b":[1,2]}}' -> '$.a.b', '{"a":{"b":"x"}}' ->> '$.a.b', '{"a":{"b":"x"}}' -> '$.a.b', '[1,2,3]' -> 1, '[1,2,3]' ->> 1;
+----
+"[1,2]" "x" "\"x\"" "2" 2
+
+SELECT '{"a":1}' -> 'a', '{"a":1}' ->> 'a', '{"a":"x"}' -> 'a', '{"a":"x"}' ->> 'a', '{"a":null}' -> 'a', '{"a":null}' ->> 'a';
+----
+"1" 1 "\"x\"" "x" "null" NULL
+
+SELECT '[1,2,3]' -> -1, '[1,2,3]' ->> '$[#-1]', '{"a":[{"b":1}]}' -> 'a' -> 0 ->> 'b', '{"a":1}' -> '$.z', '{"a":1}' ->> 'z';
+----
+"3" 3 1 NULL NULL
+
+SELECT typeof('{"a":1}' -> 'a'), typeof('{"a":1}' ->> 'a'), typeof('{"a":1.5}' ->> 'a'), typeof('{"a":true}' ->> 'a'), typeof('{"a":"s"}' -> 'a');
+----
+"text" "integer" "real" "integer" "text"
+---- qsql meant: Qsql has a BOOLEAN type, which JSON's true and false are (their values are 1 and 0 as in SQLite)
+"text" "integer" "real" "boolean" "text"
+
+SELECT '{"a":{"b":1}}' -> 'a' ->> 'b', ('{"a":{"b":1}}' -> 'a') ->> 'b', '{"a":2}' ->> 'a' + 1, '{"a":"x"}' ->> 'a' || 'y';
+----
+1 1 3 "xy"
+
+SELECT NULL -> 'a', '{"a":1}' -> NULL, '[0]' -> 0;
+----
+NULL NULL "0"
+
+## building JSON
+SELECT json_array(1, 'x', NULL, 1.5), json_array(), json_array(json('[1]'), '[1]'), json_array(json_object('a', 1));
+----
+"[1,\"x\",null,1.5]" "[]" "[[1],\"[1]\"]" "[{\"a\":1}]"
+
+SELECT json_object('a', 1, 'b', 'x'), json_object(), json_object('a', NULL), json_object('a', json('{"b":2}')), json_object('a', '{"b":2}');
+----
+"{\"a\":1,\"b\":\"x\"}" "{}" "{\"a\":null}" "{\"a\":{\"b\":2}}" "{\"a\":\"{\\\"b\\\":2}\"}"
+
+SELECT json_object('a', 1, 'a', 2);
+----
+"{\"a\":1,\"a\":2}"
+---- qsql meant: an object built with a name twice keeps the last value; SQLite writes both
+"{\"a\":2}"
+
+SELECT json_object(1, 2);
+----
+error: json_object() labels must be TEXT
+
+SELECT json_array(1 = 1, 0.5, -3, 'a''b'), json_object('k', json_array(1, 2));
+----
+"[1,0.5,-3,\"a'b\"]" "{\"k\":[1,2]}"
+
+## changing JSON
+SELECT json_set('{"a":1}', '$.b', 2), json_set('{"a":1}', '$.a', 3), json_set('{"a":1}', '$.c.d', 4), json_set('[1,2]', '$[2]', 3), json_set('[1,2]', '$[5]', 3);
+----
+"{\"a\":1,\"b\":2}" "{\"a\":3}" "{\"a\":1,\"c\":{\"d\":4}}" "[1,2,3]" "[1,2]"
+
+SELECT json_insert('{"a":1}', '$.a', 9), json_insert('{"a":1}', '$.b', 9), json_insert('[1,2]', '$[#]', 3), json_replace('{"a":1}', '$.a', 9), json_replace('{"a":1}', '$.b', 9);
+----
+"{\"a\":1}" "{\"a\":1,\"b\":9}" "[1,2,3]" "{\"a\":9}" "{\"a\":1}"
+
+SELECT json_set('{"a":1}', '$.a', json('[1,2]')), json_set('{"a":1}', '$.a', '[1,2]'), json_set('{"a":1}', '$.b', NULL), json_set('{}', '$.a', 1, '$.b', 2);
+----
+"{\"a\":[1,2]}" "{\"a\":\"[1,2]\"}" "{\"a\":1,\"b\":null}" "{\"a\":1,\"b\":2}"
+
+SELECT json_remove('{"a":1,"b":2}', '$.a'), json_remove('[1,2,3]', '$[1]'), json_remove('[1,2,3]', '$[#-1]'), json_remove('{"a":1}', '$.z'), json_remove('{"a":1,"b":2}', '$.a', '$.b'), json_remove('[1]', '$');
+----
+"{\"b\":2}" "[1,3]" "[1,2]" "{\"a\":1}" "{}" NULL
+
+SELECT json_patch('{"a":1,"b":2}', '{"b":3,"c":4}'), json_patch('{"a":1}', '{"a":null}'), json_patch('{"a":{"b":1}}', '{"a":{"c":2}}'), json_patch('[1]', '{"a":1}'), json_patch('{"a":1}', '[2]');
+----
+"{\"a\":1,\"b\":3,\"c\":4}" "{}" "{\"a\":{\"b\":1,\"c\":2}}" "{\"a\":1}" "[2]"
+
+SELECT json_set(NULL, '$.a', 1), json_set('{"a":1}', NULL, 1), json_insert('{"a":[1]}', '$.a[#]', 2);
+----
+NULL "{\"a\":1}" "{\"a\":[1,2]}"
+
+## json_each
+SELECT key, value, type FROM json_each('{"a":1,"b":"x","c":[1,2],"d":null}');
+----
+"a" 1 "integer"
+"b" "x" "text"
+"c" "[1,2]" "array"
+"d" NULL "null"
+
+SELECT key, value, type, atom, id IS NOT NULL, parent, fullkey, path FROM json_each('[10,"x",1.5,true]');
+----
+0 10 "integer" 10 1 NULL "$[0]" "$"
+1 "x" "text" "x" 1 NULL "$[1]" "$"
+2 1.5 "real" 1.5 1 NULL "$[2]" "$"
+3 1 "true" 1 1 NULL "$[3]" "$"
+
+SELECT value FROM json_each('[3,1,2]') ORDER BY value;
+----
+1
+2
+3
+
+SELECT key, value FROM json_each('{"a":{"b":1,"c":2}}', '$.a');
+----
+"b" 1
+"c" 2
+
+SELECT count(*) FROM json_each('[]'), json_each('{}');
+----
+0
+
+SELECT key, value FROM json_each('5');
+----
+NULL 5
+
+SELECT key, value FROM json_each(NULL);
+----
+
+SELECT sum(value) FROM json_each('[1,2,3,4]') WHERE value > 1;
+----
+9
+
+SELECT j.value, k.value FROM json_each('[1,2]') j, json_each('["a","b"]') k ORDER BY 1, 2;
+----
+1 "a"
+1 "b"
+2 "a"
+2 "b"
+
+## json_tree
+SELECT key, value, type, fullkey, path FROM json_tree('{"a":1,"b":[2,{"c":3}]}');
+----
+NULL "{\"a\":1,\"b\":[2,{\"c\":3}]}" "object" "$" "$"
+"a" 1 "integer" "$.a" "$"
+"b" "[2,{\"c\":3}]" "array" "$.b" "$"
+0 2 "integer" "$.b[0]" "$.b"
+1 "{\"c\":3}" "object" "$.b[1]" "$.b"
+"c" 3 "integer" "$.b[1].c" "$.b[1]"
+
+SELECT fullkey, atom FROM json_tree('{"a":{"b":[1,2]}}') WHERE atom IS NOT NULL;
+----
+"$.a.b[0]" 1
+"$.a.b[1]" 2
+
+SELECT key, fullkey FROM json_tree('{"a":{"b":[1,2]}}', '$.a');
+----
+"a" "$.a"
+"b" "$.a.b"
+0 "$.a.b[0]"
+1 "$.a.b[1]"
+
+SELECT count(*), max(fullkey) FROM json_tree('[[1,[2,[3]]]]');
+----
+7 "$[0][1][1][0]"
+
+## JSON in a table
+CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+----
+ok
+
+INSERT INTO docs VALUES (1, '{"name":"ada","tags":["math","code"],"age":36}'), (2, '{"name":"alan","tags":["code"],"age":41}'), (3, '{"name":"grace","tags":[],"age":null}'), (4, '[1,2,3]'), (5, NULL);
+----
+changes 5
+
+SELECT id, body ->> 'name', json_array_length(body, '$.tags') FROM docs ORDER BY id;
+----
+1 "ada" 2
+2 "alan" 1
+3 "grace" 0
+4 NULL NULL
+5 NULL NULL
+
+SELECT id, json_extract(body, '$.age') + 1 FROM docs ORDER BY id;
+----
+1 37
+2 42
+3 NULL
+4 NULL
+5 NULL
+
+SELECT docs.id, t.value FROM docs, json_each(docs.body, '$.tags') AS t ORDER BY docs.id, t.value;
+----
+1 "code"
+1 "math"
+2 "code"
+
+SELECT t.value, count(*) FROM docs, json_each(docs.body, '$.tags') t GROUP BY t.value ORDER BY t.value;
+----
+"code" 2
+"math" 1
+
+SELECT id FROM docs WHERE EXISTS (SELECT 1 FROM json_each(docs.body, '$.tags') WHERE value = 'code') ORDER BY id;
+----
+1
+2
+
+SELECT id FROM docs WHERE body ->> '$.age' > 40;
+----
+2
+
+SELECT json_group_array(id) FROM (SELECT id FROM docs ORDER BY id);
+----
+"[1,2,3,4,5]"
+
+SELECT json_group_array(body ->> 'name') FROM (SELECT body FROM docs WHERE id < 4 ORDER BY id);
+----
+"[\"ada\",\"alan\",\"grace\"]"
+
+SELECT json_group_object(body ->> 'name', body ->> 'age') FROM (SELECT body FROM docs WHERE id < 4 ORDER BY id);
+----
+"{\"ada\":36,\"alan\":41,\"grace\":null}"
+
+SELECT json_group_array(DISTINCT t.value) FROM (SELECT value FROM docs, json_each(docs.body, '$.tags') ORDER BY value) t;
+----
+"[\"code\",\"math\"]"
+
+UPDATE docs SET body = json_set(body, '$.age', 37) WHERE id = 1;
+----
+changes 1
+
+UPDATE docs SET body = json_insert(body, '$.tags[#]', 'ai') WHERE id = 2;
+----
+changes 1
+
+UPDATE docs SET body = json_remove(body, '$.tags') WHERE id = 3;
+----
+changes 1
+
+SELECT id, body FROM docs ORDER BY id;
+----
+1 "{\"name\":\"ada\",\"tags\":[\"math\",\"code\"],\"age\":37}"
+2 "{\"name\":\"alan\",\"tags\":[\"code\",\"ai\"],\"age\":41}"
+3 "{\"name\":\"grace\",\"age\":null}"
+4 "[1,2,3]"
+5 NULL
+
+SELECT id, json_valid(body), json_type(body) FROM docs ORDER BY id;
+----
+1 1 "object"
+2 1 "object"
+3 1 "object"
+4 1 "array"
+5 NULL NULL
+
+SELECT id FROM docs WHERE json_type(body, '$.tags') = 'array' ORDER BY id;
+----
+1
+2
+
+CREATE TABLE gen (j TEXT, name TEXT GENERATED ALWAYS AS (j ->> 'name'));
+----
+ok
+
+INSERT INTO gen (j) VALUES ('{"name":"x"}'), ('{"other":1}');
+----
+changes 2
+
+SELECT name FROM gen ORDER BY name;
+----
+NULL
+"x"
+
+CREATE INDEX docs_name ON docs (body ->> 'name');
+----
+ok
+
+SELECT id FROM docs WHERE body ->> 'name' = 'alan';
+----
+2
+
+## the names of json_group_object
+SELECT json_group_object(1, 2), json_group_object(1.5, 2), json_group_object(x'61', 2), json_group_object('', 2);
+----
+"{\"1\":2}" "{\"1.5\":2}" "{\"a\":2}" "{\"\":2}"
+
+SELECT json_group_object(n, n * 2) FROM (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3);
+----
+"{\"1\":2,\"2\":4,\"3\":6}"
+
+SELECT json_object(1, 2);
+----
+error: json_object() labels must be TEXT
+

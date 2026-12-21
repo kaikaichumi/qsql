@@ -1,0 +1,22 @@
+[package]
+name = "qsql-c"
+description = "The C interface of Qsql: a shared and a static library, described by include/qsql.h"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# qsql.dll / libqsql.so / libqsql.dylib, qsql.lib / libqsql.a, and an rlib for the Rust
+# crates that bind other languages through this interface (qsql-node)
+name = "qsql"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+qsql-core = { path = "../qsql-core" }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+# finds the C compiler (Visual Studio's on Windows) for the tests that compile C programs
+cc = "1.11.3"
+tempfile = "3.27.0"

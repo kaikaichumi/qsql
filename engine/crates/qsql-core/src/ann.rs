@@ -29,7 +29,7 @@ use crate::bitmap::Bitmap;
 use crate::calibration::{stops, Step, TIE_TOLERANCE};
 use crate::error::{Error, Result};
 use crate::int8::Quantized;
-use crate::paged::PagedArray;
+use crate::vectors::BySlot;
 use crate::store::{BlobRef, Checkpoint, Store};
 
 pub const MAX_PART: usize = 1024;
@@ -362,7 +362,7 @@ pub struct AnnResult {
 /// The vectors a search re-ranks with: the f32 vectors, their int8 copy and the chunk ids
 /// that break ties.
 pub struct Data<'a> {
-    pub vectors: &'a PagedArray<f32>,
+    pub vectors: &'a dyn BySlot,
     pub q8: &'a Quantized,
     pub id: &'a dyn Fn(u32) -> String,
 }
@@ -966,7 +966,7 @@ impl Ivf {
         self.slot_part[slot as usize] = NONE;
     }
 
-    fn move_member(&mut self, slot: u32, to: u32, vectors: &PagedArray<f32>) -> Result<()> {
+    fn move_member(&mut self, slot: u32, to: u32, vectors: &dyn BySlot) -> Result<()> {
         self.remove(slot);
         let v = vectors.row(slot as usize)?;
         self.insert_into(to, slot, &v);
@@ -976,7 +976,7 @@ impl Ivf {
 
     /// Split oversized partitions and merge undersized ones, at most `budget` operations;
     /// then refresh the two-level centroid index if the partition count moved enough.
-    pub fn maintain(&mut self, vectors: &PagedArray<f32>, id: &dyn Fn(u32) -> String, budget: usize) -> Result<usize> {
+    pub fn maintain(&mut self, vectors: &dyn BySlot, id: &dyn Fn(u32) -> String, budget: usize) -> Result<usize> {
         let mut done = 0;
         while done < budget {
             let size = |p: &Option<Partition>| p.as_ref().map(Partition::len);
@@ -1015,7 +1015,7 @@ impl Ivf {
         Ok((old, body))
     }
 
-    fn split(&mut self, pid: u32, vectors: &PagedArray<f32>, id: &dyn Fn(u32) -> String) -> Result<()> {
+    fn split(&mut self, pid: u32, vectors: &dyn BySlot, id: &dyn Fn(u32) -> String) -> Result<()> {
         let dim = self.dim;
         let (old, body) = self.take_part(pid)?;
         let mut members = body.members.clone();
@@ -1117,7 +1117,7 @@ impl Ivf {
         Ok(())
     }
 
-    fn merge(&mut self, pid: u32, vectors: &PagedArray<f32>) -> Result<()> {
+    fn merge(&mut self, pid: u32, vectors: &dyn BySlot) -> Result<()> {
         let (_, body) = self.take_part(pid)?;
         self.free.push(pid);
         for &m in &body.members {
@@ -1763,6 +1763,7 @@ fn code_sum(lut: &[f32], code: &[u64]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paged::PagedArray;
     use crate::store::io::SimIo;
 
     fn store() -> Arc<Store> {

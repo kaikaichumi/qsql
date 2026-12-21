@@ -54,7 +54,13 @@ struct Model {
 }
 
 const KV_RI: &str = "CREATE RETRIEVAL INDEX kv_ri ON kv (body) CHUNK 400 OVERLAP 40 FILTER (n) TENANT cat";
-const SETUP: &str = "CREATE TABLE kv (id INTEGER PRIMARY KEY, cat TEXT, n INTEGER, u INTEGER, body TEXT); CREATE INDEX kv_cat ON kv (cat, n); CREATE UNIQUE INDEX kv_u ON kv (u);     CREATE TABLE pad (id INTEGER PRIMARY KEY, body TEXT); \
+/// The vector of a row of `pad`: six of them fill a page. One row in five has none.
+fn pad_vector(id: i64, body: &str) -> Option<Vec<f32>> {
+    let seed = body.bytes().fold(id as u64 + 7, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+    (!seed.is_multiple_of(5)).then(|| (0..600).map(|i| ((seed >> (i % 40)) % 997) as f32 * 0.002 - 1.0).collect())
+}
+
+const SETUP: &str = "CREATE TABLE kv (id INTEGER PRIMARY KEY, cat TEXT, n INTEGER, u INTEGER, body TEXT); CREATE INDEX kv_cat ON kv (cat, n); CREATE UNIQUE INDEX kv_u ON kv (u);     CREATE TABLE pad (id INTEGER PRIMARY KEY, body TEXT, v VECTOR(600)); CREATE RETRIEVAL INDEX pad_v ON pad (body) VECTOR v; \
     CREATE RETRIEVAL INDEX kv_ri ON kv (body) CHUNK 400 OVERLAP 40 FILTER (n) TENANT cat; \
     CREATE RETRIEVAL INDEX kv_vec ON kv (body) CHUNK 400 OVERLAP 40 EMBED WITH 'dst' DIMENSION 8 ASYNC";
 
@@ -257,7 +263,8 @@ fn stage(db: &Database, steps: &[Step], model: &Model) -> Result<()> {
                 db.sql("DELETE FROM kv WHERE id = $1", &[Value::Int(*id)])?;
             }
             Step::Pad(id, Some(body)) => {
-                db.sql("INSERT OR REPLACE INTO pad VALUES ($1, $2)", &[Value::Int(*id), Value::Text(body.clone())])?;
+                let v = pad_vector(*id, body).map_or(Value::Null, Value::Vector);
+                db.sql("INSERT OR REPLACE INTO pad VALUES ($1, $2, $3)", &[Value::Int(*id), Value::Text(body.clone()), v])?;
             }
             Step::Pad(id, None) => {
                 db.sql("DELETE FROM pad WHERE id = $1", &[Value::Int(*id)])?;
@@ -358,10 +365,10 @@ fn verify(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
         }
         Err(e) => out.push(format!("{ctx}: TABLE: scan failed: {e}")),
     }
-    match db.sql("SELECT id, body FROM pad ORDER BY id", &[]) {
+    match db.sql("SELECT id, body, v FROM pad ORDER BY id", &[]) {
         Ok(mut r) => {
             let got = r.pop().map(|x| x.rows).unwrap_or_default();
-            let want: Vec<Vec<Value>> = model.pad.iter().map(|(id, body)| vec![Value::Int(*id), Value::Text(body.clone())]).collect();
+            let want: Vec<Vec<Value>> = model.pad.iter().map(|(id, body)| vec![Value::Int(*id), Value::Text(body.clone()), pad_vector(*id, body).map_or(Value::Null, Value::Vector)]).collect();
             if got != want {
                 out.push(format!("{ctx}: TABLE: pad holds {} rows, the model {} (or their contents differ)", got.len(), want.len()));
             }
@@ -447,7 +454,15 @@ fn verify_retrieval(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
     let rows = |sql: &str, params: &[Value]| -> std::result::Result<Vec<Vec<Value>>, String> { Ok(db.sql(sql, params).map_err(|e| e.to_string())?.pop().map(|r| r.rows).unwrap_or_default()) };
     let docs: BTreeSet<String> = model.rows.keys().map(|id| id.to_string()).collect();
     let n_chunks: usize = model.rows.values().map(|r| split(&r.3, 400, 40).len()).sum();
-    let mut names: Vec<&str> = if model.ri_dropped { vec!["kv_vec"] } else { vec!["kv_ri", "kv_vec"] };
+    let mut names: Vec<&str> = if model.ri_dropped { vec!["kv_vec", "pad_v"] } else { vec!["kv_ri", "kv_vec", "pad_v"] };
+    // the first row of pad with a vector is the nearest to it, and its chunk is its body
+    if let Some((id, body, v)) = model.pad.iter().find_map(|(id, body)| Some((*id, body, pad_vector(*id, body)?))) {
+        match rows("SELECT id, text FROM retrieve(pad_v, vector => $1) LIMIT 1", &[Value::Vector(v)]) {
+            Ok(got) if got == [vec![Value::Int(id), Value::Text(body.clone())]] => {}
+            Ok(got) => out.push(format!("{ctx}: RETRIEVAL: pad_v gives {:?} for the vector of row {id}", got.first().and_then(|r| r.first()))),
+            Err(e) => out.push(format!("{ctx}: RETRIEVAL: pad_v: {e}")),
+        }
+    }
     names.sort_unstable();
     match rows("SELECT retrieval_indexes()", &[]) {
         Ok(got) => {
@@ -464,6 +479,7 @@ fn verify_retrieval(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
                     let vectors_ok = name != "kv_vec" || (current + pending == *chunks && *failed == 0);
                     // a generation still being filled holds some of the rows; any other, all
                     let building = matches!(r.get(12), Some(Value::Text(role)) if role == "building");
+                    let n_chunks = if name == "pad_v" { model.pad.len() } else { n_chunks };
                     let chunks_ok = if building { *chunks as usize <= n_chunks } else { *chunks as usize == n_chunks };
                     if !chunks_ok || !vectors_ok {
                         out.push(format!("{ctx}: RETRIEVAL: {name} holds {chunks} chunks ({current} current, {pending} pending, {failed} failed), the model {n_chunks}"));
@@ -473,13 +489,15 @@ fn verify_retrieval(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
         }
         Err(e) => out.push(format!("{ctx}: RETRIEVAL: listing the indexes failed: {e}")),
     }
+    let of_pad: BTreeSet<String> = model.pad.keys().map(|id| id.to_string()).collect();
     for name in &names {
+        let (docs, n_chunks) = if *name == "pad_v" { (&of_pad, of_pad.len()) } else { (&docs, n_chunks) };
         for channel in ["base", "lexical"] {
             match rows(&format!("SELECT scan('{channel}', '{name}')"), &[]) {
                 Ok(got) => {
                     let have: BTreeSet<String> = got.iter().filter_map(|r| if let Some(Value::Text(d)) = r.get(1) { Some(d.clone()) } else { None }).collect();
-                    if got.len() != n_chunks || have != docs {
-                        let (lost, stale) = (docs.difference(&have).count(), have.difference(&docs).count());
+                    if got.len() != n_chunks || have != *docs {
+                        let (lost, stale) = (docs.difference(&have).count(), have.difference(docs).count());
                         out.push(format!("{ctx}: RETRIEVAL: {name} {channel} holds {} chunks of {} rows, the model {n_chunks} of {} ({lost} rows missing: LOST_ACK, {stale} not in the table: ORPHAN)", got.len(), have.len(), docs.len()));
                     }
                 }
@@ -522,12 +540,13 @@ fn verify_retrieval(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
 fn verify_vectors(db: &Database, model: &Model, ctx: &str) -> Vec<String> {
     let mut out = Vec::new();
     let Some((_, row)) = model.rows.iter().next() else { return out };
-    let Some(chunk) = split(&row.3, 400, 40).into_iter().next() else { return out };
+    let first = |text: &str| split(text, 400, 40).first().map(|c| text[c.clone()].to_string());
+    let Some(chunk) = first(&row.3) else { return out };
     match db.sql("SELECT id, score FROM retrieve(kv_vec, vector => $1, model => 'dst') LIMIT 1", &[Value::Vector(dst_vector(&chunk))]) {
         Ok(mut r) => {
             let got = r.pop().map(|x| x.rows).unwrap_or_default();
             let ok = match got.first().map(|r| (r.first(), r.get(1))) {
-                Some((Some(Value::Int(id)), Some(Value::Float(d)))) => *d < 1e-9 && model.rows.get(id).is_some_and(|r| split(&r.3, 400, 40).first() == Some(&chunk)),
+                Some((Some(Value::Int(id)), Some(Value::Float(d)))) => *d < 1e-9 && model.rows.get(id).is_some_and(|r| first(&r.3).as_ref() == Some(&chunk)),
                 _ => false,
             };
             if !ok {

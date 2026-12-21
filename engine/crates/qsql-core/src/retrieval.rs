@@ -7,6 +7,7 @@
 //! row commits and is logged with it, so a search never sees a row without its chunks or
 //! chunks of a row that is gone, and a replay of the log or a replica needs no model.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -357,7 +358,9 @@ pub struct RowDoc {
     pub tenant: String,
     pub acl: Vec<String>,
     pub attrs: Vec<AttrValue>,
-    pub chunks: Vec<String>,
+    /// The text columns joined, and the chunks as places in it.
+    pub text: String,
+    pub chunks: Vec<Range<usize>>,
     /// The row's own vector, for an index that reads a VECTOR column.
     pub vector: Option<Vec<f32>>,
 }
@@ -378,13 +381,13 @@ fn groups(def: &RetrievalDef, table: &TableDef, v: &Value) -> Result<Vec<String>
     Ok(out)
 }
 
-/// The document a row is, for one retrieval index. `row` holds every column of the table.
-pub fn row_doc(def: &RetrievalDef, table: &TableDef, key: &[u8], row: &[Value]) -> Result<RowDoc> {
-    let name = doc_name(table, key)?;
-    let col = |c: u32| row.get(c as usize).unwrap_or(&Value::Null);
+/// The text an index reads of a row: its text columns, joined by a line break. The index keeps
+/// its chunks as places in it (`state::ChunkText::At`), so what this makes of a row is part
+/// of the file format.
+pub fn row_text(def: &RetrievalDef, table: &TableDef, row: &[Value]) -> Result<String> {
     let mut text = String::new();
     for &c in &def.text {
-        match col(c) {
+        match row.get(c as usize).unwrap_or(&Value::Null) {
             Value::Text(t) => {
                 if !text.is_empty() {
                     text.push('\n');
@@ -395,8 +398,16 @@ pub fn row_doc(def: &RetrievalDef, table: &TableDef, key: &[u8], row: &[Value]) 
             other => return Err(Error::Invalid(format!("retrieval index {}: column {} holds {}, not text", def.name, table.columns[c as usize].name, other.type_name()))),
         }
     }
+    Ok(text)
+}
+
+/// The document a row is, for one retrieval index. `row` holds every column of the table.
+pub fn row_doc(def: &RetrievalDef, table: &TableDef, key: &[u8], row: &[Value]) -> Result<RowDoc> {
+    let name = doc_name(table, key)?;
+    let col = |c: u32| row.get(c as usize).unwrap_or(&Value::Null);
+    let text = row_text(def, table, row)?;
     let chunks = match def.chunking {
-        crate::table::Chunking::Whole => vec![text],
+        crate::table::Chunking::Whole => std::iter::once(0..text.len()).collect(),
         crate::table::Chunking::Chars { size, overlap } => split(&text, size as usize, overlap as usize),
     };
     let tenant = match def.tenant.map(col) {
@@ -437,7 +448,7 @@ pub fn row_doc(def: &RetrievalDef, table: &TableDef, key: &[u8], row: &[Value]) 
         },
         _ => None,
     };
-    Ok(RowDoc { name, tenant, acl, attrs, chunks, vector })
+    Ok(RowDoc { name, tenant, acl, attrs, text, chunks, vector })
 }
 
 /// Characters after which a chunk may end, best first: a blank line, a line break, the end
@@ -456,8 +467,9 @@ fn break_rank(prev: char, c: char) -> u8 {
 /// Cut `text` into chunks of at most `size` characters; each chunk after the first starts
 /// with the last `overlap` characters of the one before. A chunk ends at the best break in
 /// its second half (see `break_rank`), or at `size` characters when there is none. The same
-/// text always gives the same chunks.
-pub fn split(text: &str, size: usize, overlap: usize) -> Vec<String> {
+/// text always gives the same chunks. (Places in the text, from the first byte of a chunk to
+/// the one behind its last.)
+pub fn split(text: &str, size: usize, overlap: usize) -> Vec<Range<usize>> {
     let size = size.max(1);
     let overlap = overlap.min(size / 2);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -482,7 +494,9 @@ pub fn split(text: &str, size: usize, overlap: usize) -> Vec<String> {
         }
         let piece = text[at(pos)..at(end)].trim();
         if !piece.is_empty() {
-            out.push(piece.to_string());
+            // where the blanks around it end
+            let from = piece.as_ptr() as usize - text.as_ptr() as usize;
+            out.push(from..from + piece.len());
         }
         if end >= n {
             break;
@@ -496,6 +510,10 @@ pub fn split(text: &str, size: usize, overlap: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    fn split(text: &str, size: usize, overlap: usize) -> Vec<String> {
+        super::split(text, size, overlap).into_iter().map(|c| text[c].to_string()).collect()
+    }
 
     #[test]
     fn chunks_cover_the_text_within_the_size_and_prefer_sentence_ends() {
@@ -605,8 +623,8 @@ mod tests {
     #[test]
     fn rows_are_named_by_their_key_and_found_again() {
         use crate::table::ColumnDef;
-        let col = |name: &str, ty| ColumnDef { name: name.into(), ty, not_null: false, default: None };
-        let t = |cols: Vec<ColumnDef>, pk: Vec<u32>| TableDef { id: 1, name: "t".into(), columns: cols, pk, indexes: vec![] };
+        let col = |name: &str, ty| ColumnDef { name: name.into(), ty, not_null: false, default: None, more: Default::default() };
+        let t = |cols: Vec<ColumnDef>, pk: Vec<u32>| TableDef { id: 1, name: "t".into(), columns: cols, pk, indexes: vec![], more: Default::default(), ready: Default::default() };
         let int = t(vec![col("id", Type::Int), col("x", Type::Text)], vec![0]);
         let text = t(vec![col("id", Type::Text)], vec![0]);
         let pair = t(vec![col("a", Type::Int), col("b", Type::Text)], vec![0, 1]);

@@ -1,0 +1,919 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Triggers (BEFORE, AFTER, INSTEAD OF; UPDATE OF; WHEN; RAISE; recursive) and views (plain,
+# with column names, of joins and aggregates, writable through INSTEAD OF triggers).
+
+## AFTER and BEFORE
+CREATE TABLE acct (id INTEGER PRIMARY KEY, owner TEXT, bal INTEGER DEFAULT 0);
+----
+ok
+
+CREATE TABLE audit (n INTEGER PRIMARY KEY, what TEXT, old_bal INTEGER, new_bal INTEGER);
+----
+ok
+
+CREATE TRIGGER acct_ins AFTER INSERT ON acct BEGIN INSERT INTO audit (what, new_bal) VALUES ('ins ' || NEW.owner, NEW.bal); END;
+----
+ok
+
+CREATE TRIGGER acct_upd AFTER UPDATE ON acct FOR EACH ROW BEGIN INSERT INTO audit (what, old_bal, new_bal) VALUES ('upd ' || OLD.owner, OLD.bal, NEW.bal); END;
+----
+ok
+
+CREATE TRIGGER acct_del BEFORE DELETE ON acct BEGIN INSERT INTO audit (what, old_bal) VALUES ('del ' || OLD.owner, OLD.bal); END;
+----
+ok
+
+INSERT INTO acct (owner, bal) VALUES ('ann', 10), ('ben', 20);
+----
+changes 2
+
+UPDATE acct SET bal = bal + 5;
+----
+changes 2
+
+DELETE FROM acct WHERE owner = 'ben';
+----
+changes 1
+
+SELECT n, what, old_bal, new_bal FROM audit ORDER BY n;
+----
+1 "ins ann" NULL 10
+2 "ins ben" NULL 20
+3 "upd ann" 10 15
+4 "upd ben" 20 25
+5 "del ben" 25 NULL
+
+SELECT changes();
+----
+1
+
+INSERT INTO acct (id, owner) VALUES (5, 'cy');
+----
+changes 1
+
+SELECT what, new_bal FROM audit WHERE n = (SELECT max(n) FROM audit);
+----
+"ins cy" 0
+
+SELECT last_insert_rowid();
+----
+5
+
+## UPDATE OF and WHEN
+CREATE TABLE item (id INTEGER PRIMARY KEY, name TEXT, price INTEGER, qty INTEGER);
+----
+ok
+
+CREATE TABLE hist (item INTEGER, what TEXT);
+----
+ok
+
+CREATE TRIGGER price_up AFTER UPDATE OF price ON item WHEN NEW.price > OLD.price BEGIN INSERT INTO hist VALUES (NEW.id, 'up ' || OLD.price || '->' || NEW.price); END;
+----
+ok
+
+CREATE TRIGGER price_down AFTER UPDATE OF price ON item WHEN NEW.price < OLD.price BEGIN INSERT INTO hist VALUES (NEW.id, 'down'); END;
+----
+ok
+
+CREATE TRIGGER qty_zero AFTER UPDATE OF qty, name ON item FOR EACH ROW WHEN NEW.qty = 0 BEGIN INSERT INTO hist VALUES (NEW.id, 'empty'); END;
+----
+ok
+
+INSERT INTO item VALUES (1, 'pen', 10, 5), (2, 'ink', 20, 1);
+----
+changes 2
+
+UPDATE item SET price = 12 WHERE id = 1;
+----
+changes 1
+
+UPDATE item SET price = 15 WHERE id = 2;
+----
+changes 1
+
+UPDATE item SET qty = 0;
+----
+changes 2
+
+UPDATE item SET name = 'pen2' WHERE id = 1;
+----
+changes 1
+
+UPDATE item SET price = price;
+----
+changes 2
+
+SELECT item, what FROM hist ORDER BY rowid;
+----
+1 "up 10->12"
+2 "down"
+1 "empty"
+2 "empty"
+1 "empty"
+
+## BEFORE changes what comes after
+CREATE TABLE guard (id INTEGER PRIMARY KEY, v INTEGER);
+----
+ok
+
+CREATE TABLE seen (v INTEGER);
+----
+ok
+
+CREATE TRIGGER guard_bi BEFORE INSERT ON guard BEGIN INSERT INTO seen VALUES (NEW.v); END;
+----
+ok
+
+CREATE TRIGGER guard_bu BEFORE UPDATE ON guard WHEN NEW.v < 0 BEGIN SELECT RAISE(IGNORE); END;
+----
+ok
+
+INSERT INTO guard VALUES (1, 5), (2, 6);
+----
+changes 2
+
+UPDATE guard SET v = -1 WHERE id = 1;
+----
+changes 0
+
+UPDATE guard SET v = 7 WHERE id = 2;
+----
+changes 1
+
+SELECT id, v FROM guard ORDER BY id;
+----
+1 5
+2 7
+
+SELECT v FROM seen ORDER BY v;
+----
+5
+6
+
+SELECT changes();
+----
+1
+
+## RAISE
+CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER);
+----
+ok
+
+CREATE TRIGGER no_negative BEFORE UPDATE ON stock WHEN NEW.qty < 0 BEGIN SELECT RAISE(ABORT, 'stock cannot go below zero'); END;
+----
+ok
+
+CREATE TRIGGER no_delete BEFORE DELETE ON stock WHEN OLD.qty > 0 BEGIN SELECT RAISE(FAIL, 'still in stock'); END;
+----
+ok
+
+CREATE TRIGGER ignore_big BEFORE INSERT ON stock WHEN NEW.qty > 1000 BEGIN SELECT RAISE(IGNORE); END;
+----
+ok
+
+INSERT INTO stock VALUES (1, 5), (2, 0), (3, 2000), (4, 7);
+----
+changes 3
+
+SELECT id, qty FROM stock ORDER BY id;
+----
+1 5
+2 0
+4 7
+
+UPDATE stock SET qty = qty - 6;
+----
+error: stock cannot go below zero
+
+SELECT id, qty FROM stock ORDER BY id;
+----
+1 5
+2 0
+4 7
+
+DELETE FROM stock WHERE id = 2;
+----
+changes 1
+
+DELETE FROM stock;
+----
+error: still in stock
+
+SELECT id, qty FROM stock ORDER BY id;
+----
+1 5
+4 7
+
+BEGIN;
+----
+ok
+
+INSERT INTO stock VALUES (9, 1);
+----
+changes 1
+
+UPDATE stock SET qty = -1 WHERE id = 9;
+----
+error: stock cannot go below zero
+
+COMMIT;
+----
+ok
+
+SELECT id, qty FROM stock ORDER BY id;
+----
+1 5
+4 7
+9 1
+
+CREATE TRIGGER stop_all BEFORE INSERT ON stock WHEN NEW.id = 100 BEGIN SELECT RAISE(ROLLBACK, 'rolled back'); END;
+----
+ok
+
+BEGIN;
+----
+ok
+
+INSERT INTO stock VALUES (10, 1);
+----
+changes 1
+
+INSERT INTO stock VALUES (100, 1);
+----
+error: rolled back
+
+COMMIT;
+----
+error: cannot commit - no transaction is active
+
+SELECT id FROM stock ORDER BY id;
+----
+1
+4
+9
+
+SELECT RAISE(ABORT, 'outside');
+----
+error: RAISE() may only be used within a trigger-program
+
+SELECT CASE WHEN 1 THEN RAISE(IGNORE) END;
+----
+error: RAISE() may only be used within a trigger-program
+
+## several statements, NEW and OLD everywhere
+CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT, n INTEGER);
+----
+ok
+
+CREATE TABLE totals (item TEXT PRIMARY KEY, n INTEGER);
+----
+ok
+
+CREATE TRIGGER orders_ai AFTER INSERT ON orders BEGIN
+  INSERT OR IGNORE INTO totals VALUES (NEW.item, 0);
+  UPDATE totals SET n = n + NEW.n WHERE item = NEW.item;
+END;
+----
+ok
+
+CREATE TRIGGER orders_ad AFTER DELETE ON orders BEGIN
+  UPDATE totals SET n = n - OLD.n WHERE item = OLD.item;
+  DELETE FROM totals WHERE item = OLD.item AND n = 0;
+END;
+----
+ok
+
+CREATE TRIGGER orders_au AFTER UPDATE ON orders BEGIN
+  UPDATE totals SET n = n - OLD.n WHERE item = OLD.item;
+  INSERT OR IGNORE INTO totals VALUES (NEW.item, 0);
+  UPDATE totals SET n = n + NEW.n WHERE item = NEW.item;
+END;
+----
+ok
+
+INSERT INTO orders (item, n) VALUES ('pen', 3), ('ink', 2), ('pen', 4);
+----
+changes 3
+
+SELECT item, n FROM totals ORDER BY item;
+----
+"ink" 2
+"pen" 7
+
+UPDATE orders SET item = 'ink' WHERE id = 1;
+----
+changes 1
+
+SELECT item, n FROM totals ORDER BY item;
+----
+"ink" 5
+"pen" 4
+
+DELETE FROM orders WHERE item = 'ink';
+----
+changes 2
+
+SELECT item, n FROM totals ORDER BY item;
+----
+"pen" 4
+
+INSERT INTO orders (item, n) SELECT 'cup', 1 UNION ALL SELECT 'cup', 2;
+----
+changes 2
+
+SELECT item, n FROM totals ORDER BY item;
+----
+"cup" 3
+"pen" 4
+
+## recursive triggers
+CREATE TABLE tree (id INTEGER PRIMARY KEY, parent INTEGER);
+----
+ok
+
+INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 3), (5, 1);
+----
+changes 5
+
+CREATE TRIGGER tree_del AFTER DELETE ON tree BEGIN DELETE FROM tree WHERE parent = OLD.id; END;
+----
+ok
+
+DELETE FROM tree WHERE id = 2;
+----
+changes 1
+
+SELECT id FROM tree ORDER BY id;
+----
+1
+4
+5
+
+PRAGMA recursive_triggers;
+----
+0
+
+PRAGMA recursive_triggers = ON;
+----
+ok
+
+DELETE FROM tree WHERE id = 3;
+----
+changes 0
+
+DELETE FROM tree WHERE id = 1;
+----
+changes 1
+
+SELECT id FROM tree ORDER BY id;
+----
+4
+
+INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 3);
+----
+error: UNIQUE constraint failed: tree.id
+
+DELETE FROM tree WHERE id = 1;
+----
+changes 0
+
+SELECT count(*) FROM tree;
+----
+1
+
+CREATE TABLE counter (n INTEGER);
+----
+ok
+
+INSERT INTO counter VALUES (0);
+----
+changes 1
+
+CREATE TRIGGER count_up AFTER UPDATE ON counter WHEN NEW.n < 5 BEGIN UPDATE counter SET n = n + 1; END;
+----
+ok
+
+UPDATE counter SET n = 1;
+----
+changes 1
+
+SELECT n FROM counter;
+----
+5
+
+PRAGMA recursive_triggers = OFF;
+----
+ok
+
+UPDATE counter SET n = 1;
+----
+changes 1
+
+SELECT n FROM counter;
+----
+2
+
+CREATE TABLE ping (n INTEGER);
+----
+ok
+
+CREATE TABLE pong (n INTEGER);
+----
+ok
+
+CREATE TRIGGER ping_ai AFTER INSERT ON ping WHEN NEW.n < 4 BEGIN INSERT INTO pong VALUES (NEW.n + 1); END;
+----
+ok
+
+CREATE TRIGGER pong_ai AFTER INSERT ON pong WHEN NEW.n < 4 BEGIN INSERT INTO ping VALUES (NEW.n + 1); END;
+----
+ok
+
+INSERT INTO ping VALUES (0);
+----
+changes 1
+
+SELECT 'ping', n FROM ping UNION ALL SELECT 'pong', n FROM pong ORDER BY 2;
+----
+"ping" 0
+"pong" 1
+"ping" 2
+
+## triggers and the schema
+CREATE TRIGGER acct_ins AFTER INSERT ON acct BEGIN SELECT 1; END;
+----
+error: trigger acct_ins already exists
+
+CREATE TRIGGER IF NOT EXISTS acct_ins AFTER INSERT ON acct BEGIN SELECT 1; END;
+----
+ok
+
+CREATE TRIGGER t_nope AFTER INSERT ON nope BEGIN SELECT 1; END;
+----
+error: no such table: main.nope
+
+DROP TRIGGER acct_upd;
+----
+ok
+
+DROP TRIGGER IF EXISTS acct_upd;
+----
+ok
+
+DROP TRIGGER acct_upd;
+----
+error: no such trigger: acct_upd
+
+UPDATE acct SET bal = 0;
+----
+changes 2
+
+SELECT count(*) FROM audit WHERE what LIKE 'upd%';
+----
+2
+
+SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' ORDER BY name;
+----
+"acct_del" "acct"
+"acct_ins" "acct"
+"count_up" "counter"
+"guard_bi" "guard"
+"guard_bu" "guard"
+"ignore_big" "stock"
+"no_delete" "stock"
+"no_negative" "stock"
+"orders_ad" "orders"
+"orders_ai" "orders"
+"orders_au" "orders"
+"ping_ai" "ping"
+"pong_ai" "pong"
+"price_down" "item"
+"price_up" "item"
+"qty_zero" "item"
+"stop_all" "stock"
+"tree_del" "tree"
+
+CREATE TEMP TRIGGER tmp_trig AFTER INSERT ON acct BEGIN INSERT INTO audit (what) VALUES ('temp'); END;
+----
+ok
+
+INSERT INTO acct (owner) VALUES ('dee');
+----
+changes 1
+
+SELECT what FROM audit ORDER BY n DESC LIMIT 2;
+----
+"ins dee"
+"temp"
+
+DROP TRIGGER tmp_trig;
+----
+ok
+
+DROP TABLE item;
+----
+ok
+
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'item';
+----
+0
+
+## views
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, pay INTEGER);
+----
+ok
+
+INSERT INTO emp VALUES (1, 'amy', 'hr', 300), (2, 'bob', 'hr', 250), (3, 'cat', 'it', 500), (4, 'dan', NULL, 100);
+----
+changes 4
+
+CREATE VIEW well_paid AS SELECT id, name FROM emp WHERE pay > 200;
+----
+ok
+
+SELECT * FROM well_paid ORDER BY id;
+----
+1 "amy"
+2 "bob"
+3 "cat"
+
+CREATE VIEW by_dept (d, n, total) AS SELECT dept, count(*), sum(pay) FROM emp GROUP BY dept;
+----
+ok
+
+SELECT d, n, total FROM by_dept ORDER BY d;
+----
+NULL 1 100
+"hr" 2 550
+"it" 1 500
+
+SELECT * FROM by_dept WHERE n > 1;
+----
+"hr" 2 550
+
+CREATE VIEW v_join AS SELECT w.name, b.total FROM well_paid w JOIN emp e ON e.id = w.id JOIN by_dept b ON b.d = e.dept;
+----
+ok
+
+SELECT name, total FROM v_join ORDER BY name;
+----
+"amy" 550
+"bob" 550
+"cat" 500
+
+CREATE VIEW v_union AS SELECT name FROM emp WHERE dept = 'hr' UNION SELECT 'extra';
+----
+ok
+
+SELECT name FROM v_union ORDER BY name;
+----
+"amy"
+"bob"
+"extra"
+
+CREATE TEMP VIEW v_temp AS SELECT count(*) AS c FROM emp;
+----
+ok
+
+SELECT c FROM v_temp;
+----
+4
+
+DROP VIEW v_temp;
+----
+ok
+
+CREATE VIEW well_paid AS SELECT 1;
+----
+error: view well_paid already exists
+
+CREATE VIEW IF NOT EXISTS well_paid AS SELECT 1;
+----
+ok
+
+INSERT INTO well_paid VALUES (9, 'x');
+----
+error: cannot modify well_paid because it is a view
+
+UPDATE well_paid SET name = 'x';
+----
+error: cannot modify well_paid because it is a view
+
+DELETE FROM well_paid;
+----
+error: cannot modify well_paid because it is a view
+
+DROP TABLE well_paid;
+----
+error: use DROP VIEW to delete view well_paid
+
+DROP VIEW emp;
+----
+error: use DROP TABLE to delete table emp
+
+CREATE VIEW v_bad AS SELECT nope FROM emp;
+----
+ok
+
+CREATE VIEW v_cols (a, b) AS SELECT 1;
+----
+ok
+
+UPDATE emp SET pay = 600 WHERE id = 4;
+----
+changes 1
+
+SELECT * FROM well_paid ORDER BY id;
+----
+1 "amy"
+2 "bob"
+3 "cat"
+4 "dan"
+
+CREATE VIEW v_order AS SELECT name FROM emp ORDER BY pay DESC LIMIT 2;
+----
+ok
+
+SELECT name FROM v_order;
+----
+"dan"
+"cat"
+
+SELECT count(*) FROM (SELECT * FROM v_order);
+----
+2
+
+CREATE VIEW v_window AS SELECT name, rank() OVER (ORDER BY pay DESC) AS r FROM emp;
+----
+ok
+
+SELECT name, r FROM v_window ORDER BY r, name;
+----
+"dan" 1
+"cat" 2
+"amy" 3
+"bob" 4
+
+WITH x AS (SELECT * FROM well_paid) SELECT count(*) FROM x;
+----
+4
+
+## INSTEAD OF
+CREATE TABLE ops_log (op TEXT, a TEXT, b TEXT);
+----
+ok
+
+CREATE VIEW emp_v AS SELECT id, name, dept FROM emp;
+----
+ok
+
+CREATE TRIGGER emp_v_ins INSTEAD OF INSERT ON emp_v BEGIN INSERT INTO emp (id, name, dept, pay) VALUES (NEW.id, upper(NEW.name), NEW.dept, 0); INSERT INTO ops_log VALUES ('ins', NEW.name, NULL); END;
+----
+ok
+
+CREATE TRIGGER emp_v_upd INSTEAD OF UPDATE OF name ON emp_v BEGIN UPDATE emp SET name = NEW.name WHERE id = OLD.id; INSERT INTO ops_log VALUES ('upd', OLD.name, NEW.name); END;
+----
+ok
+
+CREATE TRIGGER emp_v_del INSTEAD OF DELETE ON emp_v WHEN OLD.dept IS NULL BEGIN DELETE FROM emp WHERE id = OLD.id; INSERT INTO ops_log VALUES ('del', OLD.name, NULL); END;
+----
+ok
+
+INSERT INTO emp_v VALUES (10, 'eve', 'ops');
+----
+changes 0
+
+INSERT INTO emp_v (id, name) VALUES (11, 'fay');
+----
+changes 0
+
+UPDATE emp_v SET name = 'Amy' WHERE id = 1;
+----
+changes 0
+
+UPDATE emp_v SET dept = 'x' WHERE id = 1;
+----
+error: cannot modify emp_v because it is a view
+
+DELETE FROM emp_v WHERE id IN (4, 11);
+----
+changes 0
+
+DELETE FROM emp_v WHERE id = 2;
+----
+changes 0
+
+SELECT id, name, dept, pay FROM emp ORDER BY id;
+----
+1 "Amy" "hr" 300
+2 "bob" "hr" 250
+3 "cat" "it" 500
+10 "EVE" "ops" 0
+
+SELECT op, a, b FROM ops_log ORDER BY rowid;
+----
+"ins" "eve" NULL
+"ins" "fay" NULL
+"upd" "amy" "Amy"
+"del" "dan" NULL
+"del" "FAY" NULL
+
+INSERT INTO emp_v VALUES (12, 'gus', 'it') RETURNING id;
+----
+12
+
+CREATE TRIGGER bad_instead INSTEAD OF INSERT ON emp BEGIN SELECT 1; END;
+----
+error: cannot create INSTEAD OF trigger on table: emp
+
+CREATE TRIGGER bad_before BEFORE INSERT ON emp_v BEGIN SELECT 1; END;
+----
+error: cannot create BEFORE trigger on view: emp_v
+
+## views follow their tables
+DROP TABLE emp;
+----
+ok
+
+SELECT * FROM well_paid;
+----
+error: no such table: main.emp
+
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, pay INTEGER);
+----
+ok
+
+INSERT INTO emp VALUES (1, 'zed', 'hr', 999);
+----
+changes 1
+
+SELECT * FROM well_paid;
+----
+1 "zed"
+
+SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name;
+----
+"by_dept"
+"emp_v"
+"v_bad"
+"v_cols"
+"v_join"
+"v_order"
+"v_union"
+"v_window"
+"well_paid"
+
+DROP VIEW v_join;
+----
+ok
+
+DROP VIEW IF EXISTS v_join;
+----
+ok
+
+SELECT count(*) FROM sqlite_master WHERE type = 'view';
+----
+8
+
+## a trigger that names what is not there fails the statements that may set it off
+CREATE TABLE ba (x, y);
+----
+ok
+
+CREATE TABLE bb (x);
+----
+ok
+
+CREATE TEMP TABLE bt (x);
+----
+ok
+
+CREATE TRIGGER ba_ai AFTER INSERT ON ba WHEN 0 BEGIN DELETE FROM bb WHERE x = NEW.x; END;
+----
+ok
+
+CREATE TRIGGER ba_bu BEFORE UPDATE OF y ON ba BEGIN SELECT nosuch FROM bb; END;
+----
+ok
+
+CREATE TEMP TRIGGER bt_ai AFTER INSERT ON bt BEGIN DELETE FROM bb WHERE x = NEW.x; END;
+----
+ok
+
+DROP TABLE bb;
+----
+ok
+
+INSERT INTO ba VALUES (1, 1);
+----
+error: no such table: main.bb
+
+INSERT INTO bt VALUES (1);
+----
+error: no such table: bb
+
+UPDATE ba SET x = 2 WHERE 0;
+----
+changes 0
+
+UPDATE ba SET y = 2 WHERE 0;
+----
+error: no such table: main.bb
+
+DELETE FROM ba;
+----
+changes 0
+
+ALTER TABLE ba RENAME TO ba2;
+----
+error: error in view v_bad: no such column: nope
+
+ALTER TABLE ba RENAME COLUMN x TO z;
+----
+error: error in view v_bad: no such column: nope
+
+ALTER TABLE ba ADD COLUMN w;
+----
+ok
+
+ALTER TABLE ba DROP COLUMN w;
+----
+error: error in view v_bad: no such column: nope
+
+CREATE TRIGGER nb_ai AFTER INSERT ON nosuch BEGIN SELECT 1; END;
+----
+error: no such table: main.nosuch
+
+DROP TABLE bt;
+----
+ok
+
+DROP TABLE ba;
+----
+ok
+
+CREATE TABLE bu (k INTEGER PRIMARY KEY, v);
+----
+ok
+
+INSERT INTO bu VALUES (1, 'a'), (2, 'b');
+----
+changes 2
+
+CREATE TABLE bg (x);
+----
+ok
+
+CREATE TRIGGER bu_ad AFTER DELETE ON bu BEGIN INSERT INTO bg VALUES (OLD.v); END;
+----
+ok
+
+DROP TABLE bg;
+----
+ok
+
+REPLACE INTO bu VALUES (1, 'b');
+----
+changes 1
+
+PRAGMA recursive_triggers = ON;
+----
+ok
+
+REPLACE INTO bu VALUES (3, 'c');
+----
+error: no such table: main.bg
+
+REPLACE INTO bu VALUES (1, 'c');
+----
+error: no such table: main.bg
+
+INSERT INTO bu VALUES (1, 'd') ON CONFLICT DO NOTHING;
+----
+changes 0
+
+UPDATE OR REPLACE bu SET k = 1 WHERE k = 2;
+----
+error: no such table: main.bg
+
+UPDATE OR REPLACE bu SET v = 'e' WHERE k = 2;
+----
+changes 1
+
+UPDATE bu SET k = 1 WHERE 0;
+----
+changes 0
+
+PRAGMA recursive_triggers = OFF;
+----
+ok
+
+SELECT k, v FROM bu ORDER BY k;
+----
+1 "b"
+2 "e"
+
+DROP TABLE bu;
+----
+ok

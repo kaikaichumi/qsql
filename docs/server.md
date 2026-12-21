@@ -2,12 +2,12 @@
 
 <!-- needs: qsql-server -->
 
-`qsql-server` 把同一個引擎放在 HTTP 後面。檔案格式和嵌入式完全相同：同一個檔案可以先用 Python 直接開，之後交給 server（反過來也可以），只是不能同時。
+`qsql-server` 把同一個引擎放在 HTTP 後面。檔案格式和嵌入式完全相同：同一個檔案可以先用 Python 直接開，之後交給 server（反過來也可以），也可以同時：server 開著的檔案，同一台機器上的 Python 程式也可以開來讀寫，雙方的提交彼此都讀得到。
 
 什麼時候用它：
 
-- 多個行程或多台機器要共用一個資料庫（一個檔案同時只能被一個行程開啟）。
-- 用 Python 以外的語言存取。
+- 多台機器要共用一個資料庫（同一台機器上的多個行程可以直接開同一個檔案）。
+- 從沒有嵌入介面的語言存取。Node.js 與 C（以及能呼叫 C 函式庫的語言）可以直接嵌入，見 [Node.js 介面](node.md)與 [C 介面](c.md)。
 - 需要唯讀的副本。
 
 ## 啟動
@@ -73,10 +73,10 @@ print(call("POST", "/db/kb", {"dim": 0}))
 ```
 
 ```output
-(201, {'database': 'kb', 'format': 'qsql-e14/1', 'ok': True})
+(201, {'ok': True, 'database': 'kb', 'format': 'qsql-e14/1'})
 ```
 
-執行 SQL。`sql` 可以有多個敘述，`params` 是參數的清單；回應的 `results` 每個敘述一項：
+執行 SQL。`sql` 可以有多個敘述。`params` 是參數：寫成 `?` 或 `$1` 時是陣列；寫成 `:名稱`、`@名稱`、`$名稱` 時是物件，鍵是名稱本身（不含 `:`）。回應的 `results` 每個敘述一項：
 
 ```python
 status, answer = call("POST", "/db/kb/sql", {"sql": """
@@ -96,6 +96,18 @@ print(status, answer["results"][0]["rows"], answer["results"][0]["eligible"])
 ```output
 200 [['ok'], ['ok'], ['rows_affected']]
 200 [[1, '颱風來襲時停班停課的標準']] 1
+```
+
+```python
+status, answer = call("POST", "/db/kb/sql", {
+    "sql": "SELECT id FROM notes WHERE dept = :dept OR body LIKE :word ORDER BY id",
+    "params": {"dept": "財務", "word": "%颱風%"},
+})
+print(status, answer["results"][0]["rows"])
+```
+
+```output
+200 [[1], [2]]
 ```
 
 參數與結果的值：
@@ -158,11 +170,24 @@ print(call("POST", "/db/kb/sql", {"sql": "SELECT count(*) FROM notes"})[1]["resu
 ```
 
 ```output
-400 invalid input: sql: notes: a row with this primary key already exists; the transaction was rolled back (the request names no X-Qsql-Session that could continue it)
+400 UNIQUE constraint failed: notes.id; the transaction was rolled back (the request names no X-Qsql-Session that could continue it)
 [[3]]
 ```
 
 - 每個資料庫一次處理一個請求；不同的資料庫可以同時處理。
+
+**設定也屬於 session。** `PRAGMA foreign_keys` 這類設定與 `changes()`、`last_insert_rowid()`，帶同一個 `X-Qsql-Session` 的請求共用。不帶標頭的請求每次都是新的 session，設定從預設開始：外鍵的檢查是開的（SQLite 預設是關的）。每個資料庫記得最近用過的 1,024 個 session 的設定，更早的 session 下一次請求時從預設開始。
+
+```python
+call("POST", "/db/kb/sql", {"sql": "PRAGMA foreign_keys = OFF"}, session="s4")
+print(call("POST", "/db/kb/sql", {"sql": "PRAGMA foreign_keys"}, session="s4")[1]["results"][0]["rows"])
+print(call("POST", "/db/kb/sql", {"sql": "PRAGMA foreign_keys"})[1]["results"][0]["rows"])
+```
+
+```output
+[[0]]
+[[1]]
+```
 
 ### 開了交易就消失的 session
 
@@ -252,6 +277,8 @@ qsql-server --data-dir replica --port 7434 --replica-of http://127.0.0.1:7433 --
 ```
 
 - 副本不需要 embedding 模型：向量隨日誌一起過來。
+- 副本開著的檔案，同一台機器上的別的行程可以開來讀，不能寫入（會得到錯誤）：副本的提交只從主要 server 來。副本結束之後就可以寫入了。
+- 主要 server 的檔案也可以被同一台機器上的別的行程寫入：那些提交一樣會傳給副本，`--log-retain` 對它們一樣有效。
 - 副本與主要 server 請用同一個版本的 `qsql-server`。副本是從主要 server 的檔案複本開始的，而 0.14.0 寫過的檔案，0.13.0 以前的版本打不開。升級時兩邊都換成新版，再重新複製一份檔案給副本。
 - 副本落後太多、主要 server 已經不保留那段日誌時，副本會結束（結束碼 2）並要求重新複製檔案。
 - 副本自己的 `--port` 被別的程式佔用時，副本會印出原因並結束（結束碼 1），和主要 server 一樣。0.13.0 的副本這時會留著繼續拉日誌，但沒有人連得上它。

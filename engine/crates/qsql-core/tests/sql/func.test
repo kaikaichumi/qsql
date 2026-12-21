@@ -1,0 +1,447 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Scalar functions: texts, numbers and how they are written as text, printf and format, BLOBs,
+# NULL, mathematics.
+
+## length, upper, lower
+SELECT length('abc'), length(''), length('中文字'), length(NULL), length(x'0001'), length(12345), length(1.5);
+----
+3 0 3 NULL 2 5 3
+
+SELECT octet_length('abc'), octet_length('中'), octet_length(x'00ff'), octet_length(NULL);
+----
+3 3 2 NULL
+
+SELECT upper('abc'), upper('aBc1'), lower('ABC'), lower('Ab中'), upper(NULL), lower('');
+----
+"ABC" "ABC1" "abc" "ab中" NULL ""
+
+SELECT upper('straße'), lower('ÀÉ'), upper('é');
+----
+"STRAßE" "ÀÉ" "é"
+---- qsql meant: upper() and lower() change the case of every letter; SQLite's only that of A to Z
+"STRASSE" "àé" "É"
+
+## substr
+SELECT substr('abcdef', 2), substr('abcdef', 2, 3), substr('abcdef', 0, 2), substr('abcdef', -3), substr('abcdef', -3, 2);
+----
+"bcdef" "bcd" "a" "def" "de"
+
+SELECT substr('abcdef', 10), substr('abcdef', 3, 0), substr('abcdef', 3, -2), substr('abcdef', -10, 3), substr('abcdef', 0);
+----
+"" "" "ab" "" "abcdef"
+
+SELECT substr('中文字abc', 2, 2), substr('中文字', -1), substring('abcdef', 2, 3), substr(NULL, 1), substr('abc', NULL);
+----
+"文字" "字" "bcd" NULL NULL
+
+SELECT substr(x'00112233', 2, 2), substr(12345, 2, 3), substr(1.5, 2);
+----
+x'1122' "234" ".5"
+
+SELECT substr('abcdef', 1, 1000), substr('abcdef', -1, -1), substr('abcdef', 2, -5);
+----
+"abcdef" "e" "a"
+
+## trim
+SELECT trim('  x  '), ltrim('  x  '), rtrim('  x  '), trim(''), trim(NULL);
+----
+"x" "x  " "  x" "" NULL
+
+SELECT trim('xxaxx', 'x'), ltrim('xxaxx', 'x'), rtrim('xxaxx', 'x'), trim('abcba', 'ab'), trim('abc', '');
+----
+"a" "axx" "xxa" "c" "abc"
+
+SELECT trim('中文中', '中'), ltrim('	tab'), trim(' a b ');
+----
+"文" "\ttab" "a b"
+
+## replace and instr
+SELECT replace('abcabc', 'b', 'X'), replace('abc', '', 'X'), replace('abc', 'z', 'X'), replace('aaa', 'aa', 'b');
+----
+"aXcaXc" "abc" "abc" "ba"
+
+SELECT replace('中文中', '中', 'x'), replace(NULL, 'a', 'b'), replace('a', NULL, 'b'), replace('a', 'a', NULL);
+----
+"x文x" NULL NULL NULL
+
+SELECT instr('hello', 'l'), instr('hello', 'z'), instr('hello', ''), instr('', 'a'), instr('中文字', '字');
+----
+3 0 1 0 3
+
+SELECT instr(x'00112233', x'22'), instr(NULL, 'a'), instr('a', NULL), instr(12345, 34);
+----
+3 NULL NULL 3
+
+## hex, unhex, quote, char, unicode
+SELECT hex('abc'), hex(x'00ff'), hex(''), hex(NULL), hex(12), hex(1.5), hex('中');
+----
+"616263" "00FF" "" "" "3132" "312E35" "E4B8AD"
+
+SELECT unhex('616263'), unhex('6'), unhex('zz'), unhex(''), unhex('E4B8AD'), unhex(NULL);
+----
+x'616263' NULL NULL x'' x'e4b8ad' NULL
+
+SELECT unhex('61-62', '-'), unhex('61 62', ' '), unhex('61 62');
+----
+x'6162' x'6162' NULL
+
+SELECT quote('abc'), quote('it''s'), quote(12), quote(1.5), quote(NULL), quote(x'00ff'), quote('');
+----
+"'abc'" "'it''s'" "12" "1.5" "NULL" "X'00FF'" "''"
+
+SELECT quote(1e100), quote(-0.25), quote(100.0), quote(9223372036854775807);
+----
+"1.0e+100" "-0.25" "100.0" "9223372036854775807"
+
+SELECT char(65, 66, 67), char(20013), char(), char(NULL), char(65, NULL, 66), char(0x1F600);
+----
+"ABC" "中" "" "\u0000" "A\u0000B" "😀"
+
+SELECT unicode('A'), unicode('中'), unicode(''), unicode(NULL), unicode('😀x');
+----
+65 20013 NULL NULL 128512
+
+## concat
+SELECT concat('a', 'b'), concat('a', NULL, 'b'), concat(1, 2.5, 'x'), concat(NULL), concat(NULL, NULL);
+----
+"ab" "ab" "12.5x" "" ""
+
+SELECT concat_ws(',', 'a', 'b'), concat_ws(',', 'a', NULL, 'b'), concat_ws('', 'a', 'b'), concat_ws(NULL, 'a', 'b'), concat_ws('-', 1, 2.5);
+----
+"a,b" "a,b" "ab" NULL "1-2.5"
+
+## coalesce, ifnull, nullif, iif
+SELECT coalesce(NULL, 1), coalesce(NULL, NULL, 'x'), coalesce(NULL, NULL), coalesce(2, 1), ifnull(NULL, 3), ifnull(4, 3);
+----
+1 "x" NULL 2 3 4
+
+SELECT nullif(1, 1), nullif(1, 2), nullif(NULL, 1), nullif('a', 'A'), nullif(1, 1.0);
+----
+NULL 1 NULL "a" NULL
+
+SELECT iif(1, 2, 3), iif(0, 2, 3), iif(NULL, 2, 3), iif(1 = 1, 'yes', NULL);
+----
+2 3 3 "yes"
+
+## min, max, typeof of several
+SELECT max(1, 2, 3), min(1, 2, 3), max(1, NULL, 3), min(NULL, 1), max('a', 'b'), min(2.5, 3), max(1, 2.0);
+----
+3 1 NULL NULL "b" 2.5 2.0
+
+SELECT max(1, 'a'), min(1, 'a'), max(x'00', 'z'), min(x'00', 'z');
+----
+"a" 1 x'00' "z"
+
+SELECT typeof(max(1, 2.0)), typeof(min(1, 2.0)), typeof(max(1, 2));
+----
+"real" "integer" "integer"
+
+## numbers
+SELECT abs(-5), abs(5), abs(-1.5), abs(0), abs(NULL), abs(-0.0);
+----
+5 5 1.5 0 NULL -0.0
+
+SELECT round(2.5), round(-2.5), round(1.4999), round(0.5), round(1.25, 1), round(1.35, 1), round(-1.35, 1);
+----
+3.0 -3.0 1.0 1.0 1.3 1.4 -1.4
+
+SELECT round(123.456, 2), round(123.456, 0), round(123.456, -1), round(5), round(NULL), round(1.5, NULL);
+----
+123.46 123.0 123.0 5.0 NULL NULL
+
+SELECT typeof(round(2)), typeof(round(2.5)), round(1e300, 2), round(2.675, 2), round(0.125, 2);
+----
+"real" "real" 1e+300 2.67 0.13
+
+SELECT sign(-3), sign(0), sign(4.5), sign(-0.5), sign(NULL);
+----
+-1 0 1 -1 NULL
+
+SELECT ceil(1.2), ceil(-1.2), ceil(5), floor(1.8), floor(-1.8), floor(5), ceiling(1.0001);
+----
+2.0 -1.0 5 1.0 -2.0 5 2.0
+
+SELECT trunc(2.7), trunc(-2.7), trunc(5), typeof(trunc(5)), typeof(trunc(2.5)), typeof(ceil(5)), typeof(floor(1.5));
+----
+2.0 -2.0 5 "integer" "real" "integer" "real"
+
+SELECT sqrt(16), sqrt(2), sqrt(-1), sqrt(0), power(2, 10), pow(2, 0.5), power(-8, 1.0 / 3);
+----
+4.0 1.4142135623730951 NULL 0.0 1024.0 1.4142135623730951 NULL
+
+SELECT exp(0), exp(1), ln(1), ln(0), log(100), log10(1000), log(2, 8), log2(1024);
+----
+1.0 2.718281828459045 0.0 NULL 2.0 3.0 3.0 10.0
+
+SELECT mod(7, 3), mod(-7, 3), mod(7.5, 2), mod(7, 0), pi();
+----
+1.0 -1.0 1.5 NULL 3.141592653589793
+
+SELECT sin(0), cos(0), tan(0), asin(1), acos(1), atan(1), atan2(1, 1), radians(180), degrees(pi());
+----
+0.0 1.0 0.0 1.5707963267948966 0.0 0.7853981633974483 0.7853981633974483 3.141592653589793 180.0
+
+SELECT sinh(0), cosh(0), tanh(0), asinh(0), acosh(1), atanh(0);
+----
+0.0 1.0 0.0 0.0 0.0 0.0
+
+SELECT typeof(sqrt(16)), typeof(power(2, 2)), typeof(mod(7, 3)), typeof(exp(0));
+----
+"real" "real" "real" "real"
+
+## reals written as text
+SELECT CAST(1.0 AS TEXT), CAST(0.1 AS TEXT), CAST(1.0 / 3 AS TEXT), CAST(2.0 / 3 AS TEXT), CAST(1e15 AS TEXT), CAST(1e16 AS TEXT);
+----
+"1.0" "0.1" "0.333333333333333" "0.666666666666667" "1.0e+15" "1.0e+16"
+
+SELECT CAST(123456789012345.0 AS TEXT), CAST(1234567890123456.0 AS TEXT), CAST(0.000001 AS TEXT), CAST(1e-7 AS TEXT), CAST(-1.5e-10 AS TEXT);
+----
+"123456789012345.0" "1.23456789012346e+15" "1.0e-06" "1.0e-07" "-1.5e-10"
+
+SELECT CAST(100.0 AS TEXT), CAST(1e100 AS TEXT), CAST(-0.0 AS TEXT), CAST(3.14159265358979 AS TEXT), CAST(1e308 * 10 AS TEXT);
+----
+"100.0" "1.0e+100" "0.0" "3.14159265358979" "Inf"
+
+SELECT 1.0 || '', 0.5 || '', 1e20 || '', 12.25 || 'x', (2.0 / 4) || '';
+----
+"1.0" "0.5" "1.0e+20" "12.25x" "0.5"
+
+SELECT '' || 9007199254740993.0, '' || 1.7976931348623157e308, '' || 4.9e-324;
+----
+"9.00719925474099e+15" "1.79769313486232e+308" "4.94065645841247e-324"
+
+## printf
+SELECT printf('%d', 42), printf('%5d|', 42), printf('%-5d|', 42), printf('%05d', 42), printf('%+d', 42), printf('% d', 42);
+----
+"42" "   42|" "42   |" "00042" "+42" " 42"
+
+SELECT printf('%d', -42), printf('%5d|', -42), printf('%05d', -42), printf('%d', 3.99), printf('%d', '12'), printf('%d', NULL);
+----
+"-42" "  -42|" "-0042" "3" "12" "0"
+
+SELECT printf('%x', 255), printf('%X', 255), printf('%#x', 255), printf('%o', 8), printf('%#o', 8), printf('%x', -1);
+----
+"ff" "FF" "0xff" "10" "010" "ffffffffffffffff"
+
+SELECT printf('%s', 'abc'), printf('%10s|', 'abc'), printf('%-10s|', 'abc'), printf('%.2s', 'abc'), printf('%s', NULL), printf('%s', 12);
+----
+"abc" "       abc|" "abc       |" "ab" "" "12"
+
+SELECT printf('%f', 3.14159), printf('%.2f', 3.14159), printf('%8.3f|', 3.14159), printf('%-8.1f|', 3.14159), printf('%.0f', 2.5), printf('%.0f', 3.5);
+----
+"3.141590" "3.14" "   3.142|" "3.1     |" "3" "4"
+
+SELECT printf('%e', 12345.678), printf('%.3e', 12345.678), printf('%E', 0.000123), printf('%g', 12345.678), printf('%g', 0.0001234), printf('%g', 1e20);
+----
+"1.234568e+04" "1.235e+04" "1.230000E-04" "12345.7" "0.0001234" "1e+20"
+
+SELECT printf('%.3g', 3.14159), printf('%G', 1e-10), printf('%g', 100000), printf('%g', 1000000), printf('%g', 0), printf('%#x', 0);
+----
+"3.14" "1E-10" "100000" "1e+06" "0" "0"
+
+SELECT printf('%#g', 1.0);
+----
+"1.00000"
+
+SELECT printf('%%'), printf('100%%'), printf('%c', 'abc'), printf('%5c|', 'x'), printf('a%db%sc', 1, 'z');
+----
+"%" "100%" "a" "    x|" "a1bzc"
+
+SELECT printf('%q', 'it''s'), printf('%Q', 'it''s'), printf('%Q', NULL), printf('%w', 'a"b');
+----
+"it''s" "'it''s'" "NULL" "a\"\"b"
+
+SELECT printf('%,d', 1234567), printf('%,d', -1234), printf('%,.2f', 1234567.891);
+----
+"1,234,567" "-1,234" "1,234,567.89"
+
+SELECT printf('%*d|', 5, 42), printf('%-*d|', 5, 42), printf('%.*f', 2, 3.14159);
+----
+"   42|" "42   |" "3.14"
+
+SELECT printf('%d %d', 1), printf('%s'), printf('no args', 1, 2), printf(NULL), printf('%5.1f|', -0.05);
+----
+"1 0" "" "no args" NULL " -0.1|"
+
+SELECT printf('%i', 42), printf('%u', 42), printf('%lld', 42), printf('%ld', 42);
+----
+"42" "42" "42" "42"
+
+SELECT printf('%!.15g', 0.1), printf('%.15g', 1.0 / 3), printf('%f', 1e20), printf('%.16f', 0.1);
+----
+"0.1" "0.333333333333333" "100000000000000000000.000000" "0.1000000000000000"
+
+SELECT printf('%.20f', 0.1);
+----
+"0.10000000000000000000"
+
+SELECT format('%s-%d', 'a', 1), format('%5.2f', 2.0), format('%z');
+----
+"a-1" " 2.00" ""
+
+## typeof and NULL handling
+SELECT typeof(length('a')), typeof(substr('a', 1)), typeof(hex(1)), typeof(abs(-1.0)), typeof(char(65));
+----
+"integer" "text" "text" "real" "text"
+
+SELECT length(NULL) IS NULL, upper(NULL) IS NULL, abs(NULL) IS NULL, round(NULL) IS NULL;
+----
+1 1 1 1
+
+SELECT zeroblob(3), length(zeroblob(5)), typeof(zeroblob(0)), hex(zeroblob(2));
+----
+x'000000' 5 "blob" "0000"
+
+SELECT typeof(randomblob(4)), length(randomblob(4)), typeof(random());
+----
+"blob" 4 "integer"
+
+SELECT likely(1), unlikely(0), likelihood(1, 0.5), coalesce(likely(NULL), 'n');
+----
+1 0 1 "n"
+
+## functions over a table
+CREATE TABLE people (id INTEGER PRIMARY KEY, first TEXT, last TEXT, score REAL, born TEXT);
+----
+ok
+
+INSERT INTO people VALUES (1, 'Ada', 'Lovelace', 98.5, '1815-12-10'), (2, 'alan', 'turing', 91.25, '1912-06-23'), (3, 'Grace', NULL, 87.0, '1906-12-09'), (4, '  Linus ', 'Torvalds', NULL, '1969-12-28');
+----
+changes 4
+
+SELECT id, upper(first) || ' ' || coalesce(upper(last), '?') FROM people ORDER BY id;
+----
+1 "ADA LOVELACE"
+2 "ALAN TURING"
+3 "GRACE ?"
+4 "  LINUS  TORVALDS"
+
+SELECT id, length(trim(first)), substr(born, 1, 4), instr(lower(first), 'a') FROM people ORDER BY id;
+----
+1 3 "1815" 1
+2 4 "1912" 1
+3 5 "1906" 3
+4 5 "1969" 0
+
+SELECT id, printf('%-8s|%6.2f|', trim(first), score) FROM people ORDER BY id;
+----
+1 "Ada     | 98.50|"
+2 "alan    | 91.25|"
+3 "Grace   | 87.00|"
+4 "Linus   |  0.00|"
+
+SELECT id, round(score), round(score, 1), ifnull(score, -1) FROM people ORDER BY id;
+----
+1 99.0 98.5 98.5
+2 91.0 91.3 91.25
+3 87.0 87.0 87.0
+4 NULL NULL -1
+
+SELECT id, replace(born, '-', '/'), hex(substr(first, 1, 1)) FROM people ORDER BY id;
+----
+1 "1815/12/10" "41"
+2 "1912/06/23" "61"
+3 "1906/12/09" "47"
+4 "1969/12/28" "20"
+
+SELECT id FROM people WHERE upper(first) LIKE 'A%' ORDER BY id;
+----
+1
+2
+
+SELECT group_concat(substr(first, 1, 1), '') FROM (SELECT first FROM people ORDER BY id);
+----
+"AaG "
+
+SELECT id, concat_ws(' ', first, last) FROM people ORDER BY id;
+----
+1 "Ada Lovelace"
+2 "alan turing"
+3 "Grace"
+4 "  Linus  Torvalds"
+
+SELECT id, quote(last) FROM people ORDER BY id;
+----
+1 "'Lovelace'"
+2 "'turing'"
+3 "NULL"
+4 "'Torvalds'"
+
+SELECT max(length(first)), min(length(last)), sum(length(born)) FROM people;
+----
+8 6 40
+
+## what the random comparison found (harness/src/qsql_at/funcfuzz.py)
+SELECT printf('%.0f', 9223372036854775807), printf('%.0f', -1e100);
+----
+"9223372036854776000" "-10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+SELECT printf('%5s|', 'é'), printf('%-4s|', '中');
+----
+"   é|" "中 |"
+
+SELECT printf('%q', x'00');
+----
+""
+
+SELECT printf(''), typeof(printf(''));
+----
+NULL "null"
+
+SELECT replace('a,b,c', x'', NULL), replace('abc', '', NULL);
+----
+"a,b,c" "abc"
+
+SELECT date('2023-12-31 23:59:59', '-1 month', '+1 DAY', 'floor');
+----
+"2023-12-02"
+
+SELECT round(436.81635, 4), round(2.5e-5, 5), round(1.0005, 3);
+----
+436.8164 3e-05 1.0
+
+SELECT substr('1e3', -9223372036854775807 - 1), substr('abc', -9223372036854775807);
+----
+"" ""
+
+SELECT CAST(1.0 AS NUMERIC), typeof(CAST(1.0 AS NUMERIC));
+----
+1.0 "real"
+
+SELECT json('1e3'), json('-2.50'), json('[1.0, 1e-2]');
+----
+"1e3" "-2.50" "[1.0,1e-2]"
+---- qsql meant: JSON Qsql writes has its numbers as a number is written, not as the document wrote them (funcfuzz.py)
+"1000.0" "-2.5" "[1.0,0.01]"
+
+SELECT concat_ws(',', 'a', '', 'b'), concat_ws('-', '', 'x');
+----
+"a,b" "x"
+---- qsql meant: concat_ws() keeps an empty text, as SQLite 3.53 does; 3.49, which wrote this file, drops it (funcfuzz.py)
+"a,,b" "-x"
+
+SELECT quote(0.1 + 0.2), quote(1.0 / 3);
+----
+"3.000000000000000445e-01" "3.333333333333333148e-01"
+---- qsql meant: quote() of a REAL writes the shortest text that reads back as the same REAL; SQLite 3.49 writes 20 digits and 3.53 writes 17 (funcfuzz.py)
+"0.30000000000000004" "0.3333333333333333"
+
+SELECT substr(x'', 1, 2), typeof(substr(x'', 1, 2));
+----
+NULL "null"
+
+SELECT date(3, 'start of month', '+1 year'), date('0001-01-01', '-1 day');
+----
+"-4712-11-01" "0000-12-31"
+---- qsql meant: a date before the year 0 is NULL (funcfuzz.py: a step over the year 1 or 9999)
+NULL "0000-12-31"
+
+## a BLOB of no bytes
+SELECT substr(x'', 1), typeof(substr(x'', 1)), substr(x'', 1, 2), substr(x'', 0), substr(x'', -1), typeof(substring(x'', 1, 1));
+----
+NULL "null" NULL NULL NULL "null"
+
+SELECT typeof(substr(x'61', 2)), typeof(substr(x'61', 5)), typeof(substr(x'6162', 1, 0)), typeof(substr('', 1)), hex(substr(x'616263', -1));
+----
+"blob" "blob" "blob" "text" "63"
+

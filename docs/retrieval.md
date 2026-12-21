@@ -62,7 +62,7 @@ INSERT INTO articles (id, title, body, year, org) VALUES (99, 'x', 'y', 2025, '�
 ```
 
 ```output
-InvalidError: invalid input: sql: articles.dept must not be NULL
+IntegrityError: NOT NULL constraint failed: articles.dept
 ```
 
 查看索引的狀態：
@@ -175,6 +175,8 @@ SELECT id FROM retrieve(art, text => '颱風') WHERE doc_id IN ('1', '6') LIMIT 
 - 讀 `rank`、`score`、`details`、`pending`、`generation` 的條件，例如 `WHERE r.rank <= 3`。
 - `LEFT JOIN`：只替 k 筆結果補欄位，不會減少筆數。
 - `ORDER BY`：排的是這 k 筆，不影響挑哪 k 筆。
+
+`WHERE` 對 `LEFT JOIN` 那張表的條件，如果讓補上 `NULL` 的列都不合格（例如 `LEFT JOIN authors a ... WHERE a.country = 'TW'`），這個 `LEFT JOIN` 的結果就和 inner join 相同，Qsql 照 inner join 執行：條件在挑前 k 筆之前套用。
 
 無法在挑前 k 筆之前套用的條件是錯誤，不會悄悄變成事後過濾：
 
@@ -315,7 +317,7 @@ print(stage, detail)
 ```
 
 ```output
-ANALYZER {'analyzer': 'zh_tw', 'query_terms': ['風', '颱', '颱風']}
+ANALYZER {'query_terms': ['風', '颱', '颱風'], 'analyzer': 'zh_tw'}
 ```
 
 `stage` 是把它擋在結果之外的第一個階段：

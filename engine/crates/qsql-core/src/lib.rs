@@ -32,6 +32,7 @@ pub mod prof;
 pub mod table;
 pub mod text;
 pub mod value;
+pub mod vectors;
 
 pub use db::{acting_as, Core, Database, EmbedProgress, LogFrames, Options, RetrievalStatus, Status, StorageStatus, WhyNot, FORMAT};
 pub use retrieval::{EmbedError, Embedder, HttpEmbedder, HttpOptions, Trust};

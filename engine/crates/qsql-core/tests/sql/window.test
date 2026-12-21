@@ -1,0 +1,788 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Window functions: ranking, offsets, aggregates over windows, every kind of frame (ROWS, RANGE,
+# GROUPS, their bounds and EXCLUDE), named windows, FILTER, and windows over groups.
+
+## the table
+CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER, r REAL);
+----
+ok
+
+INSERT INTO t VALUES (1, 'a', 10, 1.5), (2, 'a', 20, 2.5), (3, 'a', 20, NULL), (4, 'b', 5, 0.5), (5, 'b', NULL, 3.0), (6, 'b', 15, 1.0), (7, 'c', 30, 2.0), (8, 'a', 40, 4.0);
+----
+changes 8
+
+## ranking
+SELECT id, row_number() OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+8 8
+
+SELECT id, row_number() OVER (PARTITION BY g ORDER BY v DESC, id) FROM t ORDER BY id;
+----
+1 4
+2 2
+3 3
+4 2
+5 3
+6 1
+7 1
+8 1
+
+SELECT id, rank() OVER (ORDER BY v), dense_rank() OVER (ORDER BY v) FROM t ORDER BY id;
+----
+1 3 3
+2 5 5
+3 5 5
+4 2 2
+5 1 1
+6 4 4
+7 7 6
+8 8 7
+
+SELECT id, rank() OVER (PARTITION BY g ORDER BY v), dense_rank() OVER (PARTITION BY g ORDER BY v DESC) FROM t ORDER BY id;
+----
+1 1 3
+2 2 2
+3 2 2
+4 2 2
+5 1 3
+6 3 1
+7 1 1
+8 4 1
+
+SELECT id, percent_rank() OVER (ORDER BY v), cume_dist() OVER (ORDER BY v) FROM t ORDER BY id;
+----
+1 0.2857142857142857 0.375
+2 0.5714285714285714 0.75
+3 0.5714285714285714 0.75
+4 0.14285714285714285 0.25
+5 0.0 0.125
+6 0.42857142857142855 0.5
+7 0.8571428571428571 0.875
+8 1.0 1.0
+
+SELECT id, ntile(3) OVER (ORDER BY id), ntile(2) OVER (PARTITION BY g ORDER BY id), ntile(10) OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 1 1 1
+2 1 1 2
+3 1 2 3
+4 2 1 4
+5 2 1 5
+6 2 2 6
+7 3 1 7
+8 3 2 8
+
+SELECT id, rank() OVER (), row_number() OVER () > 0, dense_rank() OVER () FROM t ORDER BY id;
+----
+1 1 1 1
+2 1 1 1
+3 1 1 1
+4 1 1 1
+5 1 1 1
+6 1 1 1
+7 1 1 1
+8 1 1 1
+
+SELECT id, rank() OVER (ORDER BY v NULLS LAST), rank() OVER (ORDER BY v DESC NULLS FIRST) FROM t ORDER BY id;
+----
+1 2 7
+2 4 4
+3 4 4
+4 1 8
+5 8 1
+6 3 6
+7 6 3
+8 7 2
+
+## offsets
+SELECT id, lag(v) OVER (ORDER BY id), lead(v) OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 NULL 20
+2 10 20
+3 20 5
+4 20 NULL
+5 5 15
+6 NULL 30
+7 15 40
+8 30 NULL
+
+SELECT id, lag(v, 2) OVER (ORDER BY id), lead(v, 3, -1) OVER (ORDER BY id), lag(v, 0) OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 NULL 5 10
+2 NULL NULL 20
+3 10 15 20
+4 20 30 5
+5 20 40 NULL
+6 5 -1 15
+7 NULL -1 30
+8 15 -1 40
+
+SELECT id, lag(id) OVER (PARTITION BY g ORDER BY id), lead(id, 1, 0) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id;
+----
+1 NULL 2
+2 1 3
+3 2 8
+4 NULL 5
+5 4 6
+6 5 0
+7 NULL 0
+8 3 0
+
+SELECT id, first_value(v) OVER (PARTITION BY g ORDER BY id), last_value(v) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id;
+----
+1 10 10
+2 10 20
+3 10 20
+4 5 5
+5 5 NULL
+6 5 15
+7 30 30
+8 10 40
+
+SELECT id, last_value(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id;
+----
+1 40
+2 40
+3 40
+4 15
+5 15
+6 15
+7 30
+8 40
+
+SELECT id, nth_value(v, 2) OVER (ORDER BY id), nth_value(v, 2) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id;
+----
+1 NULL 20
+2 20 20
+3 20 20
+4 20 NULL
+5 20 NULL
+6 20 NULL
+7 20 NULL
+8 20 20
+
+SELECT id, lag(v, 1, 'none') OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 "none"
+2 10
+3 20
+4 20
+5 5
+6 NULL
+7 15
+8 30
+
+SELECT id, lead(r) OVER (ORDER BY r, id) FROM t ORDER BY id;
+----
+1 2.0
+2 3.0
+3 0.5
+4 1.0
+5 4.0
+6 1.5
+7 2.5
+8 NULL
+
+## aggregates over windows
+SELECT id, sum(v) OVER (ORDER BY id), count(v) OVER (ORDER BY id), count(*) OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 10 1 1
+2 30 2 2
+3 50 3 3
+4 55 4 4
+5 55 4 5
+6 70 5 6
+7 100 6 7
+8 140 7 8
+
+SELECT id, sum(v) OVER (PARTITION BY g), avg(v) OVER (PARTITION BY g), max(v) OVER (PARTITION BY g) FROM t ORDER BY id;
+----
+1 90 22.5 40
+2 90 22.5 40
+3 90 22.5 40
+4 20 10.0 15
+5 20 10.0 15
+6 20 10.0 15
+7 30 30.0 30
+8 90 22.5 40
+
+SELECT id, sum(v) OVER (), min(r) OVER (), total(v) OVER () FROM t ORDER BY id;
+----
+1 140 0.5 140.0
+2 140 0.5 140.0
+3 140 0.5 140.0
+4 140 0.5 140.0
+5 140 0.5 140.0
+6 140 0.5 140.0
+7 140 0.5 140.0
+8 140 0.5 140.0
+
+SELECT id, sum(v) OVER (ORDER BY v), sum(v) OVER (ORDER BY v DESC) FROM t ORDER BY id;
+----
+1 15 135
+2 70 110
+3 70 110
+4 5 140
+5 NULL 140
+6 30 125
+7 100 70
+8 140 40
+
+SELECT id, group_concat(id) OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 "1"
+2 "1,2"
+3 "1,2,3"
+4 "1,2,3,4"
+5 "1,2,3,4,5"
+6 "1,2,3,4,5,6"
+7 "1,2,3,4,5,6,7"
+8 "1,2,3,4,5,6,7,8"
+
+SELECT id, group_concat(id, '-') OVER (PARTITION BY g ORDER BY id DESC) FROM t ORDER BY id;
+----
+1 "8-3-2-1"
+2 "8-3-2"
+3 "8-3"
+4 "6-5-4"
+5 "6-5"
+6 "6"
+7 "7"
+8 "8"
+
+SELECT id, avg(r) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id;
+----
+1 1.5
+2 2.0
+3 2.0
+4 0.5
+5 1.75
+6 1.5
+7 2.0
+8 2.6666666666666665
+
+SELECT id, v * 100 / sum(v) OVER () FROM t WHERE v IS NOT NULL ORDER BY id;
+----
+1 7
+2 14
+3 14
+4 3
+6 10
+7 21
+8 28
+
+SELECT id, count(*) FILTER (WHERE v > 10) OVER (ORDER BY id), sum(v) FILTER (WHERE g = 'a') OVER (ORDER BY id) FROM t ORDER BY id;
+----
+1 0 10
+2 1 30
+3 2 50
+4 2 50
+5 2 50
+6 3 50
+7 4 50
+8 5 90
+
+SELECT id, json_group_array(id) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t ORDER BY id;
+----
+1 "[1]"
+2 "[1,2]"
+3 "[2,3]"
+4 "[3,4]"
+5 "[4,5]"
+6 "[5,6]"
+7 "[6,7]"
+8 "[7,8]"
+
+## ROWS frames
+SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id;
+----
+1 30
+2 50
+3 45
+4 25
+5 20
+6 45
+7 85
+8 70
+
+SELECT id, sum(v) OVER (ORDER BY id ROWS 2 PRECEDING) FROM t ORDER BY id;
+----
+1 10
+2 30
+3 50
+4 45
+5 25
+6 20
+7 45
+8 85
+
+SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t ORDER BY id;
+----
+1 140
+2 130
+3 110
+4 90
+5 85
+6 85
+7 70
+8 40
+
+SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) FROM t ORDER BY id;
+----
+1 25
+2 5
+3 15
+4 45
+5 70
+6 40
+7 NULL
+8 NULL
+
+SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) FROM t ORDER BY id;
+----
+1 NULL
+2 10
+3 30
+4 50
+5 45
+6 25
+7 20
+8 45
+
+SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id;
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+8 8
+
+SELECT id, sum(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id;
+----
+1 30
+2 50
+3 80
+4 5
+5 20
+6 15
+7 30
+8 60
+
+SELECT id, max(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id;
+----
+1 40
+2 40
+3 40
+4 40
+5 40
+6 40
+7 40
+8 NULL
+
+SELECT id, avg(v) OVER (ORDER BY id ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING) FROM t ORDER BY id;
+----
+1 10.0
+2 20.0
+3 20.0
+4 5.0
+5 NULL
+6 15.0
+7 30.0
+8 40.0
+
+SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 PRECEDING) FROM t ORDER BY id;
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+7 NULL
+8 NULL
+
+## RANGE frames
+SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id;
+----
+1 15
+2 70
+3 70
+4 5
+5 NULL
+6 30
+7 100
+8 140
+
+SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) FROM t ORDER BY id;
+----
+1 30
+2 55
+3 55
+4 15
+5 NULL
+6 65
+7 30
+8 40
+
+SELECT id, count(*) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND 10 FOLLOWING) FROM t ORDER BY id;
+----
+1 4
+2 3
+3 3
+4 3
+5 1
+6 3
+7 2
+8 1
+
+SELECT id, count(*) OVER (ORDER BY v DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM t ORDER BY id;
+----
+1 4
+2 3
+3 3
+4 3
+5 1
+6 3
+7 2
+8 1
+
+SELECT id, sum(v) OVER (ORDER BY r RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING) FROM t ORDER BY id;
+----
+1 55
+2 50
+3 20
+4 20
+5 20
+6 30
+7 60
+8 40
+
+SELECT id, count(*) OVER (ORDER BY v RANGE CURRENT ROW) FROM t ORDER BY id;
+----
+1 1
+2 2
+3 2
+4 1
+5 1
+6 1
+7 1
+8 1
+
+SELECT id, sum(v) OVER (PARTITION BY g ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id;
+----
+1 90
+2 90
+3 90
+4 20
+5 20
+6 20
+7 30
+8 90
+
+SELECT id, count(*) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id;
+----
+1 8
+2 8
+3 8
+4 8
+5 8
+6 8
+7 8
+8 8
+
+## GROUPS frames
+SELECT id, sum(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id;
+----
+1 30
+2 85
+3 85
+4 15
+5 5
+6 65
+7 110
+8 70
+
+SELECT id, count(*) OVER (ORDER BY v GROUPS CURRENT ROW) FROM t ORDER BY id;
+----
+1 1
+2 2
+3 2
+4 1
+5 1
+6 1
+7 1
+8 1
+
+SELECT id, group_concat(id, ',') OVER (ORDER BY g GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM t ORDER BY id;
+----
+1 "1,2,3,8,4,5,6"
+2 "1,2,3,8,4,5,6"
+3 "1,2,3,8,4,5,6"
+4 "4,5,6,7"
+5 "4,5,6,7"
+6 "4,5,6,7"
+7 "7"
+8 "1,2,3,8,4,5,6"
+
+SELECT id, sum(v) OVER (ORDER BY g GROUPS 1 PRECEDING) FROM t ORDER BY id;
+----
+1 90
+2 90
+3 90
+4 110
+5 110
+6 110
+7 50
+8 90
+
+## EXCLUDE
+SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t ORDER BY id;
+----
+1 20
+2 30
+3 25
+4 20
+5 20
+6 30
+7 55
+8 30
+
+SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM t ORDER BY id;
+----
+1 130
+2 100
+3 100
+4 135
+5 140
+6 125
+7 110
+8 100
+
+SELECT id, sum(v) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM t ORDER BY id;
+----
+1 140
+2 120
+3 120
+4 140
+5 140
+6 140
+7 140
+8 140
+
+SELECT id, count(*) OVER (ORDER BY g GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS) FROM t ORDER BY id;
+----
+1 7
+2 7
+3 7
+4 8
+5 8
+6 8
+7 4
+8 7
+
+SELECT id, group_concat(id, ',') OVER (ORDER BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM t ORDER BY id;
+----
+1 "4,5,6,7"
+2 "4,5,6,7"
+3 "4,5,6,7"
+4 "1,2,3,8,7"
+5 "1,2,3,8,7"
+6 "1,2,3,8,7"
+7 "1,2,3,8,4,5,6"
+8 "4,5,6,7"
+
+## named windows
+SELECT id, count(*) OVER w, first_value(id) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY id;
+----
+1 1 1
+2 2 1
+3 3 1
+4 1 4
+5 2 4
+6 3 4
+7 1 7
+8 4 1
+
+SELECT id, sum(v) OVER w, max(v) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (ORDER BY id) ORDER BY id;
+----
+1 10 10
+2 30 20
+3 50 20
+4 55 20
+5 55 5
+6 70 15
+7 100 30
+8 140 40
+
+SELECT id, rank() OVER w1, sum(v) OVER w2 FROM t WINDOW w1 AS (ORDER BY v), w2 AS (w1 ROWS UNBOUNDED PRECEDING) ORDER BY id;
+----
+1 3 15
+2 5 50
+3 5 70
+4 2 5
+5 1 NULL
+6 4 30
+7 7 100
+8 8 140
+
+SELECT id, row_number() OVER (w ORDER BY id DESC) FROM t WINDOW w AS (PARTITION BY g) ORDER BY id;
+----
+1 4
+2 3
+3 2
+4 3
+5 2
+6 1
+7 1
+8 1
+
+SELECT id, count(*) OVER x FROM t WINDOW y AS (ORDER BY id) ORDER BY id;
+----
+error: no such window: x
+
+## windows with groups and other clauses
+SELECT g, sum(v), rank() OVER (ORDER BY sum(v) DESC) FROM t GROUP BY g ORDER BY g;
+----
+"a" 90 1
+"b" 20 3
+"c" 30 2
+
+SELECT g, count(*), sum(count(*)) OVER () FROM t GROUP BY g ORDER BY g;
+----
+"a" 4 8
+"b" 3 8
+"c" 1 8
+
+SELECT g, avg(v), lag(avg(v)) OVER (ORDER BY g) FROM t GROUP BY g ORDER BY g;
+----
+"a" 22.5 NULL
+"b" 10.0 22.5
+"c" 30.0 10.0
+
+SELECT id, v FROM (SELECT id, v, row_number() OVER (PARTITION BY g ORDER BY v DESC, id) AS rn FROM t) WHERE rn = 1 ORDER BY id;
+----
+6 15
+7 30
+8 40
+
+SELECT id, row_number() OVER (ORDER BY id) AS rn FROM t WHERE v > 10 ORDER BY rn DESC;
+----
+8 5
+7 4
+6 3
+3 2
+2 1
+
+SELECT id, sum(v) OVER (ORDER BY id) FROM t ORDER BY id LIMIT 3 OFFSET 2;
+----
+3 50
+4 55
+5 55
+
+SELECT DISTINCT g, count(*) OVER (PARTITION BY g) FROM t ORDER BY g;
+----
+"a" 4
+"b" 3
+"c" 1
+
+SELECT id FROM t ORDER BY row_number() OVER (ORDER BY v DESC, id) LIMIT 3;
+----
+8
+7
+2
+
+SELECT id, row_number() OVER (ORDER BY id) + rank() OVER (ORDER BY v) FROM t ORDER BY id;
+----
+1 4
+2 7
+3 8
+4 6
+5 6
+6 10
+7 14
+8 16
+
+SELECT id, CASE WHEN row_number() OVER (ORDER BY id) % 2 = 0 THEN 'even' ELSE 'odd' END FROM t ORDER BY id;
+----
+1 "odd"
+2 "even"
+3 "odd"
+4 "even"
+5 "odd"
+6 "even"
+7 "odd"
+8 "even"
+
+SELECT g, max(id) OVER (PARTITION BY g) - min(id) OVER (PARTITION BY g) FROM t ORDER BY id;
+----
+"a" 7
+"a" 7
+"a" 7
+"b" 2
+"b" 2
+"b" 2
+"c" 0
+"a" 7
+
+WITH w AS (SELECT id, sum(v) OVER (ORDER BY id) AS s FROM t) SELECT max(s), count(*) FROM w;
+----
+140 8
+
+SELECT id, (SELECT count(*) FROM t t2 WHERE t2.g = t.g), count(*) OVER (PARTITION BY g) FROM t ORDER BY id;
+----
+1 4 4
+2 4 4
+3 4 4
+4 3 3
+5 3 3
+6 3 3
+7 1 1
+8 4 4
+
+## what is refused
+SELECT id FROM t WHERE row_number() OVER (ORDER BY id) > 1;
+----
+error: misuse of window function row_number()
+
+SELECT ntile(0) OVER (ORDER BY id) FROM t;
+----
+error: argument of ntile must be a positive integer
+
+SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM t;
+----
+error: near "FOLLOWING": syntax error
+
+SELECT sum(v) OVER (ORDER BY g RANGE 1 PRECEDING) FROM t;
+----
+90
+90
+90
+90
+20
+20
+20
+30
+
+SELECT sum(v) OVER (RANGE 1 PRECEDING) FROM t;
+----
+error: RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression
+
+SELECT lag(v, -1) OVER (ORDER BY id) FROM t ORDER BY id;
+----
+20
+20
+5
+NULL
+15
+30
+40
+NULL

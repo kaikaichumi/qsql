@@ -1,7 +1,8 @@
-"""Write engine/THIRD-PARTY.md: the crates compiled into the Python wheel and qsql-server, the
-license each declares, and the license texts they ship (their notices have to travel with the
-binaries). Then copy it, with LICENSE and NOTICE from the project's root, beside the Python
-package, where the wheel and the source distribution take them from.
+"""Write engine/THIRD-PARTY.md: the crates compiled into the Python wheel, qsql-server, the C
+library and the Node.js addon, the license each declares, and the license texts they ship
+(their notices have to travel with the binaries). Then copy it, with LICENSE and NOTICE from
+the project's root, beside the Python package, where the wheel and the source distribution
+take them from.
 
 Run it from the engine directory after changing dependencies:
 
@@ -27,15 +28,15 @@ def cargo(*args: str) -> str:
 
 
 def linked() -> dict[tuple[str, str], str]:
-    """(name, version) -> declared license, for what the wheel and the server are built from."""
-    out = cargo("tree", "-p", "qsql-py", "-p", "qsql-server", "-e", "normal", "--target", "all", "--prefix", "none", "--format", "{p}|{l}")
+    """(name, version) -> declared license, for what the programs and libraries are built from."""
+    out = cargo("tree", "-p", "qsql-py", "-p", "qsql-server", "-p", "qsql-c", "-p", "qsql-node", "-e", "normal", "--target", "all", "--prefix", "none", "--format", "{p}|{l}")
     crates = {}
     for line in out.splitlines():
         package, _, license_ = line.partition("|")
         parts = package.replace(" (proc-macro)", "").replace(" (*)", "").split()
         if len(parts) < 2 or parts[0].startswith("qsql-"):
             continue
-        crates[(parts[0], parts[1].lstrip("v"))] = license_.strip() or "(not declared in the crate's manifest)"
+        crates[(parts[0], parts[1].lstrip("v"))] = license_.replace(" (*)", "").strip() or "(not declared in the crate's manifest)"
     return crates
 
 
@@ -51,9 +52,10 @@ def main() -> None:
     lines = [
         "# Third-party software",
         "",
-        "The Qsql wheel and `qsql-server` are built from the Qsql sources and the Rust crates below",
-        "(every target platform together; a given platform uses a part of them). This file is made by",
-        "`engine/tools/third_party.py` from `cargo tree` and from the license files each crate ships.",
+        "The Qsql wheel, `qsql-server`, the C library and the Node.js addon are built from the Qsql",
+        "sources and the Rust crates below (all of them on every platform together; each uses a part).",
+        "This file is made by `engine/tools/third_party.py` from `cargo tree` and from the license",
+        "files each crate ships.",
         "",
         "The text analysis data in `engine/crates/qsql-core/data/opencc` comes from OpenCC",
         "(https://github.com/BYVoid/OpenCC, Apache-2.0); its license is beside it.",

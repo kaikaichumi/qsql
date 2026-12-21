@@ -22,6 +22,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.scripts]
+qsql = "qsql.cli:main"
+
 [project.urls]
 Repository = "https://github.com/kaikaichumi/qsql"
 Documentation = "https://github.com/kaikaichumi/qsql/tree/main/docs"

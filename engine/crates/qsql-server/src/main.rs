@@ -48,6 +48,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use qsql_core::sql::Session;
 use qsql_core::{AttrType, Database, Embedder, Error, HttpEmbedder, HttpOptions, Options, Schema, StatsScope, Trust};
 use serde_json::{json, Value};
 
@@ -60,11 +61,30 @@ struct Slot {
     /// Sessions whose transaction was rolled back while they were away, and how long they had
     /// sent nothing by then (`Server::session_timeout`): each is told at its next request.
     taken_back: VecDeque<(String, Duration)>,
+    /// What the sessions set and did last (`PRAGMA foreign_keys`, `last_insert_rowid()`), the
+    /// one that sent something last at the end.
+    sessions: VecDeque<(String, Arc<Session>)>,
 }
 
+/// Sessions whose settings are kept, per database; beyond that the ones away longest start
+/// with the settings every session starts with.
+const SESSIONS_KEPT: usize = 1024;
+
 impl Slot {
+    /// The session of a request; one that names none is a session of its own.
+    fn session(&mut self, name: Option<&String>) -> Arc<Session> {
+        let Some(name) = name else { return Arc::new(Session::new(true)) };
+        let known = self.sessions.iter().position(|(n, _)| n == name).and_then(|at| self.sessions.remove(at));
+        let (name, session) = known.unwrap_or_else(|| (name.clone(), Arc::new(Session::new(true))));
+        if self.sessions.len() >= SESSIONS_KEPT {
+            self.sessions.pop_front();
+        }
+        self.sessions.push_back((name, session.clone()));
+        session
+    }
+
     fn new(db: Arc<Database>) -> Self {
-        Slot { db, owner: None, seen: Instant::now(), taken_back: VecDeque::new() }
+        Slot { db, owner: None, seen: Instant::now(), taken_back: VecDeque::new(), sessions: VecDeque::new() }
     }
 }
 
@@ -122,7 +142,7 @@ const SERVER: u64 = 1;
 
 fn status_of(e: &Error) -> u16 {
     match e {
-        Error::Invalid(_) | Error::Schema(_) | Error::UnknownAnalyzer(_) | Error::NoTransaction => 400,
+        Error::Invalid(_) | Error::Schema(_) | Error::UnknownAnalyzer(_) | Error::NoTransaction | Error::Constraint(_) | Error::Interrupted => 400,
         Error::TransactionActive | Error::Busy(_) => 409,
         Error::Storage(_) | Error::Corrupt(..) => 500,
     }
@@ -208,7 +228,23 @@ impl Server {
         let params: Vec<qsql_core::Value> = match body.get("params") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) => a.iter().map(qsql_core::Value::from_json).collect(),
-            Some(_) => return error(400, "params is a list"),
+            // by name: the values go to the places of `:name`
+            Some(Value::Object(m)) => {
+                let names = match qsql_core::sql::parameters(sql) {
+                    Ok(p) => p.names,
+                    Err(e) => return error(400, e.to_string()),
+                };
+                let mut out = Vec::with_capacity(names.len());
+                for n in &names {
+                    match m.get(n) {
+                        Some(v) => out.push(qsql_core::Value::from_json(v)),
+                        None if n.is_empty() => return error(400, "params is an object, and the statement has parameters without a name (?, $1)"),
+                        None => return error(400, format!("params has no value for :{n}")),
+                    }
+                }
+                out
+            }
+            Some(_) => return error(400, "params is a list, or an object for :name parameters"),
         };
         let session = req.headers.get("x-qsql-session").cloned();
         // one request at a time per database; the write transaction belongs to one session
@@ -255,7 +291,8 @@ impl Server {
                     Err(e) => return error(400, e.to_string()),
                 }
             }
-            let result = if outsider { g.db.sql_committed(sql, &params) } else { g.db.sql(sql, &params) };
+            let here = g.session(session.as_ref());
+            let result = if outsider { g.db.sql_committed_in(&here, sql, &params) } else { g.db.sql_in(&here, sql, &params) };
             // A request without a session cannot continue or end a transaction it leaves
             // open: its next request would be another session. Such a transaction is taken
             // back here. It once stayed, held by no one who could end it, and every write to

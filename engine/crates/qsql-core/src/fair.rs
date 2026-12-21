@@ -76,6 +76,17 @@ impl FairLock {
     }
 
     /// How many calls wait for the lock.
+    /// The lock if nobody holds it or waits for it.
+    pub(crate) fn try_lock(&self) -> Option<FairGuard<'_>> {
+        let mut t = self.turns();
+        if t.serving != t.next {
+            return None;
+        }
+        t.next += 1;
+        drop(t);
+        Some(FairGuard { lock: self, panicking: std::thread::panicking() })
+    }
+
     #[cfg(test)]
     fn waiting(&self) -> usize {
         self.turns().parked.len()

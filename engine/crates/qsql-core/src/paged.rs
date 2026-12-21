@@ -97,6 +97,10 @@ impl<T: Pod> PagedArray<T> {
         self.row
     }
 
+    pub fn keeps(&self) -> bool {
+        self.keep
+    }
+
     pub fn rows_per_page(&self) -> usize {
         self.per_page
     }
@@ -292,6 +296,20 @@ impl<T: Pod> PagedArray<T> {
         }
         s.mem = OnceLock::new();
         s.dirty = false;
+    }
+
+    /// End the array before page `pages`: the pages from there on go back to the store.
+    pub fn cut(&mut self, pages: usize, cp: &mut Checkpoint<'_>) {
+        for p in pages..self.slots.len() {
+            self.drop_page(p, cp);
+        }
+        self.slots.truncate(pages);
+        self.rows = self.rows.min(pages * self.per_page);
+    }
+
+    /// Pages the array has in the file.
+    pub fn written(&self) -> usize {
+        self.slots.iter().filter(|s| s.disk != 0).count()
     }
 
     /// Give every page back to the store (the array is being dropped) and empty the array.

@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -41,11 +41,17 @@ use crate::fusion::{self, Resolved};
 use crate::prof::{span, P};
 use crate::model::{AttrType, AttrValue, Channel, Details, DocumentInput, Fusion, FusionProfile, Hit, Plan, Query, Schema, SearchOutcome, StatsScope};
 use crate::retrieval::{self, Embedder};
-use crate::state::{Layout, Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
-use crate::table::{Fill, Overlay, RetrievalDef, TableOp, VectorSource, View};
+use crate::state::{Layout, OfRow, Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
+use crate::sql::OnFail;
+use crate::store::coord::{Coord, OsCoord};
+use crate::table::{Fill, Mark, Overlay, RetrievalDef, TableDef, TableOp, VectorSource, View};
 use crate::store::io::{FileIo, Io};
 use crate::store::{SparsePages, Store, StoreStats, PAGE, WAL_FRAME_HEADER};
 use crate::text::Analyzer;
+
+mod idle;
+mod share;
+pub use share::Sharing;
 
 /// The format of the files this engine writes. E12 and E13 (0.12.0, 0.13.0) changed nothing
 /// in the file: they write what 0.11.0 writes, and each opens the others' files. E14 opens
@@ -78,6 +84,9 @@ const CHECKPOINT_BYTES: u64 = 64 << 20;
 const CLOSE_FREE_SHARE: f64 = 0.1;
 const CLOSE_FREE_MIN: u32 = 16;
 const CLOSE_MOVE_MAX: u32 = 16 * 1024;
+/// In a file of at most this many pages (128 MiB) the close goes on for up to four rounds, not
+/// two, while a tenth is free: what the second round moves can leave more free than it took.
+const CLOSE_SMALL: u32 = 8 * 1024;
 /// The most compacting checkpoints a `VACUUM` runs (it stops when one finds nothing to do).
 const VACUUM_PASSES: usize = 8;
 /// With fewer free pages than this and no room for a checkpoint's own snapshot and directory,
@@ -151,6 +160,16 @@ pub struct Options {
     /// those versions refuse.
     #[doc(hidden)]
     pub layouts_before_e14: bool,
+    /// Whether the file may be open in other processes at the same time (see
+    /// `store::coord`); None: yes, unless it lies on a network file system, where it is
+    /// one process's at a time. Databases in memory and files given an `io` of their own are
+    /// never shared.
+    #[doc(hidden)]
+    pub processes: Option<bool>,
+    /// The locks and the shared memory of a simulated machine (`store::coord::SimCoord`),
+    /// with `io` the simulated file they share: for the simulations of several processes.
+    #[doc(hidden)]
+    pub coord: Option<Arc<dyn Coord>>,
 }
 
 /// See `Options.busy_timeout`.
@@ -194,6 +213,9 @@ pub fn acting_as<T>(owner: u64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The number the next opened database gets.
+static DATABASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Under a memory budget, each retrieval space may keep one part in this many of it as
 /// decoded posting runs.
 const WARM_SHARE: usize = 32;
@@ -221,6 +243,10 @@ enum LogOp {
     Retry(u32),
     /// A document's ACL and attributes change in place: space, document, groups, attributes.
     Meta(u32, String, Vec<String>, Vec<AttrValue>),
+    /// A Put in the space of a retrieval index whose chunks lie in the text of the row it was
+    /// made of (0.14.0): where each does (first byte, length), and its vector unless the row
+    /// has it too (`OfRow`). The row is the one committed before, or by this commit.
+    Row { space: u32, doc_id: String, version: i64, tenant: String, acl: Vec<String>, attrs: Vec<AttrValue>, chunks: Vec<(u32, u32, Vec<f32>)> },
 }
 
 /// A `LogOp` as a commit writes it: the same bytes, from the commit's own rows, texts and
@@ -241,6 +267,7 @@ enum LogRef<'a> {
     Failed(u32, &'a [(String, i64, u32)], &'a str),
     Retry(u32),
     Meta(u32, &'a str, &'a [String], &'a [AttrValue]),
+    Row { space: u32, doc_id: &'a str, version: i64, tenant: &'a str, acl: &'a [String], attrs: &'a [AttrValue], chunks: Vec<(u32, u32, &'a [f32])> },
 }
 
 /// One operation of a commit, in the order the commit logs and applies them.
@@ -257,21 +284,45 @@ fn plan(state: &State, steps: &mut [Step]) {
     }));
 }
 
+/// A commit ready to apply to the state it was prepared from.
+struct Prepared {
+    steps: Vec<Step>,
+    /// What a logged commit that also changes definitions says of its rows' documents: they
+    /// are made from the rows and the definitions as `steps` leave them. (A commit of rows
+    /// alone has nothing here: its documents are among the steps.)
+    rows: Vec<LogOp>,
+}
+
+impl From<Vec<Step>> for Prepared {
+    fn from(steps: Vec<Step>) -> Prepared {
+        Prepared { steps, rows: Vec::new() }
+    }
+}
+
 /// Apply a commit's operations. Each is let go as soon as the state holds what it brought:
 /// the state takes its own copy of the rows and the documents, and a large commit used to
 /// lie in memory twice until the last of it was applied.
-fn apply_steps(state: &mut State, steps: Vec<Step>, csn: u64) -> Result<()> {
+fn apply_steps(state: &mut State, commit: Prepared, csn: u64) -> Result<()> {
+    apply_each(state, commit.steps)?;
+    if !commit.rows.is_empty() {
+        let steps = documents_of_rows(state, commit.rows, &HashMap::new())?;
+        apply_each(state, planned(state, steps)?)?;
+    }
+    let _p = span(P::Finish);
+    state.finish(csn, MAINTENANCE_BUDGET)
+}
+
+fn apply_each(state: &mut State, steps: Vec<Step>) -> Result<()> {
     for s in steps {
         match s {
             Step::Space(o) => state.apply(&o)?,
             Step::Table(t) => {
                 let _p = span(P::TableApply);
-                state.apply_table(&t)?
+                state.apply_table_owned(t)?
             }
         }
     }
-    let _p = span(P::Finish);
-    state.finish(csn, MAINTENANCE_BUDGET)
+    Ok(())
 }
 
 /// The open write transaction: staged document operations, and the table changes its own
@@ -285,6 +336,11 @@ pub(crate) struct Txn {
     thread: Option<Weak<()>>,
     ops: Vec<Op>,
     pub(crate) overlay: Overlay,
+    /// The savepoints that are open, the innermost last: the name, the place to go back to,
+    /// and how many document operations there were.
+    savepoints: Vec<(String, Mark, usize)>,
+    /// It was begun by SAVEPOINT: releasing the first one commits it.
+    by_savepoint: bool,
 }
 
 impl Txn {
@@ -294,6 +350,11 @@ impl Txn {
     /// failed, until the process ended.
     fn abandoned(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| t.strong_count() == 0)
+    }
+
+    /// Where the latest savepoint of this name is.
+    fn place(&self, name: &str) -> Result<usize> {
+        self.savepoints.iter().rposition(|(n, ..)| n.eq_ignore_ascii_case(name)).ok_or_else(|| Error::Invalid(format!("no such savepoint: {name}")))
     }
 }
 
@@ -609,9 +670,16 @@ pub struct Core {
     /// thread that has just committed asks again and those it kept waiting are still waking
     /// up (see `FairLock`, which does the same for the commit lock).
     txn_line: Mutex<(u64, VecDeque<u64>)>,
-    busy_timeout: Duration,
+    /// Milliseconds.
+    busy_timeout: std::sync::atomic::AtomicU64,
+    /// A number no other open database of this process has.
+    pub(crate) id: u64,
+    /// The settings of who runs SQL without a session of their own.
+    pub(crate) session: crate::sql::Session,
     /// SQL texts already parsed.
     pub(crate) parsed: crate::sql::Parsed,
+    /// The functions programs gave to SQL.
+    pub(crate) functions: crate::sql::Functions,
     /// One commit at a time, in the order they asked (see `FairLock` for why the order).
     commit_lock: FairLock,
     recent: Mutex<RecentDecisions>,
@@ -641,6 +709,12 @@ pub struct Core {
     /// `embedded` is signalled when one is released. See `embed_batch`.
     embedding_now: Mutex<HashSet<u32>>,
     embedded: Condvar,
+    /// How the spaces made from here on are written (a state built anew needs it).
+    layout: Layout,
+    /// The other processes that have the file open, and how to keep up with them; None for
+    /// a file this process has alone.
+    share: Option<share::Share>,
+    idle: idle::Idle,
 }
 
 /// A retrieval index claimed for embedding (`Core::claim_embedding`); released when dropped,
@@ -648,10 +722,15 @@ pub struct Core {
 struct EmbedClaim<'a> {
     core: &'a Core,
     id: u32,
+    /// The index's claim among the processes of a shared file is held too.
+    shared: bool,
 }
 
 impl Drop for EmbedClaim<'_> {
     fn drop(&mut self) {
+        if self.shared {
+            self.core.unclaim_shared(self.id);
+        }
         self.core.embedding_now.lock().unwrap().remove(&self.id);
         self.core.embedded.notify_all();
     }
@@ -663,11 +742,23 @@ impl Drop for Core {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        self.stop_follower();
+        // a file shared with other processes: only the last of them to leave does what
+        // follows, and nobody opens the file meanwhile (INIT)
+        let leaving = self.last_to_leave();
+        // (one that cannot tell, a process killed in the simulation, does nothing)
+        let alone = if self.share.is_some() { leaving.as_ref().is_some_and(|(alone, _)| *alone) } else { true };
         // the log since the last checkpoint, and the last measurements, so the next open is
-        // fast and starts calibrated
-        if !self.poisoned.load(Atomic::SeqCst) {
-            if self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
-                let _ = self.checkpoint();
+        // fast and starts calibrated; a database in memory has no next open, and a file opened
+        // read-only is left as it is
+        if alone && !self.poisoned.load(Atomic::SeqCst) && !self.store.in_memory() && self.store.writable() {
+            // (shared: what the others committed since this process last looked is read first)
+            if self.share.is_some() || self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
+                if let Ok(_serial) = self.serial() {
+                    if self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
+                        let _ = self.checkpoint_locked();
+                    }
+                }
             }
             // what the log and the pages written over left free goes back to the file system,
             // from a session that wrote a checkpoint (for its commits, for a log it found, or
@@ -675,19 +766,25 @@ impl Drop for Core {
             // much of it is free: nothing is written to a file for having been looked at, and
             // an earlier version's file stays one that version opens. Its free pages go with
             // the next session that writes, or with VACUUM.
-            if !self.keep_free_pages && self.store.stats().checkpoints > 0 {
+            // (shared: by any of the processes that had it open)
+            if !self.keep_free_pages && (self.store.stats().checkpoints > 0 || self.cluster_wrote()) {
                 // the log kept for replicas ends with the session
-                self.store.set_log_retention(0);
+                self.end_retention();
                 let s = self.store.stats();
                 // free as well: the pages of the log's segment but one, which a compaction
                 // leaves it (a megabyte once a megabyte has been written to the file, and
                 // most of a file that holds little)
                 let free = s.pages - s.used_pages.min(s.pages) + self.store.log_gain();
                 if free >= CLOSE_FREE_MIN && free as f64 >= CLOSE_FREE_SHARE * s.pages as f64 {
-                    let _serial = self.commit_lock.lock();
-                    let _ = self.compact_locked(2, Some(CLOSE_MOVE_MAX), false);
+                    let passes = if s.pages <= CLOSE_SMALL { 4 } else { 2 };
+                    if let Ok(_serial) = self.serial() {
+                        let _ = self.compact_locked(passes, Some(CLOSE_MOVE_MAX), false);
+                    }
                 }
             }
+        }
+        if let Some((alone, _init)) = leaving {
+            self.left(alone);
         }
     }
 }
@@ -697,6 +794,9 @@ impl Drop for Core {
 /// outside the counting allocator's view of live bytes; measured at 15-20% of the live heap
 /// on Windows), so that the process stays within the budget, not just the engine's heap.
 const POOL_SHARE: f64 = 0.875;
+
+/// The file of a database shared with other processes, and the coordination with them.
+type Shared = (Arc<dyn Io>, Arc<dyn Coord>);
 
 /// A file another opener holds is busy, not broken.
 fn file_error(e: std::io::Error) -> Error {
@@ -732,6 +832,7 @@ impl std::ops::Deref for Database {
 impl Drop for Database {
     fn drop(&mut self) {
         self.stop_background();
+        self.core.stop_follower();
         // the engine closes (and checkpoints) when `core` is dropped after this
     }
 }
@@ -770,6 +871,18 @@ impl Database {
         }
     }
 
+    /// Stop the thread that keeps up with the other processes of the file, as if this one
+    /// were suspended between two statements (it keeps the checkpoint it reads pinned, and
+    /// its next statement still sees every commit), or start it again. For tests.
+    #[doc(hidden)]
+    pub fn set_following(&self, on: bool) {
+        if on {
+            Core::start_follower(&self.core);
+        } else {
+            self.core.stop_follower();
+        }
+    }
+
     /// Whether the background embedding thread is there.
     pub fn background_running(&self) -> bool {
         self.embedding.lock().unwrap().is_some()
@@ -781,6 +894,7 @@ impl Database {
             let (weak, signal) = (Arc::downgrade(&core), core.signal.clone());
             std::thread::Builder::new().name("qsql-embed".into()).spawn(move || embed_worker(weak, signal)).expect("spawn the embedding thread")
         });
+        Core::start_follower(&core);
         // work a generation or an asynchronous index left unfinished when the file was closed
         core.wake();
         Database { core, embedding: Mutex::new(embedding) }
@@ -809,7 +923,7 @@ fn embed_worker(core: Weak<Core>, signal: Signal) {
         }
         loop {
             let Some(core) = core.upgrade() else { return };
-            let step = core.embed_round();
+            let step = core.embed_round(false);
             drop(core);
             if signal.0.lock().unwrap().1 {
                 return;
@@ -843,7 +957,7 @@ fn embed_worker(core: Weak<Core>, signal: Signal) {
 }
 
 impl Core {
-    fn assemble(path: PathBuf, store: Arc<Store>, mut state: State, options: &Options) -> Self {
+    fn assemble(path: PathBuf, store: Arc<Store>, mut state: State, options: &Options, share: Option<share::Share>) -> Self {
         if let Some(budget) = options.memory_budget {
             // a small share of the budget for the decoded runs of the terms queries use most
             state.set_warm_cap((budget / WARM_SHARE).max(1 << 20));
@@ -865,8 +979,11 @@ impl Core {
             txn: Mutex::new(None),
             txn_over: Condvar::new(),
             txn_line: Mutex::new((0, VecDeque::new())),
-            busy_timeout: options.busy_timeout.unwrap_or(BUSY_TIMEOUT),
+            busy_timeout: std::sync::atomic::AtomicU64::new(options.busy_timeout.unwrap_or(BUSY_TIMEOUT).as_millis() as u64),
+            id: DATABASES.fetch_add(1, Atomic::Relaxed),
+            session: crate::sql::Session::new(true),
             parsed: Default::default(),
+            functions: Default::default(),
             commit_lock: FairLock::new(),
             recent: Mutex::new(RecentDecisions::default()),
             memory_budget: options.memory_budget,
@@ -888,12 +1005,40 @@ impl Core {
             query_vectors: Mutex::new(HashMap::new()),
             embedding_now: Mutex::new(HashSet::new()),
             embedded: Condvar::new(),
+            layout: if options.layouts_before_e14 { Layout::BEFORE_E14 } else { Layout::E14 },
+            share,
+            idle: idle::Idle::new(),
         }
+    }
+
+    /// The file and the coordination with other processes, when the file is to be shared
+    /// (see `Options.processes`): None opens it for this process alone.
+    fn sharing(path: &Path, options: &Options, create: bool) -> Result<Option<Shared>> {
+        if let Some(coord) = &options.coord {
+            let io = options.io.clone().ok_or_else(|| Error::Invalid("a simulated machine needs its simulated file".into()))?;
+            return Ok(Some((io, coord.clone())));
+        }
+        if options.io.is_some() || !options.processes.unwrap_or(share::SHARE_BY_DEFAULT) {
+            return Ok(None);
+        }
+        let file = if create { FileIo::create_shared(path) } else { FileIo::open_shared(path) }.map_err(file_error)?;
+        if file.remote() {
+            // locks and shared memory do not reach the other machines that may open it
+            return Ok(None);
+        }
+        let coord = OsCoord::open(path).map_err(file_error)?;
+        Ok(Some((Arc::new(file), Arc::new(coord))))
     }
 
     fn create_with(path: impl AsRef<Path>, schema: Schema, options: &Options) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         validate_schema(&schema)?;
+        if options.io.is_none() && options.coord.is_none() && path.exists() && std::fs::metadata(&path)?.len() > 0 {
+            return Err(Error::Invalid(format!("{} already exists; open it instead", path.display())));
+        }
+        if let Some((io, coord)) = Self::sharing(&path, options, true)? {
+            return Self::create_shared(path, schema, options, io, coord);
+        }
         let io: Arc<dyn Io> = match &options.io {
             Some(io) => io.clone(),
             None => {
@@ -907,14 +1052,38 @@ impl Core {
         store.set_log_retention(options.log_retain_bytes);
         let layout = if options.layouts_before_e14 { Layout::BEFORE_E14 } else { Layout::E14 };
         let state = State::new(schema, ANN_SEED, store.clone(), options.memory_budget.is_none(), layout)?;
-        let db = Self::assemble(path, store, state, options);
+        let db = Self::assemble(path, store, state, options, None);
         // the first checkpoint records the schema
         db.checkpoint()?;
         Ok(db)
     }
 
+    /// `create_with` for a file other processes may open: they wait (INIT) until its first
+    /// checkpoint is there.
+    fn create_shared(path: PathBuf, schema: Schema, options: &Options, io: Arc<dyn Io>, coord: Arc<dyn Coord>) -> Result<Self> {
+        let timeout = options.busy_timeout.unwrap_or(BUSY_TIMEOUT);
+        let init = share::Init::take(&*coord, &path, timeout)?;
+        if !coord.try_lock(crate::store::coord::PRESENT, crate::store::coord::Mode::Exclusive)? {
+            return Err(Error::Busy(format!("{} is being opened by another process as it is made", path.display())));
+        }
+        let store = Arc::new(Store::create(io, pool_pages(options.memory_budget, 0))?);
+        store.set_log_retention(options.log_retain_bytes);
+        let layout = if options.layouts_before_e14 { Layout::BEFORE_E14 } else { Layout::E14 };
+        let state = State::new(schema, ANN_SEED, store.clone(), options.memory_budget.is_none(), layout)?;
+        let joined = share::Share::join(coord.clone(), &store, true, &path, options.log_retain_bytes, options.read_only)?;
+        let db = Self::assemble(path, store, state, options, Some(joined));
+        // the first checkpoint records the schema
+        db.checkpoint()?;
+        share::present_shared(&*coord)?;
+        drop(init);
+        Ok(db)
+    }
+
     fn open_with(path: impl AsRef<Path>, options: &Options) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        if let Some((io, coord)) = Self::sharing(&path, options, false)? {
+            return Self::open_shared(path, options, io, coord);
+        }
         let io: Arc<dyn Io> = match &options.io {
             Some(io) => io.clone(),
             None => Arc::new(FileIo::open(&path).map_err(file_error)?),
@@ -935,7 +1104,44 @@ impl Core {
         store.wal_replay(|csn, payload| apply_logged(&mut state, csn, payload))?;
         let resident = state.resident_bytes();
         store.set_pool_budget(pool_pages(options.memory_budget, resident) * PAGE);
-        Ok(Self::assemble(path, store, state, options))
+        Ok(Self::assemble(path, store, state, options, None))
+    }
+
+    /// `open_with` for a file other processes may have open (see `share`).
+    fn open_shared(path: PathBuf, options: &Options, io: Arc<dyn Io>, coord: Arc<dyn Coord>) -> Result<Self> {
+        use crate::store::coord::{Mode, PRESENT};
+        let timeout = options.busy_timeout.unwrap_or(BUSY_TIMEOUT);
+        let init = share::Init::take(&*coord, &path, timeout)?;
+        let alone = coord.try_lock(PRESENT, Mode::Exclusive)?;
+        let keep = options.memory_budget.is_none();
+        let layout = if options.layouts_before_e14 { Layout::BEFORE_E14 } else { Layout::E14 };
+        let store = Arc::new(Store::open(io, pool_pages(options.memory_budget, 0))?);
+        store.set_log_retention(options.log_retain_bytes);
+        let (state, joined) = if alone {
+            // nobody else: the file is recovered as one process alone always did, and what
+            // was replayed is made durable before anyone is told of it
+            let snapshot = store.snapshot();
+            if snapshot.is_none() {
+                return Err(Error::Corrupt("snapshot".into(), "the file has no checkpoint".into()));
+            }
+            let mut state = State::restore(State::decode_snapshot(&store.read_blob(snapshot)?)?, store.clone(), keep, layout)?;
+            if state.csn != store.checkpoint_csn() {
+                return Err(Error::Corrupt("snapshot".into(), format!("snapshot at csn {} but the checkpoint says {}", state.csn, store.checkpoint_csn())));
+            }
+            let replayed = store.wal_replay(|csn, payload| apply_logged(&mut state, csn, payload))?;
+            share::recovered(&store, replayed)?;
+            let joined = share::Share::join(coord.clone(), &store, true, &path, options.log_retain_bytes, options.read_only)?;
+            share::present_shared(&*coord)?;
+            drop(init);
+            (state, joined)
+        } else {
+            let joined = share::Share::join(coord.clone(), &store, false, &path, options.log_retain_bytes, options.read_only)?;
+            let state = share::join_state(&store, &joined, init, keep, layout)?;
+            (state, joined)
+        };
+        let resident = state.resident_bytes();
+        store.set_pool_budget(pool_pages(options.memory_budget, resident) * PAGE);
+        Ok(Self::assemble(path, store, state, options, Some(joined)))
     }
 
     /// A logged operation as its commit applied it. `fresh` holds the analyzers of the spaces
@@ -957,7 +1163,10 @@ impl Core {
                     Some(a) => *a,
                     None => state.space(space).map_err(|_| Error::Corrupt("log".into(), format!("a document for the unknown space {space}")))?.analyzer,
                 };
-                Op::Put(PreparedDoc { doc_id, version, tenant, acl, attrs, chunks: chunks.into_iter().map(|(ordinal, text, vector)| prepare_chunk(analyzer, ordinal, text, vector, NONE)).collect() })
+                Op::Put(PreparedDoc { doc_id, version, tenant, acl, attrs, chunks: chunks.into_iter().map(|(ordinal, text, vector)| prepare_chunk(analyzer, ordinal, text, vector, NONE)).collect(), of_row: OfRow::Nothing })
+            }
+            LogOp::Row { space, doc_id, .. } => {
+                return Err(Error::Corrupt("log".into(), format!("retrieval index {space}: the row {doc_id} before the changes of its commit")));
             }
             LogOp::Delete(d) => Op::Delete(d),
             LogOp::Grant(d, g) => Op::Grant(d, g),
@@ -979,6 +1188,17 @@ impl Core {
             Step::Space(o) => (o.space, &o.op),
         };
         let inner = match op {
+            Op::Put(d) if d.of_row != OfRow::Nothing => {
+                return LogRef::Row {
+                    space,
+                    doc_id: &d.doc_id,
+                    version: d.version,
+                    tenant: &d.tenant,
+                    acl: &d.acl,
+                    attrs: &d.attrs,
+                    chunks: d.chunks.iter().filter_map(|c| c.at.map(|(from, len)| (from, len, if d.of_row == OfRow::TextsAndVector { &[][..] } else { &c.vector[..] }))).collect(),
+                };
+            }
             Op::Put(d) => LogRef::Put {
                 doc_id: &d.doc_id,
                 version: d.version,
@@ -1025,6 +1245,9 @@ impl Core {
     /// from then on, and its replicas stayed where they were without a word.)
     pub fn log_since(&self, after: u64) -> Result<Option<LogFrames>> {
         self.check_poison()?;
+        self.fresh()?;
+        // (no thread of this process moves the state or the log meanwhile)
+        let _follow = self.checkpoint_guards();
         let _serial = self.commit_lock.lock();
         let csn = self.state.read().unwrap().csn;
         if after > csn {
@@ -1037,7 +1260,7 @@ impl Core {
     /// and applied exactly as the primary did. `csn` must be the next one.
     pub fn apply_log(&self, csn: u64, payload: &[u8]) -> Result<()> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock();
+        let _serial = self.serial()?;
         {
             let mut txn = self.txn.lock().unwrap();
             self.end_abandoned(&mut txn);
@@ -1049,17 +1272,12 @@ impl Core {
         if csn != current + 1 {
             return Err(Error::Invalid(format!("log frame {csn} does not follow {current}")));
         }
-        // decode before writing anything, so a bad frame leaves no trace
-        let _: Vec<LogOp> = decode("log frame", payload)?;
-        self.store.wal_append(csn, payload)?;
-        let applied = {
-            let mut st = self.state.write().unwrap();
-            apply_logged(&mut st, csn, payload)
-        };
-        if let Err(e) = applied {
-            self.poisoned.store(true, Atomic::SeqCst);
-            return Err(e);
-        }
+        // decoded and prepared before anything is written, so a bad frame leaves no trace
+        let steps = prepare_logged(&self.state.read().unwrap(), csn, payload)?;
+        let mut frame = Vec::with_capacity(WAL_FRAME_HEADER + payload.len());
+        frame.resize(WAL_FRAME_HEADER, 0);
+        frame.extend_from_slice(payload);
+        self.append_and_apply(csn, frame, steps)?;
         self.maybe_checkpoint();
         Ok(())
     }
@@ -1081,6 +1299,7 @@ impl Core {
     pub(crate) fn set_profile(&self, space: u32, json: Option<&str>) -> Result<()> {
         self.check_poison()?;
         if self.read_only {
+            self.check_writable()?;
             return Err(Error::Invalid("this database is a read-only replica".into()));
         }
         json.map(FusionProfile::parse).transpose()?;
@@ -1092,6 +1311,7 @@ impl Core {
 
     /// The installed fusion profile, as written.
     pub fn fusion_profile(&self) -> Option<String> {
+        let _ = self.fresh();
         self.state.read().unwrap().base().profile.as_ref().map(|(j, _)| j.clone())
     }
 
@@ -1099,7 +1319,7 @@ impl Core {
     /// transaction stages (a fusion profile, vectors that arrived for waiting chunks).
     fn commit_direct(&self, steps: Vec<Step>) -> Result<u64> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock();
+        let _serial = self.serial()?;
         self.commit_locked(steps)
     }
 
@@ -1113,15 +1333,8 @@ impl Core {
             plan(&st, &mut steps);
             st.csn + 1
         };
-        self.store.wal_append_frame(csn, encode_frame(&steps))?;
-        let applied = {
-            let mut state = self.state.write().unwrap();
-            apply_steps(&mut state, steps, csn)
-        };
-        if let Err(e) = applied {
-            self.poisoned.store(true, Atomic::SeqCst);
-            return Err(e);
-        }
+        let frame = encode_frame(&steps);
+        self.append_and_apply(csn, frame, steps.into())?;
         self.maybe_checkpoint();
         Ok(csn)
     }
@@ -1249,7 +1462,7 @@ impl Core {
     /// embeds something else in the same round, another chunk or `CANARY`. When it fails for
     /// everything, the chunks keep waiting.
     pub fn embed_step(&self) -> Result<EmbedProgress> {
-        self.embed_round().map(|(p, _)| p)
+        self.embed_round(true).map(|(p, _)| p)
     }
 
     /// `embed_step`, and whether it caught up with the writers: it embedded something, less
@@ -1266,8 +1479,12 @@ impl Core {
     /// Not while a generation is being built or waits for its switch: a switch embeds what
     /// is left itself only when that is little (`CATCH_UP`), so there the thread stays as
     /// close behind the writers as it can.
-    fn embed_round(&self) -> Result<(EmbedProgress, bool)> {
+    ///
+    /// `wait`: for a retrieval index another process embeds now, wait for its batch (the
+    /// background thread leaves the index to it instead).
+    fn embed_round(&self, wait: bool) -> Result<(EmbedProgress, bool)> {
         self.check_poison()?;
+        self.fresh()?;
         let mut out = EmbedProgress::default();
         if self.read_only {
             return Ok((out, false));
@@ -1288,7 +1505,7 @@ impl Core {
         let mut partial = true;
         for def in defs {
             let before = out.embedded + out.failed;
-            if self.embed_batch(&def, &mut out)? {
+            if self.embed_batch(&def, &mut out, wait)? {
                 active.push(def.id);
             }
             partial &= out.embedded + out.failed - before < EMBED_BATCH;
@@ -1305,14 +1522,25 @@ impl Core {
     }
 
     /// Claim retrieval index `id` for embedding, after the thread that holds it (if any) has
-    /// committed its batch.
-    fn claim_embedding(&self, id: u32) -> EmbedClaim<'_> {
+    /// committed its batch; where the file is shared, after the process that holds it has
+    /// (with `wait`, for up to the busy timeout; without, the claim is not had then: None).
+    fn claim_embedding(&self, id: u32, wait: bool) -> Result<Option<EmbedClaim<'_>>> {
         let mut now = self.embedding_now.lock().unwrap();
         while now.contains(&id) {
             now = self.embedded.wait(now).unwrap();
         }
         now.insert(id);
-        EmbedClaim { core: self, id }
+        drop(now);
+        let mut claim = EmbedClaim { core: self, id, shared: false };
+        if self.share.is_some() {
+            if !self.claim_shared(id, wait)? {
+                return Ok(None);
+            }
+            claim.shared = true;
+            // the vectors of the process that had it are published by now
+            self.fresh()?;
+        }
+        Ok(Some(claim))
     }
 
     /// One batch of embeddings for one index (one generation of it): up to `EMBED_BATCH`
@@ -1343,17 +1571,18 @@ impl Core {
     /// alone happened to hold a good one (minutes, with the pauses of the background thread),
     /// and rejected texts filling the head of the queue kept everything behind them waiting
     /// for good.
-    fn embed_batch(&self, def: &Arc<RetrievalDef>, out: &mut EmbedProgress) -> Result<bool> {
+    fn embed_batch(&self, def: &Arc<RetrievalDef>, out: &mut EmbedProgress, wait: bool) -> Result<bool> {
         type Item = (String, i64, u32, String);
         let model = def.model.clone().unwrap_or_default();
         let Some(embedder) = self.embedder(&model) else { return Ok(false) };
-        let _claim = self.claim_embedding(def.id);
+        // another process embeds this index's chunks now: they are not sent twice
+        let Some(_claim) = self.claim_embedding(def.id, wait)? else { return Ok(true) };
         let batch: Vec<Item> = {
             let st = self.state.read().unwrap();
-            match st.space(def.id) {
-                Ok(sp) => sp.waiting(EMBED_BATCH)?,
-                Err(_) => return Ok(true),
+            if st.space(def.id).is_err() {
+                return Ok(true);
             }
+            st.waiting(def.id, EMBED_BATCH)?
         };
         if batch.is_empty() {
             // nothing waits for the model: what it last failed for is no longer this index's
@@ -1494,7 +1723,7 @@ impl Core {
                 return Ok(());
             }
             let mut step = EmbedProgress::default();
-            if !self.embed_batch(&def, &mut step)? || step.embedded + step.failed == 0 {
+            if !self.embed_batch(&def, &mut step, true)? || step.embedded + step.failed == 0 {
                 // no model here, or it answers nothing now: the switch reports what waits
                 return Ok(());
             }
@@ -1527,7 +1756,7 @@ impl Core {
         };
         let mut passed = 0;
         for (def, after, rows) in filling {
-            let _serial = self.commit_lock.lock();
+            let _serial = self.serial()?;
             let started = Instant::now();
             let batch = {
                 let st = self.state.read().unwrap();
@@ -1547,7 +1776,7 @@ impl Core {
             };
             let mut analyzers = HashMap::new();
             analyzers.insert(def.id, Analyzer::by_name(&def.analyzer)?);
-            analyze_all(&mut ops, &analyzers);
+            analyze_all(puts(&mut ops, &analyzers));
             let mut steps: Vec<Step> = ops.into_iter().map(Step::Space).collect();
             steps.push(Step::Table(TableOp::Filled { id: def.id, after: last.or(after), rows: rows + n, done }));
             self.commit_locked(steps)?;
@@ -1582,19 +1811,20 @@ impl Core {
             if sp.doc_slots(&name)?.is_empty() {
                 let row = table.decode(&r.full()?, usize::MAX)?;
                 let doc = retrieval::row_doc(def, &table, k, &row)?;
+                let of_row = of_row(def, &table, k, &doc);
                 let own = doc.vector;
                 let chunks = doc
                     .chunks
                     .into_iter()
                     .enumerate()
-                    .map(|(i, text)| {
-                        bytes += text.len();
+                    .map(|(i, place)| {
+                        bytes += place.len();
                         // a model's vectors come afterwards, in the background
                         let vector = if matches!(def.vectors, VectorSource::Column(_)) { own.clone().unwrap_or_default() } else { Vec::new() };
-                        PreparedChunk { ordinal: i as u32, text, vector, terms: Default::default(), len: 0, part: NONE }
+                        chunk_of_row(i, &doc.text, place, of_row, vector)
                     })
                     .collect();
-                ops.push(SpaceOp { space: def.id, op: Op::Put(PreparedDoc { doc_id: doc.name, version: csn as i64, tenant: doc.tenant, acl: doc.acl, attrs: doc.attrs, chunks }) });
+                ops.push(SpaceOp { space: def.id, op: Op::Put(PreparedDoc { doc_id: doc.name, version: csn as i64, tenant: doc.tenant, acl: doc.acl, attrs: doc.attrs, chunks, of_row }) });
             }
             n += 1;
             last = Some(k.to_vec());
@@ -1607,6 +1837,7 @@ impl Core {
     /// The failed chunks of a retrieval index wait for an embedding again.
     pub(crate) fn retry_failed(&self, space: u32) -> Result<()> {
         if self.read_only {
+            self.check_writable()?;
             return Err(Error::Invalid("this database is a read-only replica".into()));
         }
         self.commit_direct(vec![Step::Space(SpaceOp { space, op: Op::Retry })])?;
@@ -1716,6 +1947,7 @@ impl Core {
     }
 
     pub fn schema(&self) -> Schema {
+        let _ = self.fresh();
         self.state.read().unwrap().base().schema.clone()
     }
 
@@ -1731,12 +1963,46 @@ impl Core {
         if txn.as_ref().is_some_and(Txn::abandoned) {
             *txn = None;
             self.txn_over.notify_all();
+            self.txn_ended(txn);
         }
     }
 
+    /// How long a writer waits for its turn.
+    pub fn busy_timeout(&self) -> Duration {
+        Duration::from_millis(self.busy_timeout.load(Atomic::Relaxed))
+    }
+
+    pub fn set_busy_timeout(&self, timeout: Duration) {
+        self.busy_timeout.store(timeout.as_millis() as u64, Atomic::Relaxed);
+    }
+
+    /// The file's path, empty for a database in memory.
+    pub fn file_name(&self) -> String {
+        if self.in_memory() {
+            return String::new();
+        }
+        self.path.to_string_lossy().into_owned()
+    }
+
+    /// Whether the database lives in memory only (`store::io::MemIo`).
+    pub fn in_memory(&self) -> bool {
+        self.store.in_memory()
+    }
+
     pub fn begin(&self) -> Result<()> {
+        let deadline = Instant::now() + self.busy_timeout();
+        self.begin_here(deadline)?;
+        // and, where the file is shared, the write transaction of the file
+        self.begin_shared(deadline)
+    }
+
+    /// `begin` among the threads of this process.
+    fn begin_here(&self, deadline: Instant) -> Result<()> {
         self.check_poison()?;
+        crate::sql::not_inside(self)?;
         if self.read_only {
+            // a file opened read-only says so; a replica says where its commits come from
+            self.check_writable()?;
             return Err(Error::Invalid("this database is a read-only replica; commits arrive from its primary".into()));
         }
         let owner = me();
@@ -1745,7 +2011,7 @@ impl Core {
         let thread = ACTING.with(|a| a.get()).is_none().then(|| ALIVE.try_with(Arc::downgrade).unwrap_or_default());
         // one writer at a time, in the order they asked: wait for the transactions of the
         // threads before this one to end
-        let deadline = Instant::now() + self.busy_timeout;
+        let timeout = self.busy_timeout();
         // this call's number in `txn_line`, once it has had to wait
         let mut place: Option<u64> = None;
         loop {
@@ -1773,7 +2039,7 @@ impl Core {
                     }
                     drop(line);
                     let catalog = self.state.read().unwrap().tables.catalog.clone();
-                    *txn = Some(Txn { owner, thread, ops: Vec::new(), overlay: Overlay::new(catalog) });
+                    *txn = Some(Txn { owner, thread, ops: Vec::new(), overlay: Overlay::new(catalog), savepoints: Vec::new(), by_savepoint: false });
                     return Ok(());
                 }
                 Some(t) if t.owner == owner => {
@@ -1785,7 +2051,7 @@ impl Core {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         leave(&mut line);
-                        return Err(Error::Busy(format!("another thread has held the write transaction for {:?}; this one gave up waiting", self.busy_timeout)));
+                        return Err(Error::Busy(format!("another thread has held the write transaction for {timeout:?}; this one gave up waiting")));
                     }
                     if place.is_none() {
                         let number = line.0;
@@ -1834,7 +2100,12 @@ impl Core {
                 Ok(v)
             }
             Err(e) => {
-                let _ = self.rollback();
+                // (INSERT OR FAIL: the rows before the one that failed stay)
+                if self.txn.lock().unwrap().as_ref().is_some_and(|t| t.overlay.after == Some(OnFail::Fail)) {
+                    self.commit_or_rollback("the statement was not applied")?;
+                } else if self.in_transaction() {
+                    let _ = self.rollback();
+                }
                 Err(e)
             }
         }
@@ -1858,25 +2129,108 @@ impl Core {
 
     /// Run one statement that changes tables: `f` reads the committed state and changes the
     /// transaction's overlay; if it fails, the statement's changes are taken back and the
-    /// transaction stays open.
-    pub(crate) fn write_tables<T>(&self, f: impl FnOnce(&State, &mut Overlay) -> Result<T>) -> Result<T> {
+    /// transaction stays open (unless the statement says otherwise: `Overlay::after`).
+    /// `schema`: it may change the catalog.
+    pub(crate) fn write_tables<T>(&self, schema: bool, f: impl FnOnce(&State, &mut Overlay) -> Result<T>) -> Result<T> {
+        let (mut f, mut out) = (Some(f), None);
+        self.write_each(schema, std::iter::once(()), |st, ov, ()| {
+            let Some(f) = f.take() else { return Ok(()) };
+            out = Some(f(st, ov)?);
+            Ok(())
+        })?;
+        out.ok_or(Error::NoTransaction)
+    }
+
+    /// The same for a statement that runs once for each of `items`, up to the first run that
+    /// fails: what the runs before it did stays. (Nobody else gets at the transaction or the
+    /// committed state in between, so `items` are some hundred at a time.)
+    pub(crate) fn write_each<I>(&self, schema: bool, items: impl Iterator<Item = I>, mut f: impl FnMut(&State, &mut Overlay, I) -> Result<()>) -> Result<()> {
         self.check_poison()?;
+        self.fresh()?;
         let owner = me();
         let mut txn = self.txn.lock().unwrap();
         let t = txn.as_mut().filter(|t| t.owner == owner).ok_or(Error::NoTransaction)?;
-        let st = self.state.read().unwrap();
-        t.overlay.begin_statement();
-        let out = f(&st, &mut t.overlay);
-        if out.is_err() {
-            t.overlay.rollback_statement();
+        let mut out = Ok(());
+        {
+            let st = self.state.read().unwrap();
+            for item in items {
+                let mark = t.overlay.mark(schema);
+                t.overlay.after = None;
+                out = f(&st, &mut t.overlay, item);
+                match t.overlay.after {
+                    _ if out.is_ok() => continue,
+                    Some(OnFail::Fail) => {}
+                    _ => t.overlay.back_to(&mark),
+                }
+                break;
+            }
+        }
+        if out.is_err() && t.overlay.after == Some(OnFail::Rollback) {
+            *txn = None;
+            self.txn_over.notify_all();
+            self.txn_ended(&txn);
         }
         out
+    }
+
+    /// `SAVEPOINT name`: a place in the transaction to go back to. Outside a transaction it
+    /// begins one, which the RELEASE of this savepoint commits.
+    pub fn savepoint(&self, name: &str) -> Result<()> {
+        let begun = !self.in_transaction();
+        if begun {
+            self.begin()?;
+        }
+        self.in_txn(|t| {
+            t.by_savepoint |= begun;
+            let mark = t.overlay.mark(true);
+            t.savepoints.push((name.to_string(), mark, t.ops.len()));
+            t.overlay.savepoints = t.savepoints.len();
+            Ok(())
+        })
+    }
+
+    /// `RELEASE name`: the savepoint is forgotten with those after it, and what was done since
+    /// stays. Returns whether that was the end of a transaction that SAVEPOINT began.
+    pub fn release(&self, name: &str) -> Result<bool> {
+        let ends = self.in_txn(|t| {
+            let at = t.place(name)?;
+            if at == 0 && t.by_savepoint {
+                return Ok(true);
+            }
+            t.savepoints.truncate(at);
+            t.overlay.savepoints = at;
+            Ok(false)
+        })?;
+        if ends {
+            self.commit()?;
+        }
+        Ok(ends)
+    }
+
+    /// `ROLLBACK TO name`: what was done since the savepoint is taken back; it stays open.
+    pub fn rollback_to(&self, name: &str) -> Result<()> {
+        self.in_txn(|t| {
+            let at = t.place(name)?;
+            t.savepoints.truncate(at + 1);
+            let (_, mark, ops) = &t.savepoints[at];
+            t.overlay.back_to(mark);
+            t.ops.truncate(*ops);
+            t.overlay.savepoints = at + 1;
+            Ok(())
+        })
+    }
+
+    fn in_txn<T>(&self, f: impl FnOnce(&mut Txn) -> Result<T>) -> Result<T> {
+        let owner = me();
+        f(self.txn.lock().unwrap().as_mut().filter(|t| t.owner == owner).ok_or(Error::NoTransaction)?)
     }
 
     /// Run one reading statement over one consistent state; with `own`, through the open
     /// transaction's uncommitted table changes.
     pub(crate) fn read_tables<T>(&self, own: bool, f: impl FnOnce(&State, Option<&Overlay>) -> Result<T>) -> Result<T> {
         self.check_poison()?;
+        self.fresh()?;
+        self.idle.statement();
         let out = {
             // the caller's own open transaction is read through; without one the statement
             // reads the committed state and holds nothing that another reader needs (before
@@ -1912,6 +2266,7 @@ impl Core {
     }
 
     pub fn rollback(&self) -> Result<()> {
+        crate::sql::not_inside(self)?;
         let owner = me();
         let mut txn = self.txn.lock().unwrap();
         if !txn.as_ref().is_some_and(|t| t.owner == owner) {
@@ -1919,6 +2274,7 @@ impl Core {
         }
         *txn = None;
         self.txn_over.notify_all();
+        self.txn_ended(&txn);
         Ok(())
     }
 
@@ -1934,19 +2290,47 @@ impl Core {
     /// COMMIT`, and a file that was only read in that way had been written to.)
     pub fn commit(&self) -> Result<u64> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock();
+        crate::sql::not_inside(self)?;
         let owner = me();
+        if self.share.is_some() && self.txn.lock().unwrap().as_ref().is_some_and(|t| t.owner == owner && t.ops.is_empty() && t.overlay.is_empty()) {
+            // a transaction that changed nothing asks no other process for anything
+            let mut txn = self.txn.lock().unwrap();
+            *txn = None;
+            self.txn_over.notify_all();
+            self.txn_ended(&txn);
+            drop(txn);
+            return Ok(self.state.read().unwrap().csn);
+        }
+        let _serial = self.serial()?;
         let mut guard = self.txn.lock().unwrap();
         let (derived, waiting) = {
             let _p = span(P::Derive);
-            self.derive(&guard.as_ref().filter(|t| t.owner == owner).ok_or(Error::NoTransaction)?.overlay)?
+            let t = guard.as_ref().filter(|t| t.owner == owner).ok_or(Error::NoTransaction)?;
+            crate::sql::check_owed(&self.state.read().unwrap(), &t.overlay)?;
+            self.derive(&t.overlay)?
         };
         let Txn { ops, overlay, .. } = guard.take().expect("checked above");
         drop(guard);
         // the next writer may begin: its commit waits for this one's (the commit lock)
         self.txn_over.notify_all();
+        // the file's write transaction goes back once this commit is published, however
+        // this ends
+        let _txn_end = TxnEnd(self);
         let mut steps: Vec<Step> = ops.into_iter().map(|op| Step::Space(SpaceOp { space: 0, op })).collect();
-        steps.extend(overlay.into_ops().into_iter().map(Step::Table));
+        // what is temporary is not logged, and a transaction of nothing else is no commit
+        let all = overlay.into_ops();
+        let (temp, lasting): (Vec<TableOp>, Vec<TableOp>) = if all.iter().any(TableOp::is_temp) { all.into_iter().partition(TableOp::is_temp) } else { (Vec::new(), all) };
+        if !temp.is_empty() {
+            let mut state = self.state.write().unwrap();
+            for op in &temp {
+                if let Err(e) = state.tables.apply(op) {
+                    self.poisoned.store(true, Atomic::SeqCst);
+                    return Err(e);
+                }
+            }
+        }
+        steps.reserve(lasting.len());
+        steps.extend(lasting.into_iter().map(Step::Table));
         if steps.is_empty() && derived.is_empty() {
             return Ok(self.state.read().unwrap().csn);
         }
@@ -1967,20 +2351,7 @@ impl Core {
             let _p = span(P::LogEncode);
             encode_frame(&steps)
         };
-        {
-            let _p = span(P::WalAppend);
-            self.store.wal_append_frame(csn, frame)?;
-        }
-        let applied = {
-            let _p = span(P::Apply);
-            let mut state = self.state.write().unwrap();
-            apply_steps(&mut state, steps, csn)
-        };
-        if let Err(e) = applied {
-            // the commit is durable; the state in memory is not trusted any more
-            self.poisoned.store(true, Atomic::SeqCst);
-            return Err(e);
-        }
+        self.append_and_apply(csn, frame, steps.into())?;
         if waiting {
             self.wake();
         }
@@ -2030,15 +2401,16 @@ impl Core {
                         retrieval::row_doc(def, table, key, row)?
                     };
                     let old: HashMap<String, Option<Vec<f32>>> = match (space, def.vectors) {
-                        (Some(sp), VectorSource::Model { .. }) => sp.doc_chunks(&doc.name)?.into_iter().collect(),
+                        (Some(_), VectorSource::Model { .. }) => st.doc_chunks(def.id, &doc.name)?.into_iter().collect(),
                         _ => HashMap::new(),
                     };
+                    let of_row = of_row(def, table, key, &doc);
                     let mut chunks = Vec::with_capacity(doc.chunks.len());
-                    for (i, text) in doc.chunks.into_iter().enumerate() {
+                    for (i, place) in doc.chunks.into_iter().enumerate() {
                         let vector = match def.vectors {
                             VectorSource::None => Vec::new(),
                             VectorSource::Column(_) => doc.vector.clone().unwrap_or_default(),
-                            VectorSource::Model { asynchronous } => match old.get(&text) {
+                            VectorSource::Model { asynchronous } => match old.get(&doc.text[place.clone()]) {
                                 Some(Some(v)) => v.clone(),
                                 _ if asynchronous || !serving => {
                                     waiting = true;
@@ -2051,9 +2423,9 @@ impl Core {
                             },
                         };
                         // analyzed below, every chunk of the commit together
-                        chunks.push(PreparedChunk { ordinal: i as u32, text, vector, terms: Default::default(), len: 0, part: NONE });
+                        chunks.push(chunk_of_row(i, &doc.text, place, of_row, vector));
                     }
-                    ops.push(SpaceOp { space: def.id, op: Op::Put(PreparedDoc { doc_id: doc.name, version: 0, tenant: doc.tenant, acl: doc.acl, attrs: doc.attrs, chunks }) });
+                    ops.push(SpaceOp { space: def.id, op: Op::Put(PreparedDoc { doc_id: doc.name, version: 0, tenant: doc.tenant, acl: doc.acl, attrs: doc.attrs, chunks, of_row }) });
                     Ok(())
                 };
                 match space {
@@ -2070,7 +2442,7 @@ impl Core {
                                     let row = table.decode(bytes, usize::MAX)?;
                                     if let Some(o) = &old {
                                         let before = table.decode(o, usize::MAX)?;
-                                        let changed: Vec<u32> = (0..row.len() as u32).filter(|&c| def.reads(c) && before.get(c as usize) != row.get(c as usize)).collect();
+                                        let changed: Vec<u32> = (0..row.len() as u32).filter(|&c| def.reads(c) && !same(before.get(c as usize), row.get(c as usize))).collect();
                                         if changed.is_empty() {
                                             continue;
                                         }
@@ -2097,7 +2469,7 @@ impl Core {
                 }
             }
         }
-        analyze_all(&mut ops, &analyzers);
+        analyze_all(puts(&mut ops, &analyzers));
         for (def, want) in wants {
             let model = def.model.clone().unwrap_or_default();
             let embedder = self.embedder(&model).ok_or_else(|| {
@@ -2148,12 +2520,16 @@ impl Core {
     /// the memory-only changes exceed a quarter of the budget, and on close.
     pub fn checkpoint(&self) -> Result<()> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock();
+        crate::sql::not_inside(self)?;
+        self.check_writable()?;
+        let _serial = self.serial()?;
         self.checkpoint_locked()
     }
 
     fn checkpoint_locked(&self) -> Result<()> {
         let _p = span(P::Checkpoint);
+        let _guards = self.checkpoint_guards();
+        self.before_checkpoint()?;
         let mut st = self.state.write().unwrap();
         let mut cp = self.store.checkpoint();
         let bytes = st.checkpoint(&mut cp)?;
@@ -2161,8 +2537,9 @@ impl Core {
             let _p = span(P::CpFinish);
             cp.finish(&bytes, st.csn)?
         };
-        // no reader holds a reference to the old pages: they take the state's read lock
-        self.store.release(released);
+        // no reader of this process holds a reference to the old pages: they take the
+        // state's read lock (other processes' readers pin the checkpoint before)
+        self.checkpoint_written(released)?;
         if self.memory_budget.is_some() {
             self.store.set_pool_budget(pool_pages(self.memory_budget, st.resident_bytes()) * PAGE);
         }
@@ -2184,13 +2561,19 @@ impl Core {
     /// the log only had to be written into pages first and no free ones took them.
     pub fn vacuum(&self) -> Result<u64> {
         self.check_poison()?;
-        let _serial = self.commit_lock.lock();
+        crate::sql::not_inside(self)?;
+        self.check_writable()?;
+        let _serial = self.serial()?;
         let before = self.store.file_len()?;
         // what a version before E14 wrote in the layouts it had is written as now, which
         // takes less room: in one checkpoint, so that the file holds each part either way
         let bring_up = self.state.write().unwrap().bring_up();
+        // the values of columns that were dropped leave their rows
+        let purged = self.state.write().unwrap().tables.purge()?;
+        // and the vectors of rows that are gone do not keep pages that others could leave
+        let packed = self.state.write().unwrap().pack_vectors()?;
         // what is in memory only goes to the file first; the pages it replaces become free
-        if bring_up || self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
+        if bring_up || purged || packed || self.store.wal_bytes_since_checkpoint() > 0 || self.unsaved_measurements() {
             if let Err(e) = self.checkpoint_locked() {
                 if bring_up {
                     // a part of it is in memory as it would have been written: no later
@@ -2201,7 +2584,30 @@ impl Core {
             }
         }
         self.compact_locked(VACUUM_PASSES, None, true)?;
+        // (shared: once the others have let go of the checkpoints before)
+        self.cut_after_others(Instant::now() + self.busy_timeout())?;
         Ok(before.saturating_sub(self.store.file_len()?))
+    }
+
+    /// Write a copy of the database to `out`, as of its latest commit; returns the bytes
+    /// written. The copy is a file of this format that opens like the original after a crash
+    /// at this moment (its log is replayed). Commits and checkpoints wait while it is written;
+    /// readers do not, and an open transaction stays open (its changes are not in the copy).
+    /// Nothing is written to this database's own file.
+    pub fn backup(&self, out: &mut dyn std::io::Write) -> Result<u64> {
+        self.check_poison()?;
+        crate::sql::not_inside(self)?;
+        let _serial = self.serial()?;
+        self.store.copy_to(out)
+    }
+
+    /// A file opened read-only refuses what would write it, before anything is tried: a
+    /// write that failed would leave the database unusable until it is opened again.
+    fn check_writable(&self) -> Result<()> {
+        if self.store.writable() {
+            return Ok(());
+        }
+        Err(Error::Invalid("attempt to write a readonly database: it was opened read-only".into()))
     }
 
     /// Whether a space holds measurements of its queries that no checkpoint has written.
@@ -2237,16 +2643,22 @@ impl Core {
             if sparse.is_empty() && !self.store.compaction_due(stuck) {
                 break;
             }
+            let guards = self.checkpoint_guards();
+            self.before_checkpoint()?;
             let mut st = self.state.write().unwrap();
             let mut cp = self.store.compaction(max_pages, stuck, leave, sparse);
             let bytes = st.checkpoint(&mut cp)?;
             let released = cp.finish(&bytes, st.csn)?;
             let (moved, was_stuck) = (released.moved(), stuck);
             stuck = released.stuck();
-            self.store.release(released);
+            self.checkpoint_written(released)?;
             drop(st);
-            self.store.pack_kept_log()?;
+            // (the log kept for replicas is read by other processes too, where they found it)
+            if !self.others() {
+                self.store.pack_kept_log()?;
+            }
             self.store.truncate_tail()?;
+            drop(guards);
             let s = self.store.stats();
             // nothing moved, nothing new that could, and the file as long as it was: that was
             // it. As the file closes, a megabyte of free pages is not worth another round,
@@ -2312,7 +2724,7 @@ impl Core {
             chunks.push(prepare_chunk(self.analyzer, c.ordinal, c.text, c.vector, NONE));
         }
         let acl: BTreeSet<String> = doc.acl.into_iter().collect();
-        Ok(PreparedDoc { doc_id: doc.doc_id, version: doc.version, tenant: doc.tenant, acl: acl.into_iter().collect(), attrs, chunks })
+        Ok(PreparedDoc { doc_id: doc.doc_id, version: doc.version, tenant: doc.tenant, acl: acl.into_iter().collect(), attrs, chunks, of_row: OfRow::Nothing })
     }
 
     // ---- reads ----
@@ -2570,12 +2982,18 @@ impl Core {
     }
 
     pub fn search(&self, q: &Query) -> Result<SearchOutcome> {
+        self.fresh()?;
         let out = {
             let st = self.state.read().unwrap();
             self.search_in(st.base(), q, None)
         };
         self.rebudget();
         out
+    }
+
+    /// What the database may take of the memory, as it was opened.
+    pub(crate) fn memory_budget(&self) -> Option<usize> {
+        self.memory_budget
     }
 
     /// Size the page pool to what the budget leaves after the structures resident right now.
@@ -2674,6 +3092,7 @@ impl Core {
 
     /// The text of a live chunk, or None if there is no such chunk.
     pub fn chunk_text(&self, chunk_id: &str) -> Result<Option<String>> {
+        self.fresh()?;
         let state = self.state.read().unwrap();
         let st = state.base();
         match st.slot_of(chunk_id)? {
@@ -2686,6 +3105,7 @@ impl Core {
     /// whose every term has its posting and "dense" the members of the approximate index.
     pub fn scan(&self, channel: &str) -> Result<Vec<(String, String, i64)>> {
         self.check_poison()?;
+        self.fresh()?;
         let state = self.state.read().unwrap();
         let st = state.base();
         match channel {
@@ -2697,6 +3117,7 @@ impl Core {
     }
 
     pub fn acl_pairs(&self) -> Result<Vec<(String, String)>> {
+        self.fresh()?;
         self.state.read().unwrap().base().acl_pairs()
     }
 
@@ -2705,6 +3126,7 @@ impl Core {
     /// Where the bytes of the file are, as of the last checkpoint: one line per kind of data
     /// (megabytes, items), then how the file's pages are used.
     pub fn storage_report(&self) -> String {
+        let _ = self.fresh();
         let st = self.state.read().unwrap();
         let mut out = String::new();
         let mut section = |title: String, rows: Result<Vec<(String, u64, u64)>>| match rows {
@@ -2739,7 +3161,10 @@ impl Core {
     }
 
     pub fn check(&self) -> Result<()> {
-        for (id, sp) in self.state.read().unwrap().spaces() {
+        self.fresh()?;
+        let st = self.state.read().unwrap();
+        st.check_rows()?;
+        for (id, sp) in st.spaces() {
             sp.check_ann().map_err(|e| Error::Corrupt(format!("the approximate index of space {id}"), e))?;
             sp.check_lexical().map_err(|e| Error::Corrupt(format!("the lexical index of space {id}"), e))?;
         }
@@ -2747,6 +3172,8 @@ impl Core {
     }
 
     pub fn status(&self) -> Status {
+        // (a statement that cannot follow says so itself; status reports what there is)
+        let _ = self.fresh();
         let retrieval = self.retrieval_status();
         let state = self.state.read().unwrap();
         let st = state.base();
@@ -2802,6 +3229,7 @@ impl Core {
     /// channel's verdict (in the window, WINDOW, ANALYZER or ANN_MISS), NO_CHANNEL when no
     /// channel produced the chunk, and otherwise its fused rank with the score's composition.
     pub fn why_not(&self, q: &Query, chunk_id: &str) -> Result<WhyNot> {
+        self.fresh()?;
         let st = self.state.read().unwrap();
         self.why_not_in(st.base(), q, chunk_id, None)
     }
@@ -2950,17 +3378,110 @@ pub struct WhyNot {
 /// Apply one committed log frame to the state: the same operations in the same order as the
 /// commit that wrote it.
 fn apply_logged(state: &mut State, csn: u64, payload: &[u8]) -> Result<()> {
+    let steps = prepare_logged(state, csn, payload)?;
+    apply_steps(state, steps, csn)
+}
+
+/// The operations of a logged commit, decoded, analyzed and planned, ready to apply to the
+/// state they were prepared from.
+fn prepare_logged(state: &State, csn: u64, payload: &[u8]) -> Result<Prepared> {
     if csn != state.csn + 1 {
         return Err(Error::Corrupt("log".into(), format!("commit {csn} follows {}", state.csn)));
     }
-    let logged: Vec<LogOp> = decode("log frame", payload)?;
+    let mut logged: Vec<LogOp> = decode("log frame", payload)?;
+    // the documents of rows follow the changes of the tables, and are made from them
+    let mut rows = logged.split_off(logged.iter().position(|op| matches!(op, LogOp::Row { .. })).unwrap_or(logged.len()));
+    let mut of_rows = Vec::new();
+    if !rows.is_empty() && logged.iter().all(|op| !matches!(op, LogOp::Table(t) if !matches!(t, TableOp::Put { .. } | TableOp::Delete { .. } | TableOp::Filled { .. } | TableOp::NextRow { .. }))) {
+        let written = logged.iter().filter_map(|op| match op {
+            LogOp::Table(TableOp::Put { table, key, row }) => Some(((*table, &key[..]), &row[..])),
+            _ => None,
+        });
+        of_rows = documents_of_rows(state, std::mem::take(&mut rows), &written.collect())?;
+    }
     let mut fresh = HashMap::new();
-    let mut steps = Vec::with_capacity(logged.len());
+    let mut steps = Vec::with_capacity(logged.len() + of_rows.len());
     for op in logged {
         steps.push(Core::replay_step(state, &mut fresh, op)?);
     }
+    steps.extend(of_rows);
+    Ok(Prepared { steps: planned(state, steps)?, rows })
+}
+
+/// The steps with the partitions of their chunks chosen.
+fn planned(state: &State, mut steps: Vec<Step>) -> Result<Vec<Step>> {
     plan(state, &mut steps);
-    apply_steps(state, steps, csn)
+    Ok(steps)
+}
+
+/// The operations of a commit from the first document the log tells of as a row
+/// (`LogOp::Row`) on. Such a document is made from its row: from `written`, those the commit
+/// itself wrote (by table and key), or the state's.
+fn documents_of_rows(state: &State, rows: Vec<LogOp>, written: &HashMap<(u32, &[u8]), &[u8]>) -> Result<Vec<Step>> {
+    let mut steps = Vec::with_capacity(rows.len());
+    let mut fresh = HashMap::new();
+    for op in rows {
+        let LogOp::Row { space, doc_id, version, tenant, acl, attrs, chunks } = op else {
+            steps.push(Core::replay_step(state, &mut fresh, op)?);
+            continue;
+        };
+        let (text, vector) = state.row_parts(space, &doc_id, written)?;
+        let chunks = chunks.into_iter().enumerate().map(|(i, (from, len, own))| {
+            let piece = text.get(from as usize..from as usize + len as usize).ok_or_else(|| Error::Corrupt("log".into(), format!("chunk {i} of the row {doc_id} lies outside its text")))?;
+            // (its terms: `analyze_all`)
+            Ok(PreparedChunk { ordinal: i as u32, text: piece.to_string(), at: Some((from, len)), vector: vector.clone().unwrap_or(own), terms: Default::default(), len: 0, part: NONE })
+        });
+        let chunks = chunks.collect::<Result<_>>()?;
+        steps.push(Step::Space(SpaceOp { space, op: Op::Put(PreparedDoc { doc_id, version, tenant, acl, attrs, chunks, of_row: OfRow::Texts }) }));
+    }
+    let mut docs = Vec::new();
+    for s in &mut steps {
+        if let Step::Space(SpaceOp { space, op: Op::Put(d) }) = s {
+            if d.of_row != OfRow::Nothing {
+                docs.push((d, state.space(*space)?.analyzer));
+            }
+        }
+    }
+    analyze_all(docs);
+    Ok(steps)
+}
+
+/// What of a row's document its row holds (see `OfRow`).
+fn of_row(def: &RetrievalDef, table: &TableDef, key: &[u8], doc: &retrieval::RowDoc) -> OfRow {
+    // (the name of a document leads back to its row; nothing is left out where it does not)
+    if retrieval::key_of_name(table, &doc.name).as_deref() != Some(key) {
+        return OfRow::Nothing;
+    }
+    match def.vectors {
+        VectorSource::Column(_) => OfRow::TextsAndVector,
+        _ => OfRow::Texts,
+    }
+}
+
+/// A chunk of a row's document, to be analyzed with the others of its commit.
+fn chunk_of_row(ordinal: usize, text: &str, place: Range<usize>, of_row: OfRow, vector: Vec<f32>) -> PreparedChunk {
+    let at = (of_row != OfRow::Nothing).then_some((place.start as u32, place.len() as u32));
+    PreparedChunk { ordinal: ordinal as u32, text: text[place].to_string(), at, vector, terms: Default::default(), len: 0, part: NONE }
+}
+
+/// Whether an index over a column would hold the same for both values. Vectors count as the
+/// table counts them (`vectors::Arrays::is`): to the bit.
+fn same(a: Option<&crate::value::Value>, b: Option<&crate::value::Value>) -> bool {
+    match (a, b) {
+        (Some(crate::value::Value::Vector(a)), Some(crate::value::Value::Vector(b))) => crate::vectors::same(a, b),
+        _ => a == b,
+    }
+}
+
+/// Ends the file's write transaction when a commit is over, however it ends (see
+/// `Core::txn_ended`).
+struct TxnEnd<'a>(&'a Core);
+
+impl Drop for TxnEnd<'_> {
+    fn drop(&mut self) {
+        let txn = self.0.txn.lock().unwrap();
+        self.0.txn_ended(&txn);
+    }
 }
 
 fn validate_schema(schema: &Schema) -> Result<()> {
@@ -2991,10 +3512,9 @@ const PARALLEL_ANALYSIS: usize = 256;
 /// Analyze the text of every chunk the operations put: each chunk on its own, so a large
 /// commit's chunks are shared out among the processor's threads (the analysis of a chunk
 /// depends on nothing but its text).
-fn analyze_all(ops: &mut [SpaceOp], analyzers: &HashMap<u32, Analyzer>) {
-    let analyze = |ops: &mut [SpaceOp]| {
-        for o in ops {
-            let (Op::Put(d), Some(&analyzer)) = (&mut o.op, analyzers.get(&o.space)) else { continue };
+fn analyze_all(mut docs: Vec<(&mut PreparedDoc, Analyzer)>) {
+    let analyze = |docs: &mut [(&mut PreparedDoc, Analyzer)]| {
+        for (d, analyzer) in docs {
             for c in &mut d.chunks {
                 let _p = span(P::Analyze);
                 c.terms = analyzer.count(&c.text, MAX_TERM);
@@ -3002,17 +3522,26 @@ fn analyze_all(ops: &mut [SpaceOp], analyzers: &HashMap<u32, Analyzer>) {
             }
         }
     };
-    let chunks: usize = ops.iter().map(|o| if let Op::Put(d) = &o.op { d.chunks.len() } else { 0 }).sum();
-    let threads = if chunks >= PARALLEL_ANALYSIS { crate::state::available_threads().min(ops.len()) } else { 1 };
+    let chunks: usize = docs.iter().map(|(d, _)| d.chunks.len()).sum();
+    let threads = if chunks >= PARALLEL_ANALYSIS { crate::state::available_threads().min(docs.len()) } else { 1 };
     if threads <= 1 {
-        return analyze(ops);
+        return analyze(&mut docs);
     }
-    let per = ops.len().div_ceil(threads);
+    let per = docs.len().div_ceil(threads);
     std::thread::scope(|s| {
-        for part in ops.chunks_mut(per) {
+        for part in docs.chunks_mut(per) {
             s.spawn(|| analyze(part));
         }
     });
+}
+
+/// The documents that the operations put, each with the analyzer of its space.
+fn puts<'o>(ops: &'o mut [SpaceOp], analyzers: &HashMap<u32, Analyzer>) -> Vec<(&'o mut PreparedDoc, Analyzer)> {
+    let put = |o: &'o mut SpaceOp| match (&mut o.op, analyzers.get(&o.space)) {
+        (Op::Put(d), Some(&a)) => Some((d, a)),
+        _ => None,
+    };
+    ops.iter_mut().filter_map(put).collect()
 }
 
 pub(crate) fn prepare_chunk(analyzer: Analyzer, ordinal: u32, text: String, vector: Vec<f32>, part: u32) -> PreparedChunk {
@@ -3022,7 +3551,7 @@ pub(crate) fn prepare_chunk(analyzer: Analyzer, ordinal: u32, text: String, vect
         analyzer.count(&text, MAX_TERM)
     };
     let len = terms.tokens;
-    PreparedChunk { ordinal, text, vector, terms, len, part }
+    PreparedChunk { ordinal, text, at: None, vector, terms, len, part }
 }
 
 #[cfg(test)]
@@ -3036,7 +3565,7 @@ mod tests {
     #[test]
     fn a_commit_is_logged_as_it_is_replayed() {
         let vector = |n: usize| (0..n).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<f32>>();
-        let chunk = |ordinal: u32, text: &str, v: Vec<f32>| PreparedChunk { ordinal, text: text.into(), vector: v, terms: Default::default(), len: 0, part: NONE };
+        let chunk = |ordinal: u32, text: &str, v: Vec<f32>| PreparedChunk { ordinal, text: text.into(), at: None, vector: v, terms: Default::default(), len: 0, part: NONE };
         let doc = |id: &str| PreparedDoc {
             doc_id: id.into(),
             version: 7,
@@ -3044,6 +3573,13 @@ mod tests {
             acl: vec!["staff".into(), "board".into()],
             attrs: vec![AttrValue::Int(-3), AttrValue::Text("財務".into())],
             chunks: vec![chunk(0, "颱風停班停課", vector(5)), chunk(1, "", Vec::new()), chunk(2, "third", vector(300))],
+            of_row: OfRow::Nothing,
+        };
+        // the same made of a row, whose text the chunks lie in
+        let of_row = |of_row: OfRow| {
+            let mut d = doc("c");
+            d.chunks.iter_mut().zip([(0, 18), (19, 0), (4, 5)]).for_each(|(c, at)| c.at = Some(at));
+            Step::Space(SpaceOp { space: 9, op: Op::Put(PreparedDoc { of_row, ..d }) })
         };
         let space = |space: u32, op: Op| Step::Space(SpaceOp { space, op });
         let steps = vec![
@@ -3068,6 +3604,8 @@ mod tests {
             space(9, Op::Failed(vec![("b".into(), 7, 2)], "the model said no".into())),
             space(9, Op::Retry),
             space(9, Op::Meta { doc_id: "b".into(), acl: vec!["g".into()], attrs: vec![AttrValue::Text("x".into())] }),
+            of_row(OfRow::Texts),
+            of_row(OfRow::TextsAndVector),
         ];
         let frame = encode_frame(&steps);
         assert_eq!(frame.capacity(), frame.len(), "the frame is allocated once, at its size");
@@ -3087,6 +3625,9 @@ mod tests {
         assert!(matches!(&logged[19], LogOp::Retry(9)));
         assert!(matches!(&logged[20], LogOp::Meta(9, d, acl, attrs) if d == "b" && acl.len() == 1 && attrs.len() == 1));
 
+        assert!(matches!(&logged[21], LogOp::Row { space: 9, doc_id, chunks, .. } if doc_id == "c" && chunks[0] == (0, 18, vector(5)) && chunks[2] == (4, 5, vector(300))));
+        assert!(matches!(&logged[22], LogOp::Row { space: 9, chunks, .. } if *chunks == [(0, 18, vec![]), (19, 0, vec![]), (4, 5, vec![])]));
+
         // every kind of operation there is has been through it: a new kind does not compile
         // here until it is named, and fails until the commit above writes one
         fn kind(l: &LogOp) -> usize {
@@ -3103,9 +3644,10 @@ mod tests {
                 LogOp::Failed(..) => 9,
                 LogOp::Retry(_) => 10,
                 LogOp::Meta(..) => 11,
+                LogOp::Row { .. } => 12,
             }
         }
-        const KINDS: usize = 12;
+        const KINDS: usize = 13;
         let mut seen: HashSet<usize> = logged.iter().map(kind).collect();
         // and inside a space's operation, the document operations again
         seen.extend(logged.iter().filter_map(|l| if let LogOp::In(_, inner) = l { Some(100 + kind(inner)) } else { None }));

@@ -1,0 +1,1122 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Expressions: literals, operators and their precedence, NULL in logic, comparisons between
+# types and the affinity of columns, IS, BETWEEN, IN, CASE, CAST, LIKE, GLOB and COLLATE.
+
+## literals
+SELECT 1, -1, +7, 0, 9223372036854775807, -9223372036854775807;
+----
+1 -1 7 0 9223372036854775807 -9223372036854775807
+
+SELECT -9223372036854775808;
+----
+-9223372036854775808
+
+SELECT 1.5, -0.25, .5, 5., 1e3, 1E-3, 2.5e+2;
+----
+1.5 -0.25 0.5 5.0 1000.0 0.001 250.0
+
+SELECT 0x10, 0XfF, 0x7FFFFFFFFFFFFFFF, -0x1, 0xFFFFFFFFFFFFFFFF;
+----
+16 255 9223372036854775807 -1 -1
+
+SELECT 'text', 'it''s', '', '中文', 'a"b';
+----
+"text" "it's" "" "中文" "a\"b"
+
+SELECT x'', X'414243', x'00ff10';
+----
+x'' x'414243' x'00ff10'
+
+SELECT x'0';
+----
+error: unrecognized token: "x'0'"
+
+SELECT NULL, TRUE, FALSE, true + 0;
+----
+NULL 1 0 1
+
+SELECT 9223372036854775808, -9223372036854775809;
+----
+9.223372036854776e+18 -9.223372036854776e+18
+
+SELECT 1_000, 0.000_1;
+----
+1000 0.0001
+
+SELECT typeof(1), typeof(1.0), typeof('1'), typeof(x'01'), typeof(NULL);
+----
+"integer" "real" "text" "blob" "null"
+
+SELECT typeof(9223372036854775807), typeof(9223372036854775808), typeof(1e0), typeof(0x10);
+----
+"integer" "real" "real" "integer"
+
+SELECT typeof(1 < 2), typeof(TRUE), typeof(NOT 0);
+----
+"integer" "integer" "integer"
+---- qsql meant: Qsql has a BOOLEAN type, which a comparison gives (its values are 1 and 0 as in SQLite)
+"boolean" "boolean" "boolean"
+
+## arithmetic
+SELECT 1 + 2, 7 - 10, 6 * 7, 7 / 2, -7 / 2, 7 % 3, -7 % 3, 7 % -3;
+----
+3 -3 42 3 -3 1 -1 1
+
+SELECT 7.0 / 2, 7 / 2.0, 1.5 + 1, 2 * 0.5, 10 % 3.5, 5.5 % 2;
+----
+3.5 3.5 2.5 1.0 1.0 1.0
+
+SELECT 0.1 + 0.2, 1e308 * 10, -1e308 * 10, 1.0 / 3;
+----
+0.30000000000000004 inf -inf 0.3333333333333333
+
+SELECT 2 + 3 * 4, (2 + 3) * 4, 2 * 3 + 4, 10 - 4 - 3, 100 / 10 / 5, 2 - -2;
+----
+14 20 10 3 2 4
+
+SELECT - 2 * 3, -2 - 3, - - 4, +-+3, 1 - -1;
+----
+-6 -5 4 -3 2
+
+SELECT 5 + NULL, NULL * 0, NULL / 0, -NULL, NULL % 2;
+----
+NULL NULL NULL NULL NULL
+
+SELECT 1 + 1.0 = 2, typeof(1 + 1.0), typeof(4 / 2), typeof(4 / 2.0);
+----
+1 "real" "integer" "real"
+
+SELECT -(-9223372036854775807), abs(-9223372036854775807), -9223372036854775807 - 1;
+----
+9223372036854775807 9223372036854775807 -9223372036854775808
+
+SELECT 9223372036854775807 + 1;
+----
+9.223372036854776e+18
+
+SELECT -9223372036854775807 - 2;
+----
+-9.223372036854776e+18
+
+SELECT 4611686018427387904 * 2;
+----
+9.223372036854776e+18
+
+SELECT 4611686018427387904 * -2, 3037000499 * 3037000499;
+----
+-9223372036854775808 9223372030926249001
+
+SELECT 1 / 0;
+----
+NULL
+
+SELECT 5 % 0;
+----
+NULL
+
+SELECT 1.5 / 0.0;
+----
+NULL
+
+## bits
+SELECT 6 & 3, 6 | 3, ~5, ~0, ~-1, 1 << 4, 256 >> 2, -16 >> 2;
+----
+2 7 -6 -1 0 16 64 -4
+
+SELECT 1 << 63, 1 << 64, 1 << -1, 8 >> -1, -1 >> 70, 1 << 100;
+----
+-9223372036854775808 0 0 16 -1 0
+
+SELECT 5 & 3 | 8, 5 | 3 & 8, 1 << 2 + 1, 1 + 2 << 1, ~1 + 1;
+----
+9 0 8 6 -1
+
+SELECT 6 & NULL, NULL | 1, ~NULL, NULL << 1;
+----
+NULL NULL NULL NULL
+
+SELECT 5.7 & 3;
+----
+1
+
+SELECT ~2.5;
+----
+-3
+
+## concatenation
+SELECT 'a' || 'b' || 'c', 'n' || 5, 5 || 5, 1.5 || 'x', 'x' || NULL;
+----
+"abc" "n5" "55" "1.5x" NULL
+
+SELECT 'a' || 'b' = 'ab', 'a' || 'b' IN ('ab'), 'x' || 'y' LIKE 'xy', 'a' || 'b' < 'ab' || 'c';
+----
+1 1 1 1
+
+SELECT length('ab' || ''), '' || '', - 1 || 2, 'p' || 1.0;
+----
+2 "" "-12" "p1.0"
+
+SELECT 1 + 2 || 3;
+----
+24
+
+SELECT 'x' || x'41';
+----
+"xA"
+
+## comparisons
+SELECT 1 = 1, 1 == 1, 1 <> 2, 1 != 2, 1 < 2, 2 <= 2, 3 > 2, 3 >= 4;
+----
+1 1 1 1 1 1 1 0
+
+SELECT 1 = 1.0, 1 < 1.5, 2.0 = 2, NULL < 1, 1 > NULL, NULL = NULL;
+----
+1 1 1 NULL NULL NULL
+
+SELECT 'abc' < 'abd', 'abc' < 'ab', 'B' < 'a', 'a' = 'A', '' < 'a', '中' > 'z';
+----
+1 0 1 0 1 1
+
+SELECT x'01' < x'02', x'0100' > x'01', x'' = x'', x'00' > x'';
+----
+1 1 1 1
+
+SELECT 1 < 2 = 1, 3 > 2 > 1, 1 = 1 = 1, 2 < 3 < 1;
+----
+1 0 1 0
+
+SELECT 1 = 1 AND 2 = 2, 1 + 1 = 2 OR 0, NOT 1 = 2, NOT 0 + 1;
+----
+1 1 1 0
+
+SELECT 9223372036854775807 = 9223372036854775807.0, 9007199254740993 = 9007199254740992.0, 9007199254740993 > 9007199254740992.0;
+----
+0 0 1
+
+SELECT 1e100 > 9223372036854775807, -1e100 < -9223372036854775807, 0.0 = -0.0;
+----
+1 1 1
+
+SELECT 1 = '1';
+----
+0
+
+SELECT 'a' < x'00';
+----
+1
+
+## NULL logic
+SELECT NULL AND 1, NULL AND 0, NULL OR 1, NULL OR 0, NOT NULL;
+----
+NULL 0 1 NULL NULL
+
+SELECT 1 AND 1, 1 AND 0, 0 OR 0, 0 OR 5, NOT 5, NOT 0, NOT 0.0, NOT 0.5;
+----
+1 0 0 1 0 1 1 0
+
+SELECT NULL = NULL, NULL <> NULL, NULL IS NULL, NULL IS NOT NULL, 1 IS NULL;
+----
+NULL NULL 1 0 0
+
+SELECT 1 OR 0 AND 0, (1 OR 0) AND 0, NOT 1 OR 1, NOT (1 OR 1);
+----
+1 0 1 0
+
+SELECT NULL AND NULL, NULL OR NULL, 0 AND NULL, 1 OR NULL;
+----
+NULL NULL 0 1
+
+SELECT 1 ISNULL, NULL ISNULL, 1 NOTNULL, NULL NOTNULL, NULL NOT NULL;
+----
+0 1 1 0 0
+
+SELECT 0.5 AND 1, -1 AND 1, 1e-300 OR 0;
+----
+1 1 1
+
+SELECT 'a' AND 1;
+----
+0
+
+## IS
+SELECT 1 IS 1, 1 IS 2, NULL IS NULL, 1 IS NOT NULL, 'a' IS 'a', 'a' IS NOT 'b';
+----
+1 0 1 1 1 1
+
+SELECT 1 IS 1.0, NULL IS 0, 0 IS NOT NULL, 1 IS TRUE, 2 IS TRUE, 0 IS FALSE, NULL IS FALSE;
+----
+1 0 1 1 1 1 0
+
+SELECT 1 IS DISTINCT FROM 1, 1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL, 2 IS NOT DISTINCT FROM 3;
+----
+0 1 1 0
+
+SELECT 2 IS NOT TRUE, 0 IS NOT FALSE, NULL IS NOT TRUE, 0.5 IS TRUE;
+----
+0 0 1 1
+
+SELECT 1 IS '1', 'a' IS NOT 1;
+----
+0 1
+
+## BETWEEN and IN
+SELECT 5 BETWEEN 1 AND 10, 5 BETWEEN 5 AND 5, 5 BETWEEN 6 AND 1, 5 NOT BETWEEN 1 AND 3;
+----
+1 1 0 1
+
+SELECT NULL BETWEEN 1 AND 2, 1 BETWEEN NULL AND 2, 1 BETWEEN 2 AND NULL, 3 BETWEEN 1 AND NULL;
+----
+NULL NULL 0 NULL
+
+SELECT 'b' BETWEEN 'a' AND 'c', 2.5 BETWEEN 2 AND 3, 1 BETWEEN 0 AND 2 = 1;
+----
+1 1 1
+
+SELECT 1 IN (1, 2), 3 IN (1, 2), 3 NOT IN (1, 2), 1 IN (), 1 NOT IN ();
+----
+1 0 1 0 1
+
+SELECT 1 IN (NULL, 1), 3 IN (NULL, 1), 3 NOT IN (NULL, 1), NULL IN (1), NULL IN ();
+----
+1 NULL NULL NULL 0
+
+SELECT 1 IN (1.0), 'a' IN ('A', 'a'), 2 IN (SELECT 1 UNION SELECT 2), 5 IN (SELECT NULL);
+----
+1 1 1 NULL
+
+SELECT 1 + 1 IN (2), (1, 2) IN (VALUES (1, 2), (3, 4)), (1, NULL) IN (VALUES (1, 2)), (1, 2) NOT IN (VALUES (1, 3));
+----
+1 1 NULL 1
+
+SELECT 1 IN ('1', 2);
+----
+0
+
+## CASE
+SELECT CASE WHEN 1 THEN 'a' ELSE 'b' END, CASE WHEN 0 THEN 'a' ELSE 'b' END, CASE WHEN NULL THEN 'a' END;
+----
+"a" "b" NULL
+
+SELECT CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'many' END, CASE 5 WHEN 1 THEN 'one' END;
+----
+"two" NULL
+
+SELECT CASE NULL WHEN NULL THEN 'null' ELSE 'not' END, CASE 1 WHEN 1.0 THEN 'same' END;
+----
+"not" "same"
+
+SELECT CASE WHEN 1 > 2 THEN 1 WHEN 2 > 1 THEN 2 WHEN 3 > 1 THEN 3 END;
+----
+2
+
+SELECT CASE 'a' WHEN 'A' THEN 1 ELSE 0 END, CASE 'a' COLLATE NOCASE WHEN 'A' THEN 1 ELSE 0 END;
+----
+0 1
+
+SELECT CASE WHEN 1 THEN 1 ELSE 1 / 0 END, CASE WHEN 0 THEN 1 / 0 ELSE 2 END;
+----
+1 2
+
+SELECT typeof(CASE WHEN 1 THEN 1 ELSE 'a' END), typeof(CASE WHEN 0 THEN 1 ELSE 'a' END);
+----
+"integer" "text"
+
+SELECT iif(1, 'y', 'n'), iif(0, 'y', 'n'), iif(NULL, 'y', 'n'), iif(2 > 1, 10, 20);
+----
+"y" "n" "n" 10
+
+SELECT CASE WHEN '1' THEN 1 ELSE 0 END;
+----
+1
+
+## CAST
+SELECT CAST('12' AS INTEGER), CAST(' 12 ' AS INTEGER), CAST('-3' AS INTEGER), CAST('+4' AS INTEGER);
+----
+12 12 -3 4
+
+SELECT CAST(3.9 AS INTEGER), CAST(-3.9 AS INTEGER), CAST(0.5 AS INTEGER), CAST(-0.5 AS INTEGER);
+----
+3 -3 0 0
+
+SELECT CAST(-9.1e18 AS INTEGER), CAST(9.1e18 AS INTEGER), CAST(4503599627370497.0 AS INTEGER);
+----
+-9100000000000000000 9100000000000000000 4503599627370497
+
+SELECT CAST(-9223372036854775808.0 AS INTEGER), CAST(9223372036854774784.0 AS INTEGER);
+----
+-9223372036854775808 9223372036854774784
+
+SELECT CAST(1e20 AS INTEGER);
+----
+9223372036854775807
+
+SELECT CAST('1.5' AS REAL), CAST(2 AS REAL), CAST('1e3' AS REAL), CAST('.5' AS REAL), CAST(' 7 ' AS REAL);
+----
+1.5 2.0 1000.0 0.5 7.0
+
+SELECT CAST(12 AS TEXT), CAST(1.5 AS TEXT), CAST(1.0 AS TEXT), CAST(1e20 AS TEXT), CAST(x'414243' AS TEXT);
+----
+"12" "1.5" "1.0" "1.0e+20" "ABC"
+
+SELECT CAST('12' AS NUMERIC), CAST('1.5' AS NUMERIC), CAST('1.0' AS NUMERIC), CAST('1e3' AS NUMERIC), CAST(' 8 ' AS NUMERIC);
+----
+12 1.5 1 1000 8
+
+SELECT CAST(NULL AS INTEGER), CAST(NULL AS TEXT), typeof(CAST(NULL AS REAL));
+----
+NULL NULL "null"
+
+SELECT CAST('abc' AS BLOB), typeof(CAST('abc' AS BLOB)), CAST(12 AS BLOB);
+----
+x'616263' "blob" x'3132'
+
+SELECT CAST(1 AS INT), CAST('7' AS BIGINT), CAST('2.5' AS DOUBLE), CAST(5 AS VARCHAR(3)), CAST('3' AS DECIMAL(5,2));
+----
+1 7 2.5 "5" 3
+
+SELECT CAST('9223372036854775807' AS INTEGER), CAST('-9223372036854775808' AS INTEGER);
+----
+9223372036854775807 -9223372036854775808
+
+SELECT CAST('9223372036854775808' AS INTEGER);
+----
+9223372036854775807
+
+SELECT CAST(TRUE AS TEXT), CAST(1 = 1 AS INTEGER), CAST(FALSE AS REAL);
+----
+"1" 1 0.0
+
+SELECT CAST('0x10' AS INTEGER);
+----
+0
+
+SELECT CAST('12abc' AS INTEGER);
+----
+12
+
+SELECT typeof(CAST('12' AS NUMERIC)), typeof(CAST('12.0' AS NUMERIC)), typeof(CAST('1e2' AS NUMERIC)), typeof(CAST('1.25' AS NUMERIC));
+----
+"integer" "integer" "integer" "real"
+
+SELECT typeof(CAST(5.0 AS NUMERIC)), CAST(5.5 AS NUMERIC), typeof(CAST(5 AS NUMERIC));
+----
+"real" 5.5 "integer"
+
+## LIKE
+SELECT 'abc' LIKE 'abc', 'abc' LIKE 'a%', 'abc' LIKE '%c', 'abc' LIKE '_b_', 'abc' LIKE 'a_';
+----
+1 1 1 1 0
+
+SELECT 'ABC' LIKE 'abc', 'abc' LIKE 'ABC', 'é' LIKE 'É', 'Straße' LIKE 'STRASSE';
+----
+1 1 0 0
+
+SELECT 'abc' NOT LIKE 'a%', NULL LIKE 'a', 'a' LIKE NULL, '' LIKE '%', '' LIKE '_';
+----
+0 NULL NULL 1 0
+
+SELECT '50%' LIKE '50!%' ESCAPE '!', '505' LIKE '50!%' ESCAPE '!', 'a_b' LIKE 'a\_b' ESCAPE '\', 'axb' LIKE 'a\_b' ESCAPE '\';
+----
+1 0 1 0
+
+SELECT 'a%' LIKE 'a%%' ESCAPE '%', 'ab' LIKE '%%b', 'a\b' LIKE 'a\b';
+----
+1 1 1
+
+SELECT '中文字' LIKE '中%', '中文字' LIKE '_文_', 'x中' LIKE '%中';
+----
+1 1 1
+
+SELECT 123 LIKE '1%', 1.5 LIKE '1._', 12 LIKE 12;
+----
+1 1 1
+
+SELECT x'41' LIKE 'A';
+----
+1
+
+SELECT like('a%', 'abc'), like('A_C', 'abc'), like('a!%', 'a%', '!');
+----
+1 1 1
+
+SELECT 'a' LIKE 'a' = 1, 'b' LIKE 'a' OR 1, NOT 'a' LIKE 'b';
+----
+1 1 1
+
+## GLOB
+SELECT 'abc' GLOB 'a*', 'abc' GLOB 'A*', 'abc' GLOB '?b?', 'abc' GLOB '*c', 'abc' GLOB 'abc';
+----
+1 0 1 1 1
+
+SELECT 'abc' GLOB '[a-c]*', 'xbc' GLOB '[a-c]*', 'xbc' GLOB '[^a-c]*', 'xbc' GLOB '[!a-c]*', ']x' GLOB '[]]*';
+----
+1 0 1 0 1
+
+SELECT 'a*c' GLOB 'a[*]c', 'abc' GLOB 'a[*]c', 'a?c' GLOB 'a[?]c', '-' GLOB '[a-]', 'b' GLOB '[a-]';
+----
+1 0 1 1 0
+
+SELECT 'abc' NOT GLOB 'a*', NULL GLOB '*', '' GLOB '*', '' GLOB '?', glob('a*', 'abc');
+----
+0 NULL 1 0 1
+
+SELECT '中文' GLOB '中?', '中文' GLOB '[中]*', 12 GLOB '1?';
+----
+1 1 1
+
+## COLLATE
+SELECT 'a' = 'A' COLLATE NOCASE, 'a' COLLATE NOCASE = 'A', 'abc' < 'ABD' COLLATE NOCASE, 'é' = 'É' COLLATE NOCASE;
+----
+1 1 1 0
+
+SELECT 'a' = 'A' COLLATE BINARY, 'B' COLLATE NOCASE > 'a', 'B' > 'a' COLLATE NOCASE;
+----
+0 1 1
+
+SELECT 'b' IN ('A', 'B' COLLATE NOCASE), 'b' COLLATE NOCASE IN ('A', 'B'), 'b' BETWEEN 'A' AND 'C' COLLATE NOCASE;
+----
+0 1 1
+
+SELECT max('a', 'B'), min('b', 'A' COLLATE NOCASE), min('b' COLLATE NOCASE, 'A');
+----
+"a" "A" "A"
+
+SELECT max('a' COLLATE NOCASE, 'B');
+----
+"B"
+
+SELECT 'a  ' = 'a' COLLATE RTRIM, 'a' = 'a ' COLLATE RTRIM, ' a' = 'a' COLLATE RTRIM;
+----
+1 1 0
+
+CREATE TABLE words (w TEXT COLLATE NOCASE, b TEXT);
+----
+ok
+
+INSERT INTO words VALUES ('apple', 'apple'), ('Apple', 'Apple'), ('BANANA', 'BANANA'), ('banana ', 'banana '), ('cherry', 'cherry');
+----
+changes 5
+
+SELECT count(*) FROM words WHERE w = 'APPLE';
+----
+2
+
+SELECT count(*) FROM words WHERE b = 'APPLE';
+----
+0
+
+SELECT count(*) FROM words WHERE b = 'APPLE' COLLATE NOCASE;
+----
+2
+
+SELECT count(*) FROM words WHERE 'APPLE' = w;
+----
+2
+
+SELECT count(*) FROM words WHERE w = b;
+----
+5
+
+SELECT count(*) FROM words WHERE b = w;
+----
+5
+
+SELECT w FROM words ORDER BY w, b;
+----
+"Apple"
+"apple"
+"BANANA"
+"banana "
+"cherry"
+
+SELECT b FROM words ORDER BY b COLLATE NOCASE, b;
+----
+"Apple"
+"apple"
+"BANANA"
+"banana "
+"cherry"
+
+SELECT b FROM words ORDER BY b DESC;
+----
+"cherry"
+"banana "
+"apple"
+"BANANA"
+"Apple"
+
+SELECT DISTINCT w FROM words ORDER BY 1;
+----
+"apple"
+"BANANA"
+"banana "
+"cherry"
+
+SELECT w, count(*) FROM words GROUP BY w ORDER BY 1;
+----
+"apple" 2
+"BANANA" 1
+"banana " 1
+"cherry" 1
+
+SELECT b FROM words WHERE b > 'b' ORDER BY b;
+----
+"banana "
+"cherry"
+
+SELECT w FROM words WHERE w > 'b' ORDER BY w;
+----
+"BANANA"
+"banana "
+"cherry"
+
+SELECT w FROM words WHERE w LIKE 'b%' ORDER BY w;
+----
+"BANANA"
+"banana "
+
+SELECT w FROM words WHERE w GLOB 'b*' ORDER BY w;
+----
+"banana "
+
+SELECT w FROM words WHERE w IN ('APPLE', 'cherry') ORDER BY w, b;
+----
+"Apple"
+"apple"
+"cherry"
+
+SELECT w, b FROM words WHERE w BETWEEN 'B' AND 'c' ORDER BY w, b;
+----
+"BANANA" "BANANA"
+"banana " "banana "
+
+SELECT max(w), min(w), max(b), min(b) FROM words;
+----
+"cherry" "apple" "cherry" "Apple"
+
+CREATE INDEX words_w ON words (w);
+----
+ok
+
+SELECT count(*) FROM words WHERE w = 'APPLE';
+----
+2
+
+SELECT w FROM words WHERE w >= 'BANANA' ORDER BY w DESC, b;
+----
+"cherry"
+"banana "
+"BANANA"
+
+## affinity of columns
+CREATE TABLE ai (v INTEGER);
+----
+ok
+
+INSERT INTO ai VALUES ('12') RETURNING typeof(v), v;
+----
+"integer" 12
+
+INSERT INTO ai VALUES (' 7 ') RETURNING typeof(v), v;
+----
+"integer" 7
+
+INSERT INTO ai VALUES ('3.0') RETURNING typeof(v), v;
+----
+"integer" 3
+
+INSERT INTO ai VALUES (4.0) RETURNING typeof(v), v;
+----
+"integer" 4
+
+INSERT INTO ai VALUES ('1e2') RETURNING typeof(v), v;
+----
+"integer" 100
+
+CREATE TABLE ai_strict (v INTEGER);
+----
+ok
+
+INSERT INTO ai_strict VALUES (x'01') RETURNING typeof(v), v;
+----
+"blob" x'01'
+---- qsql meant: types are strict: a value of another kind is refused (the conversions of SQLite's STRICT tables)
+error: cannot store BLOB value in INTEGER column ai_strict.v
+
+INSERT INTO ai_strict VALUES ('1.5') RETURNING typeof(v), v;
+----
+"real" 1.5
+---- qsql meant: types are strict: a text that is no integer is refused in an INTEGER column
+error: cannot store TEXT value in INTEGER column ai_strict.v
+
+INSERT INTO ai_strict VALUES ('abc') RETURNING typeof(v), v;
+----
+"text" "abc"
+---- qsql meant: types are strict: a text that is no integer is refused in an INTEGER column
+error: cannot store TEXT value in INTEGER column ai_strict.v
+
+INSERT INTO ai_strict VALUES (1.5) RETURNING typeof(v), v;
+----
+"real" 1.5
+---- qsql meant: types are strict: a REAL that is no integer is refused in an INTEGER column
+error: cannot store REAL value in INTEGER column ai_strict.v
+
+CREATE TABLE ar (v REAL);
+----
+ok
+
+INSERT INTO ar VALUES ('12') RETURNING typeof(v), v;
+----
+"real" 12.0
+
+INSERT INTO ar VALUES (3) RETURNING typeof(v), v;
+----
+"real" 3.0
+
+INSERT INTO ar VALUES ('-1.5e1') RETURNING typeof(v), v;
+----
+"real" -15.0
+
+INSERT INTO ar VALUES (9223372036854775807) RETURNING typeof(v), v;
+----
+"real" 9.223372036854776e+18
+
+CREATE TABLE ar_strict (v REAL);
+----
+ok
+
+INSERT INTO ar_strict VALUES ('x') RETURNING typeof(v), v;
+----
+"text" "x"
+---- qsql meant: types are strict: a text that is no number is refused in a REAL column
+error: cannot store TEXT value in REAL column ar_strict.v
+
+CREATE TABLE at (v TEXT);
+----
+ok
+
+INSERT INTO at VALUES (12) RETURNING typeof(v), v;
+----
+"text" "12"
+
+INSERT INTO at VALUES (1.5) RETURNING typeof(v), v;
+----
+"text" "1.5"
+
+INSERT INTO at VALUES (1e20) RETURNING typeof(v), v;
+----
+"text" "1.0e+20"
+
+INSERT INTO at VALUES (-0.0) RETURNING typeof(v), v;
+----
+"text" "0.0"
+
+CREATE TABLE at_strict (v TEXT);
+----
+ok
+
+INSERT INTO at_strict VALUES (x'41') RETURNING typeof(v), v;
+----
+"blob" x'41'
+---- qsql meant: types are strict: a value of another kind is refused (the conversions of SQLite's STRICT tables)
+error: cannot store BLOB value in TEXT column at_strict.v
+
+CREATE TABLE an (v NUMERIC);
+----
+ok
+
+INSERT INTO an VALUES ('12') RETURNING typeof(v), v;
+----
+"integer" 12
+
+INSERT INTO an VALUES ('1.5') RETURNING typeof(v), v;
+----
+"real" 1.5
+
+INSERT INTO an VALUES ('3.0') RETURNING typeof(v), v;
+----
+"integer" 3
+
+INSERT INTO an VALUES (4.0) RETURNING typeof(v), v;
+----
+"integer" 4
+
+INSERT INTO an VALUES ('1e2') RETURNING typeof(v), v;
+----
+"integer" 100
+
+INSERT INTO an VALUES ('9223372036854775808') RETURNING typeof(v), v;
+----
+"real" 9.223372036854776e+18
+
+CREATE TABLE an_strict (v NUMERIC);
+----
+ok
+
+INSERT INTO an_strict VALUES ('abc') RETURNING typeof(v), v;
+----
+"text" "abc"
+---- qsql meant: types are strict: a text that is no number is refused in a NUMERIC column
+error: cannot store TEXT value in NUMERIC column an_strict.v
+
+CREATE TABLE ab (v BLOB);
+----
+ok
+
+INSERT INTO ab VALUES (x'00') RETURNING typeof(v), v;
+----
+"blob" x'00'
+
+CREATE TABLE ab_strict (v BLOB);
+----
+ok
+
+INSERT INTO ab_strict VALUES (5) RETURNING typeof(v), v;
+----
+"integer" 5
+---- qsql meant: types are strict: a value of another kind is refused (the conversions of SQLite's STRICT tables)
+error: cannot store INTEGER value in BLOB column ab_strict.v
+
+INSERT INTO ab_strict VALUES ('12') RETURNING typeof(v), v;
+----
+"text" "12"
+---- qsql meant: types are strict: a text is refused in a BLOB column
+error: cannot store TEXT value in BLOB column ab_strict.v
+
+CREATE TABLE ax (v);
+----
+ok
+
+INSERT INTO ax VALUES ('12') RETURNING typeof(v), v;
+----
+"text" "12"
+
+INSERT INTO ax VALUES (12) RETURNING typeof(v), v;
+----
+"integer" 12
+
+INSERT INTO ax VALUES (1.5) RETURNING typeof(v), v;
+----
+"real" 1.5
+
+INSERT INTO ax VALUES (x'0c') RETURNING typeof(v), v;
+----
+"blob" x'0c'
+
+INSERT INTO ax VALUES (NULL) RETURNING typeof(v), v;
+----
+"null" NULL
+
+SELECT typeof(v), v FROM ai ORDER BY v;
+----
+"integer" 3
+"integer" 4
+"integer" 7
+"integer" 12
+"integer" 100
+
+SELECT v FROM ai WHERE v = '12';
+----
+12
+
+SELECT v FROM ai WHERE v = 12.0;
+----
+12
+
+SELECT v FROM ai WHERE v IN ('12', 3) ORDER BY v;
+----
+3
+12
+
+SELECT v FROM ai WHERE v BETWEEN '1' AND '20' ORDER BY v;
+----
+3
+4
+7
+12
+
+SELECT v FROM ai WHERE v > '5' ORDER BY v;
+----
+7
+12
+100
+
+SELECT v FROM ar WHERE v = '12';
+----
+12.0
+
+SELECT v FROM ar WHERE v > 2 ORDER BY v;
+----
+3.0
+12.0
+9.223372036854776e+18
+
+SELECT v FROM at WHERE v = 12;
+----
+"12"
+
+SELECT v FROM at WHERE v = 1.5;
+----
+"1.5"
+
+SELECT v FROM at WHERE v IN (12, 'A') ORDER BY v;
+----
+"12"
+
+SELECT v FROM an WHERE v = '1.5';
+----
+1.5
+
+SELECT v FROM an WHERE v = 3 ORDER BY v;
+----
+3
+
+SELECT v FROM ax WHERE v = 12;
+----
+12
+
+SELECT v FROM ax WHERE v = '12';
+----
+"12"
+
+SELECT typeof(v) FROM ax WHERE v > 1 ORDER BY 1;
+----
+"blob"
+"integer"
+"real"
+"text"
+
+SELECT ai.v FROM ai JOIN at ON ai.v = at.v ORDER BY 1;
+----
+12
+
+SELECT ai.v FROM ai JOIN ax ON ai.v = ax.v ORDER BY 1;
+----
+12
+12
+
+SELECT at.v FROM at JOIN ax ON at.v = ax.v ORDER BY 1;
+----
+"12"
+
+SELECT v + 1 FROM ai WHERE typeof(v) = 'integer' ORDER BY v;
+----
+4
+5
+8
+13
+101
+
+SELECT v FROM ai WHERE v = (SELECT '12');
+----
+12
+
+SELECT v FROM ai WHERE v IN (SELECT '12');
+----
+12
+
+UPDATE at SET v = 42 WHERE v = '12';
+----
+changes 1
+
+SELECT typeof(v), v FROM at ORDER BY v;
+----
+"text" "0.0"
+"text" "1.0e+20"
+"text" "1.5"
+"text" "42"
+
+UPDATE ai SET v = '42' WHERE v = 12;
+----
+changes 1
+
+SELECT typeof(v), v FROM ai ORDER BY v;
+----
+"integer" 3
+"integer" 4
+"integer" 7
+"integer" 42
+"integer" 100
+
+## type names and their affinity
+CREATE TABLE names (a INT, b TINYINT, c BIGINT UNSIGNED, d VARCHAR(10), e NCHAR(5), f CLOB, g DOUBLE PRECISION, h FLOAT, j DECIMAL(10,5), p CHARINT, r MEDIUMINT, u VARYING CHARACTER(255), w NATIVE CHARACTER(70), y REAL, z NUMERIC);
+----
+ok
+
+INSERT INTO names VALUES ('1', '2', '3', 4, 5, 6, '7', '8', '9.0', '12', '14', 15, 16.5, '17', '18.0');
+----
+changes 1
+
+SELECT typeof(a), typeof(b), typeof(c), typeof(d), typeof(e), typeof(f), typeof(g), typeof(h), typeof(j), typeof(p), typeof(r), typeof(u), typeof(w), typeof(y), typeof(z) FROM names;
+----
+"integer" "integer" "integer" "text" "text" "text" "real" "real" "integer" "integer" "integer" "text" "text" "real" "integer"
+
+SELECT a, b, c, d, e, f, g, h, j, p, r, u, w, y, z FROM names;
+----
+1 2 3 "4" "5" "6" 7.0 8.0 9 12 14 "15" "16.5" 17.0 18
+
+CREATE TABLE names2 (l DATE, m DATETIME, o STRING, q FLOATING POINT);
+----
+ok
+
+INSERT INTO names2 VALUES ('2024', '10', '011', '13');
+----
+changes 1
+
+SELECT typeof(l), typeof(m), typeof(o), typeof(q) FROM names2;
+----
+"integer" "integer" "integer" "integer"
+---- qsql meant: a DATE or DATETIME column keeps a value as it is given (SQLite: NUMERIC); STRING is TEXT; FLOATING POINT is REAL (SQLite finds INT in POINT)
+"text" "text" "text" "real"
+
+CREATE TABLE flags (k BOOLEAN);
+----
+ok
+
+INSERT INTO flags VALUES (1), (0), (NULL), (TRUE);
+----
+changes 4
+
+SELECT typeof(k), k FROM flags ORDER BY rowid;
+----
+"integer" 1
+"integer" 0
+"null" NULL
+"integer" 1
+---- qsql meant: Qsql has a BOOLEAN type (its values are 1 and 0 as in SQLite)
+"boolean" 1
+"boolean" 0
+"null" NULL
+"boolean" 1
+
+## expressions in a query
+CREATE TABLE nums (id INTEGER PRIMARY KEY, n INTEGER, r REAL, s TEXT);
+----
+ok
+
+INSERT INTO nums VALUES (1, 1, 1.5, 'one'), (2, NULL, 2.5, 'two'), (3, 3, NULL, NULL), (4, -4, -0.5, 'four'), (5, 0, 0.0, '');
+----
+changes 5
+
+SELECT id FROM nums WHERE n ORDER BY id;
+----
+1
+3
+4
+
+SELECT id FROM nums WHERE NOT n ORDER BY id;
+----
+5
+
+SELECT id FROM nums WHERE r ORDER BY id;
+----
+1
+2
+4
+
+SELECT id FROM nums WHERE n IS NOT r ORDER BY id;
+----
+1
+2
+3
+4
+
+SELECT id, n > 0 OR r > 0, n > 0 AND r > 0 FROM nums ORDER BY id;
+----
+1 1 1
+2 1 NULL
+3 1 NULL
+4 0 0
+5 0 0
+
+SELECT id, coalesce(n, r, s, 'none') FROM nums ORDER BY id;
+----
+1 1
+2 2.5
+3 3
+4 -4
+5 0
+
+SELECT id, CASE WHEN n IS NULL THEN 'no n' WHEN n < 0 THEN 'negative' WHEN n = 0 THEN 'zero' ELSE 'positive' END FROM nums ORDER BY id;
+----
+1 "positive"
+2 "no n"
+3 "positive"
+4 "negative"
+5 "zero"
+
+SELECT id, n * r, n + r, s || n FROM nums ORDER BY id;
+----
+1 1.5 2.5 "one1"
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 2.0 -4.5 "four-4"
+5 0.0 0.0 "0"
+
+SELECT id FROM nums WHERE n IN (1, 3, NULL) ORDER BY id;
+----
+1
+3
+
+SELECT id FROM nums WHERE n NOT IN (1, 3) ORDER BY id;
+----
+4
+5
+
+SELECT id FROM nums WHERE n NOT IN (1, NULL) ORDER BY id;
+----
+
+SELECT id FROM nums WHERE s LIKE '%o%' ORDER BY id;
+----
+1
+2
+4
+
+SELECT id FROM nums WHERE s BETWEEN 'o' AND 'u' ORDER BY id;
+----
+1
+2
+
+SELECT id FROM nums WHERE (n, s) = (1, 'one');
+----
+1
+
+SELECT id FROM nums WHERE (n, id) > (0, 3) ORDER BY id;
+----
+1
+3
+5
+
+SELECT id FROM nums WHERE (n, id) IN (SELECT n, id FROM nums WHERE id < 4) ORDER BY id;
+----
+1
+3
+
+SELECT id FROM nums WHERE n = +id ORDER BY id;
+----
+1
+3
+
+SELECT id, -n, ~n FROM nums ORDER BY id;
+----
+1 -1 -2
+2 NULL NULL
+3 -3 -4
+4 4 3
+5 0 -1
+
+SELECT id FROM nums WHERE s ORDER BY id;
+----
+
+## a CAST to a type of another name
+SELECT CAST('12' AS DATE), CAST('1.5' AS FOO), CAST('3' AS VARCHAR), CAST(4 AS BLOBBY), CAST('2.0' AS FLOATING), CAST('7' AS CHARINT), CAST(1 AS "TEXT"), CAST('1e2' AS DOUBLE PRECISION), CAST(5 AS VARCHAR(10));
+----
+12 1.5 "3" x'34' 2.0 7 "1" 100.0 "5"
+
+SELECT typeof(CAST('12' AS DATE)), typeof(CAST('1.5' AS FOO)), typeof(CAST(4 AS BLOBBY)), typeof(CAST('2.0' AS FLOATING)), typeof(CAST('2.0' AS NUMERIC)), typeof(CAST(4 AS NONE)), typeof(CAST('7' AS ANY)), typeof(CAST('7' AS POINT));
+----
+"integer" "real" "blob" "real" "integer" "integer" "integer" "integer"
+
+SELECT CAST('8' AS), typeof(CAST('8' AS));
+----
+8 "integer"

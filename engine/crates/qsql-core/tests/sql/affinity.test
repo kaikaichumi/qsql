@@ -1,0 +1,4276 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Values of different types in one expression: comparisons by the affinity of their
+# columns, the order of types, arithmetic on texts and BLOBs, conditions that are texts,
+# CAST, and lookups through keys and indexes by values of another type than the key's.
+
+## a table of every type
+CREATE TABLE m (id INTEGER PRIMARY KEY, i INTEGER, r REAL, n NUMERIC, t TEXT, b BLOB, x, d DATE, tn TEXT COLLATE NOCASE);
+----
+ok
+
+INSERT INTO m VALUES (1, 1, 1.0, 1, '1', x'31', 1, '2024-01-01', 'a');
+----
+changes 1
+
+INSERT INTO m VALUES (2, 5, 5.5, 5.5, '5', x'35', '5', 5, 'B');
+----
+changes 1
+
+INSERT INTO m VALUES (3, -3, -3.0, -3, 'abc', x'616263', 'abc', '2024-05-05', 'abc');
+----
+changes 1
+
+INSERT INTO m VALUES (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+----
+changes 1
+
+INSERT INTO m VALUES (5, 10, 0.5, 10, '10', x'', 10.0, 10, 'Abc');
+----
+changes 1
+
+INSERT INTO m VALUES (6, 0, 0.0, 0, '', x'00', x'00', '', '');
+----
+changes 1
+
+INSERT INTO m VALUES (7, '12', 12, '12.0', ' 12 ', x'3132', ' 12 ', '12:00', '12');
+----
+changes 1
+
+INSERT INTO m VALUES (8, 9223372036854775807, 1e300, 1.5e10, '5.0', x'2d35', '5.0', -1, '5.0');
+----
+changes 1
+
+INSERT INTO m VALUES (9, -9223372036854775808, -0.5, -2.5, '-3', x'2d33', -3, 'x', '-3');
+----
+changes 1
+
+INSERT INTO m VALUES (10, 7, 7.0, 7, '7abc', x'37616263', '7abc', 7.5, '7ABC');
+----
+changes 1
+
+SELECT id, typeof(i), typeof(r), typeof(n), typeof(t), typeof(b), typeof(x), typeof(d) FROM m ORDER BY id;
+----
+1 "integer" "real" "integer" "text" "blob" "integer" "text"
+2 "integer" "real" "real" "text" "blob" "text" "integer"
+3 "integer" "real" "integer" "text" "blob" "text" "text"
+4 "null" "null" "null" "null" "null" "null" "null"
+5 "integer" "real" "integer" "text" "blob" "real" "integer"
+6 "integer" "real" "integer" "text" "blob" "blob" "text"
+7 "integer" "real" "integer" "text" "blob" "text" "text"
+8 "integer" "real" "integer" "text" "blob" "text" "integer"
+9 "integer" "real" "real" "text" "blob" "integer" "text"
+10 "integer" "real" "integer" "text" "blob" "text" "real"
+
+
+## a column and a literal
+# A literal takes the affinity of the column it is compared with: a text that is a number
+# becomes one beside INTEGER, REAL and NUMERIC, a number a text beside TEXT; nothing
+# beside BLOB or a column without a type.
+SELECT id, i = 5, i = '5', i = 5.0, i = '5.0', i = ' 5', i = '5x', i = 'abc', i = x'35', i = 1e300, i = -1, i = '-3', i = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 1 1 1 1 1 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 0 0 0 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 0 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, r = 5, r = '5', r = 5.0, r = '5.0', r = ' 5', r = '5x', r = 'abc', r = x'35', r = 1e300, r = -1, r = '-3', r = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 0 0 0 0 0 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 0 0 0 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 0 0 0 0 0 1 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, n = 5, n = '5', n = 5.0, n = '5.0', n = ' 5', n = '5x', n = 'abc', n = x'35', n = 1e300, n = -1, n = '-3', n = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 0 0 0 0 0 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 0 0 0 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 0 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, t = 5, t = '5', t = 5.0, t = '5.0', t = ' 5', t = '5x', t = 'abc', t = x'35', t = 1e300, t = -1, t = '-3', t = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 1 1 0 0 0 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 1 0 0 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 1 1 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 1 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, b = 5, b = '5', b = 5.0, b = '5.0', b = ' 5', b = '5x', b = 'abc', b = x'35', b = 1e300, b = -1, b = '-3', b = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 0 0 0 0 0 0 0 1 0 0 0 0
+3 0 0 0 0 0 0 0 0 0 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 0 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, x = 5, x = '5', x = 5.0, x = '5.0', x = ' 5', x = '5x', x = 'abc', x = x'35', x = 1e300, x = -1, x = '-3', x = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 0 1 0 0 0 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 1 0 0 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 1 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, d = 5, d = '5', d = 5.0, d = '5.0', d = ' 5', d = '5x', d = 'abc', d = x'35', d = 1e300, d = -1, d = '-3', d = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 1 1 1 1 1 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 0 0 0 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 0 0 0 0 0 0 1 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, tn = 5, tn = '5', tn = 5.0, tn = '5.0', tn = ' 5', tn = '5x', tn = 'abc', tn = x'35', tn = 1e300, tn = -1, tn = '-3', tn = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 0 0 0 0 0 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 1 0 0 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 0 0 1 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 1 1 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 1 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, rowid = 5, rowid = '5', rowid = 5.0, rowid = '5.0', rowid = ' 5', rowid = '5x', rowid = 'abc', rowid = x'35', rowid = 1e300, rowid = -1, rowid = '-3', rowid = '0x5' FROM m ORDER BY id;
+----
+1 0 0 0 0 0 0 0 0 0 0 0 0
+2 0 0 0 0 0 0 0 0 0 0 0 0
+3 0 0 0 0 0 0 0 0 0 0 0 0
+4 0 0 0 0 0 0 0 0 0 0 0 0
+5 1 1 1 1 1 0 0 0 0 0 0 0
+6 0 0 0 0 0 0 0 0 0 0 0 0
+7 0 0 0 0 0 0 0 0 0 0 0 0
+8 0 0 0 0 0 0 0 0 0 0 0 0
+9 0 0 0 0 0 0 0 0 0 0 0 0
+10 0 0 0 0 0 0 0 0 0 0 0 0
+
+SELECT id, i < '5', i < 'abc', i > x'00', i >= 5, i <= '10', i > -1e300, i <> '5', i != 5 FROM m ORDER BY id;
+----
+1 1 1 0 0 1 1 1 1
+2 0 1 0 1 1 1 0 0
+3 1 1 0 0 1 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 1 0 1 1 1 1 1
+6 1 1 0 0 1 1 1 1
+7 0 1 0 1 0 1 1 1
+8 0 1 0 1 0 1 1 1
+9 1 1 0 0 1 1 1 1
+10 0 1 0 1 1 1 1 1
+
+SELECT id, r < '5', r < 'abc', r > x'00', r >= 5, r <= '10', r > -1e300, r <> '5', r != 5 FROM m ORDER BY id;
+----
+1 1 1 0 0 1 1 1 1
+2 0 1 0 1 1 1 1 1
+3 1 1 0 0 1 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 1 1 0 0 1 1 1 1
+6 1 1 0 0 1 1 1 1
+7 0 1 0 1 0 1 1 1
+8 0 1 0 1 0 1 1 1
+9 1 1 0 0 1 1 1 1
+10 0 1 0 1 1 1 1 1
+
+SELECT id, n < '5', n < 'abc', n > x'00', n >= 5, n <= '10', n > -1e300, n <> '5', n != 5 FROM m ORDER BY id;
+----
+1 1 1 0 0 1 1 1 1
+2 0 1 0 1 1 1 1 1
+3 1 1 0 0 1 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 1 0 1 1 1 1 1
+6 1 1 0 0 1 1 1 1
+7 0 1 0 1 0 1 1 1
+8 0 1 0 1 0 1 1 1
+9 1 1 0 0 1 1 1 1
+10 0 1 0 1 1 1 1 1
+
+SELECT id, t < '5', t < 'abc', t > x'00', t >= 5, t <= '10', t > -1e300, t <> '5', t != 5 FROM m ORDER BY id;
+----
+1 1 1 0 0 1 1 1 1
+2 0 1 0 1 0 1 0 0
+3 0 0 0 1 0 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 1 1 0 0 1 1 1 1
+6 1 1 0 0 1 0 1 1
+7 1 1 0 0 1 0 1 1
+8 0 1 0 1 0 1 1 1
+9 1 1 0 0 1 1 1 1
+10 0 1 0 1 0 1 1 1
+
+SELECT id, b < '5', b < 'abc', b > x'00', b >= 5, b <= '10', b > -1e300, b <> '5', b != 5 FROM m ORDER BY id;
+----
+1 0 0 1 1 0 1 1 1
+2 0 0 1 1 0 1 1 1
+3 0 0 1 1 0 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 1 0 1 1 1
+6 0 0 0 1 0 1 1 1
+7 0 0 1 1 0 1 1 1
+8 0 0 1 1 0 1 1 1
+9 0 0 1 1 0 1 1 1
+10 0 0 1 1 0 1 1 1
+
+SELECT id, x < '5', x < 'abc', x > x'00', x >= 5, x <= '10', x > -1e300, x <> '5', x != 5 FROM m ORDER BY id;
+----
+1 1 1 0 0 1 1 1 1
+2 0 1 0 1 0 1 0 1
+3 0 0 0 1 0 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 1 1 0 1 1 1 1 1
+6 0 0 0 1 0 1 1 1
+7 1 1 0 1 1 1 1 1
+8 0 1 0 1 0 1 1 1
+9 1 1 0 0 1 1 1 1
+10 0 1 0 1 0 1 1 1
+
+SELECT id, d < '5', d < 'abc', d > x'00', d >= 5, d <= '10', d > -1e300, d <> '5', d != 5 FROM m ORDER BY id;
+----
+1 0 1 0 1 0 1 1 1
+2 0 1 0 1 1 1 0 0
+3 0 1 0 1 0 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 1 0 1 1 1 1 1
+6 0 1 0 1 0 1 1 1
+7 0 1 0 1 0 1 1 1
+8 1 1 0 0 1 1 1 1
+9 0 0 0 1 0 1 1 1
+10 0 1 0 1 1 1 1 1
+
+SELECT id, tn < '5', tn < 'abc', tn > x'00', tn >= 5, tn <= '10', tn > -1e300, tn <> '5', tn != 5 FROM m ORDER BY id;
+----
+1 0 1 0 1 0 1 1 1
+2 0 0 0 1 0 1 1 1
+3 0 0 0 1 0 1 1 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 1 0 1 1 1
+6 1 1 0 0 1 0 1 1
+7 1 1 0 0 0 1 1 1
+8 0 1 0 1 0 1 1 1
+9 1 1 0 0 1 1 1 1
+10 0 1 0 1 0 1 1 1
+
+SELECT id, rowid < '5', rowid < 'abc', rowid > x'00', rowid >= 5, rowid <= '10', rowid > -1e300, rowid <> '5', rowid != 5 FROM m ORDER BY id;
+----
+1 1 1 0 0 1 1 1 1
+2 1 1 0 0 1 1 1 1
+3 1 1 0 0 1 1 1 1
+4 1 1 0 0 1 1 1 1
+5 0 1 0 1 1 1 0 0
+6 0 1 0 1 1 1 1 1
+7 0 1 0 1 1 1 1 1
+8 0 1 0 1 1 1 1 1
+9 0 1 0 1 1 1 1 1
+10 0 1 0 1 1 1 1 1
+
+SELECT id, i IS '5', i IS NOT 5, i IS 5.0, '5' IS i, NULL IS i FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 1 0 1 1 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, r IS '5', r IS NOT 5, r IS 5.0, '5' IS r, NULL IS r FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 0 1 0 0 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, n IS '5', n IS NOT 5, n IS 5.0, '5' IS n, NULL IS n FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 0 1 0 0 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, t IS '5', t IS NOT 5, t IS 5.0, '5' IS t, NULL IS t FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 1 0 0 1 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 1 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, b IS '5', b IS NOT 5, b IS 5.0, '5' IS b, NULL IS b FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 0 1 0 0 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, x IS '5', x IS NOT 5, x IS 5.0, '5' IS x, NULL IS x FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 1 1 0 1 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, d IS '5', d IS NOT 5, d IS 5.0, '5' IS d, NULL IS d FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 1 0 1 1 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, tn IS '5', tn IS NOT 5, tn IS 5.0, '5' IS tn, NULL IS tn FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 0 1 0 0 0
+3 0 1 0 0 0
+4 0 1 0 0 1
+5 0 1 0 0 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 1 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+SELECT id, rowid IS '5', rowid IS NOT 5, rowid IS 5.0, '5' IS rowid, NULL IS rowid FROM m ORDER BY id;
+----
+1 0 1 0 0 0
+2 0 1 0 0 0
+3 0 1 0 0 0
+4 0 1 0 0 0
+5 1 0 1 1 0
+6 0 1 0 0 0
+7 0 1 0 0 0
+8 0 1 0 0 0
+9 0 1 0 0 0
+10 0 1 0 0 0
+
+
+## two columns
+# Of two columns a numeric affinity wins; TEXT and a column without a type convert nothing.
+SELECT id, i = t, i < t, t = i, t < i, r = t, r < t, n = t, n < t, i = x, i < x, x = i, x < i, t = x, t < x, x = t, x < t, t = b, t < b, x = b, x < b, d = i, d < i, d = t, d < t, d = x, d < x, tn = t, tn < t, i = r, i < r, n = x, n < x, r = x, r < x FROM m ORDER BY id;
+----
+1 1 0 1 0 1 0 1 0 1 0 1 0 0 0 0 1 0 1 0 1 0 0 0 0 0 0 0 0 1 0 1 0 1 0
+2 1 0 1 0 0 0 0 0 1 0 1 0 1 0 1 0 0 1 0 1 1 0 1 0 1 0 0 0 0 1 0 0 0 0
+3 0 1 0 0 0 1 0 1 0 1 0 0 1 0 1 0 0 1 0 1 0 0 0 1 0 1 1 0 1 0 0 1 0 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 1 0 1 0 0 1 1 0 1 0 1 0 0 0 0 1 0 1 0 1 1 0 1 0 1 0 0 0 0 0 1 0 0 1
+6 0 1 0 0 0 1 0 1 0 1 0 0 0 1 0 0 0 1 1 0 0 0 1 0 0 1 1 0 1 0 0 1 0 1
+7 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 0 1 0 1 0 0 0 0 0 0 0 0 1 0 1 0 1 0
+8 0 0 0 1 0 0 0 0 0 0 0 1 1 0 1 0 0 1 0 1 0 1 0 1 0 1 1 0 0 1 0 0 0 0
+9 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 1 0 1 0 1 0 0 0 0 0 0 1 0 0 1 0 0 0 0
+10 0 1 0 0 0 1 0 1 0 1 0 0 1 0 1 0 0 1 0 1 0 0 0 1 0 1 1 0 1 0 0 1 0 1
+
+SELECT id, i <> t, i >= t, t <> i, t >= i, r <> t, r >= t, n <> t, n >= t, i <> x, i >= x, x <> i, x >= i, t <> x, t >= x, x <> t, x >= t, t <> b, t >= b, x <> b, x >= b, d <> i, d >= i, d <> t, d >= t, d <> x, d >= x, tn <> t, tn >= t, i <> r, i >= r, n <> x, n >= x, r <> x, r >= x FROM m ORDER BY id;
+----
+1 0 1 0 1 0 1 0 1 0 1 0 1 1 1 1 0 1 0 1 0 1 1 1 1 1 1 1 1 0 1 0 1 0 1
+2 0 1 0 1 1 1 1 1 0 1 0 1 0 1 0 1 1 0 1 0 0 1 0 1 0 1 1 1 1 0 1 1 1 1
+3 1 0 1 1 1 0 1 0 1 0 1 1 0 1 0 1 1 0 1 0 1 1 1 0 1 0 0 1 0 1 1 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 1 0 1 1 0 0 1 0 1 0 1 1 1 1 0 1 0 1 0 0 1 0 1 0 1 1 1 1 1 0 1 1 0
+6 1 0 1 1 1 0 1 0 1 0 1 1 1 0 1 1 1 0 0 1 1 1 0 1 1 0 0 1 0 1 1 0 1 0
+7 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 1 0 1 0 1 1 1 1 1 1 1 1 0 1 0 1 0 1
+8 1 1 1 0 1 1 1 1 1 1 1 0 0 1 0 1 1 0 1 0 1 0 1 0 1 0 0 1 1 0 1 1 1 1
+9 1 0 1 1 1 1 1 1 1 0 1 1 1 1 1 0 1 0 1 0 1 1 1 1 1 1 0 1 1 0 1 1 1 1
+10 1 0 1 1 1 0 1 0 1 0 1 1 0 1 0 1 1 0 1 0 1 1 1 0 1 0 0 1 0 1 1 0 1 0
+
+
+## joins between columns of different types
+# A hash join, an index lookup and a loop find the same rows as a comparison.
+SELECT p.id, q.id FROM m p JOIN m q ON p.i = q.t ORDER BY 1, 2;
+----
+1 1
+2 2
+2 8
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.t = q.i ORDER BY 1, 2;
+----
+1 1
+2 2
+5 5
+7 7
+8 2
+9 3
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.r = q.t ORDER BY 1, 2;
+----
+1 1
+3 9
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.n = q.t ORDER BY 1, 2;
+----
+1 1
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.i = q.x ORDER BY 1, 2;
+----
+1 1
+2 2
+2 8
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.x = q.i ORDER BY 1, 2;
+----
+1 1
+2 2
+5 5
+7 7
+8 2
+9 3
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.t = q.x ORDER BY 1, 2;
+----
+2 2
+3 3
+7 7
+8 8
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.x = q.t ORDER BY 1, 2;
+----
+2 2
+3 3
+7 7
+8 8
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.t = q.b ORDER BY 1, 2;
+----
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.x = q.b ORDER BY 1, 2;
+----
+6 6
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.d = q.i ORDER BY 1, 2;
+----
+2 2
+5 5
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.d = q.t ORDER BY 1, 2;
+----
+2 2
+2 8
+5 5
+6 6
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.d = q.x ORDER BY 1, 2;
+----
+2 2
+2 8
+5 5
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.tn = q.t ORDER BY 1, 2;
+----
+3 3
+5 3
+6 6
+8 8
+9 9
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.i = q.r ORDER BY 1, 2;
+----
+1 1
+3 3
+6 6
+7 7
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.n = q.x ORDER BY 1, 2;
+----
+1 1
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.r = q.x ORDER BY 1, 2;
+----
+1 1
+3 9
+7 7
+
+SELECT p.id, q.id FROM m p LEFT JOIN m q ON p.i = q.t ORDER BY 1, 2;
+----
+1 1
+2 2
+2 8
+3 9
+4 NULL
+5 5
+6 NULL
+7 7
+8 NULL
+9 NULL
+10 NULL
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.i < q.t AND q.id < 4 ORDER BY 1, 2;
+----
+1 2
+1 3
+2 3
+3 1
+3 2
+3 3
+5 3
+6 1
+6 2
+6 3
+7 3
+8 3
+9 1
+9 2
+9 3
+10 3
+
+SELECT p.id, q.id FROM m p LEFT JOIN m q ON p.t = q.i ORDER BY 1, 2;
+----
+1 1
+2 2
+3 NULL
+4 NULL
+5 5
+6 NULL
+7 7
+8 2
+9 3
+10 NULL
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.t < q.i AND q.id < 4 ORDER BY 1, 2;
+----
+1 2
+9 1
+9 2
+
+SELECT p.id, q.id FROM m p LEFT JOIN m q ON p.x = q.i ORDER BY 1, 2;
+----
+1 1
+2 2
+3 NULL
+4 NULL
+5 5
+6 NULL
+7 7
+8 2
+9 3
+10 NULL
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.x < q.i AND q.id < 4 ORDER BY 1, 2;
+----
+1 2
+9 1
+9 2
+
+SELECT p.id, q.id FROM m p LEFT JOIN m q ON p.t = q.x ORDER BY 1, 2;
+----
+1 NULL
+2 2
+3 3
+4 NULL
+5 NULL
+6 NULL
+7 7
+8 8
+9 NULL
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON p.t < q.x AND q.id < 4 ORDER BY 1, 2;
+----
+1 2
+1 3
+2 3
+5 2
+5 3
+6 2
+6 3
+7 2
+7 3
+8 3
+9 2
+9 3
+10 3
+
+CREATE INDEX m_t ON m (t);
+----
+ok
+
+CREATE INDEX m_x ON m (x);
+----
+ok
+
+CREATE INDEX m_i ON m (i);
+----
+ok
+
+CREATE INDEX m_r ON m (r);
+----
+ok
+
+CREATE INDEX m_b ON m (b);
+----
+ok
+
+CREATE INDEX m_d ON m (d);
+----
+ok
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.t = p.i WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+2 2
+2 8
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.i = p.t WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+2 2
+5 5
+7 7
+8 2
+9 3
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.t = p.r WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+3 9
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.t = p.n WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.x = p.i WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+2 2
+2 8
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.i = p.x WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+2 2
+5 5
+7 7
+8 2
+9 3
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.x = p.t WHERE p.id < 11 ORDER BY 1, 2;
+----
+2 2
+3 3
+7 7
+8 8
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.t = p.x WHERE p.id < 11 ORDER BY 1, 2;
+----
+2 2
+3 3
+7 7
+8 8
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.b = p.t WHERE p.id < 11 ORDER BY 1, 2;
+----
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.b = p.x WHERE p.id < 11 ORDER BY 1, 2;
+----
+6 6
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.i = p.d WHERE p.id < 11 ORDER BY 1, 2;
+----
+2 2
+5 5
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.t = p.d WHERE p.id < 11 ORDER BY 1, 2;
+----
+2 2
+2 8
+5 5
+6 6
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.x = p.d WHERE p.id < 11 ORDER BY 1, 2;
+----
+2 2
+2 8
+5 5
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.t = p.tn WHERE p.id < 11 ORDER BY 1, 2;
+----
+3 3
+6 6
+8 8
+9 9
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.r = p.i WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+3 3
+6 6
+7 7
+10 10
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.x = p.n WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+3 9
+5 5
+7 7
+
+SELECT p.id, q.id FROM m p JOIN m q ON q.x = p.r WHERE p.id < 11 ORDER BY 1, 2;
+----
+1 1
+3 9
+7 7
+
+CREATE TABLE ti (k INTEGER PRIMARY KEY, v TEXT);
+----
+ok
+
+CREATE TABLE tt (k TEXT PRIMARY KEY, v INTEGER);
+----
+ok
+
+INSERT INTO ti VALUES (1, '1'), (2, 'two'), (3, '3.0'), (5, ' 5');
+----
+changes 4
+
+INSERT INTO tt VALUES ('1', 1), ('2', 2), ('3.0', 3), ('abc', 4), ('5', 5);
+----
+changes 5
+
+SELECT * FROM ti JOIN tt USING (k) ORDER BY 1;
+----
+1 "1" 1
+2 "two" 2
+3 "3.0" 3
+5 " 5" 5
+
+SELECT * FROM tt JOIN ti USING (k) ORDER BY 1;
+----
+"1" 1 "1"
+"2" 2 "two"
+"3.0" 3 "3.0"
+"5" 5 " 5"
+
+SELECT * FROM ti NATURAL JOIN tt ORDER BY 1;
+----
+1 "1"
+3 "3.0"
+5 " 5"
+
+SELECT ti.k, tt.k FROM ti JOIN tt ON tt.k = ti.k ORDER BY 1;
+----
+1 "1"
+2 "2"
+3 "3.0"
+5 "5"
+
+SELECT ti.k, tt.k FROM tt JOIN ti ON ti.k = tt.k ORDER BY 1, 2;
+----
+1 "1"
+2 "2"
+3 "3.0"
+5 "5"
+
+SELECT ti.k, tt.v FROM ti JOIN tt ON tt.v = ti.v ORDER BY 1, 2;
+----
+1 1
+3 3
+5 5
+
+SELECT * FROM ti LEFT JOIN tt USING (k) ORDER BY 1;
+----
+1 "1" 1
+2 "two" 2
+3 "3.0" 3
+5 " 5" 5
+
+SELECT * FROM tt LEFT JOIN ti USING (k) ORDER BY 1;
+----
+"1" 1 "1"
+"2" 2 "two"
+"3.0" 3 "3.0"
+"5" 5 " 5"
+"abc" 4 NULL
+
+SELECT * FROM ti NATURAL LEFT JOIN tt ORDER BY 1;
+----
+1 "1"
+2 "two"
+3 "3.0"
+5 " 5"
+
+SELECT ti.k, tt.k FROM ti LEFT JOIN tt ON tt.k = ti.k ORDER BY 1;
+----
+1 "1"
+2 "2"
+3 "3.0"
+5 "5"
+
+SELECT ti.k, tt.k FROM tt LEFT JOIN ti ON ti.k = tt.k ORDER BY 1, 2;
+----
+NULL "abc"
+1 "1"
+2 "2"
+3 "3.0"
+5 "5"
+
+SELECT ti.k, tt.v FROM ti LEFT JOIN tt ON tt.v = ti.v ORDER BY 1, 2;
+----
+1 1
+2 NULL
+3 3
+5 5
+
+
+## lookups by key and by index
+# A key is looked up with the value a comparison converts; a value of another kind lies
+# before or after all values of the key's type.
+SELECT id FROM m WHERE rowid = '5' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE rowid = 5.0 ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE rowid = '5.0' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE rowid = 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE rowid < 'abc' ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE rowid > 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE rowid > 4.5 ORDER BY id;
+----
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE rowid >= 4.5 ORDER BY id;
+----
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE rowid < 5.5 ORDER BY id;
+----
+1
+2
+3
+4
+5
+
+SELECT id FROM m WHERE rowid <= -0.5 ORDER BY id;
+----
+
+SELECT id FROM m WHERE rowid IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+5
+7
+
+SELECT id FROM m WHERE rowid BETWEEN '1' AND '7' ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+
+SELECT id FROM m WHERE rowid > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE rowid < x'00' ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE rowid = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE rowid > -1e300 ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE rowid IS '5' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE rowid = 12 ORDER BY id;
+----
+
+SELECT id FROM m WHERE id = '5' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE id = 5.0 ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE id = '5.0' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE id = 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE id < 'abc' ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE id > 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE id > 4.5 ORDER BY id;
+----
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE id >= 4.5 ORDER BY id;
+----
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE id < 5.5 ORDER BY id;
+----
+1
+2
+3
+4
+5
+
+SELECT id FROM m WHERE id <= -0.5 ORDER BY id;
+----
+
+SELECT id FROM m WHERE id IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+5
+7
+
+SELECT id FROM m WHERE id BETWEEN '1' AND '7' ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+
+SELECT id FROM m WHERE id > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE id < x'00' ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE id = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE id > -1e300 ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE id IS '5' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE id = 12 ORDER BY id;
+----
+
+SELECT id FROM m WHERE i = '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE i = 5.0 ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE i = '5.0' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE i = 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE i < 'abc' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE i > 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE i > 4.5 ORDER BY id;
+----
+2
+5
+7
+8
+10
+
+SELECT id FROM m WHERE i >= 4.5 ORDER BY id;
+----
+2
+5
+7
+8
+10
+
+SELECT id FROM m WHERE i < 5.5 ORDER BY id;
+----
+1
+2
+3
+6
+9
+
+SELECT id FROM m WHERE i <= -0.5 ORDER BY id;
+----
+3
+9
+
+SELECT id FROM m WHERE i IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+2
+10
+
+SELECT id FROM m WHERE i BETWEEN '1' AND '7' ORDER BY id;
+----
+1
+2
+10
+
+SELECT id FROM m WHERE i > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE i < x'00' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE i = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE i > -1e300 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE i IS '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE i = 12 ORDER BY id;
+----
+7
+
+SELECT id FROM m WHERE t = '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE t = 5.0 ORDER BY id;
+----
+8
+
+SELECT id FROM m WHERE t = '5.0' ORDER BY id;
+----
+8
+
+SELECT id FROM m WHERE t = 'abc' ORDER BY id;
+----
+3
+
+SELECT id FROM m WHERE t < 'abc' ORDER BY id;
+----
+1
+2
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE t > 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE t > 4.5 ORDER BY id;
+----
+2
+3
+8
+10
+
+SELECT id FROM m WHERE t >= 4.5 ORDER BY id;
+----
+2
+3
+8
+10
+
+SELECT id FROM m WHERE t < 5.5 ORDER BY id;
+----
+1
+2
+5
+6
+7
+8
+9
+
+SELECT id FROM m WHERE t <= -0.5 ORDER BY id;
+----
+6
+7
+
+SELECT id FROM m WHERE t IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+2
+3
+
+SELECT id FROM m WHERE t BETWEEN '1' AND '7' ORDER BY id;
+----
+1
+2
+5
+8
+
+SELECT id FROM m WHERE t > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE t < x'00' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE t = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE t > -1e300 ORDER BY id;
+----
+1
+2
+3
+5
+8
+9
+10
+
+SELECT id FROM m WHERE t IS '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE t = 12 ORDER BY id;
+----
+
+SELECT id FROM m WHERE x = '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE x = 5.0 ORDER BY id;
+----
+
+SELECT id FROM m WHERE x = '5.0' ORDER BY id;
+----
+8
+
+SELECT id FROM m WHERE x = 'abc' ORDER BY id;
+----
+3
+
+SELECT id FROM m WHERE x < 'abc' ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+10
+
+SELECT id FROM m WHERE x > 'abc' ORDER BY id;
+----
+6
+
+SELECT id FROM m WHERE x > 4.5 ORDER BY id;
+----
+2
+3
+5
+6
+7
+8
+10
+
+SELECT id FROM m WHERE x >= 4.5 ORDER BY id;
+----
+2
+3
+5
+6
+7
+8
+10
+
+SELECT id FROM m WHERE x < 5.5 ORDER BY id;
+----
+1
+9
+
+SELECT id FROM m WHERE x <= -0.5 ORDER BY id;
+----
+9
+
+SELECT id FROM m WHERE x IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+2
+3
+
+SELECT id FROM m WHERE x BETWEEN '1' AND '7' ORDER BY id;
+----
+2
+8
+
+SELECT id FROM m WHERE x > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE x < x'00' ORDER BY id;
+----
+1
+2
+3
+5
+7
+8
+9
+10
+
+SELECT id FROM m WHERE x = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE x > -1e300 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE x IS '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE x = 12 ORDER BY id;
+----
+
+SELECT id FROM m WHERE r = '5' ORDER BY id;
+----
+
+SELECT id FROM m WHERE r = 5.0 ORDER BY id;
+----
+
+SELECT id FROM m WHERE r = '5.0' ORDER BY id;
+----
+
+SELECT id FROM m WHERE r = 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE r < 'abc' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE r > 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE r > 4.5 ORDER BY id;
+----
+2
+7
+8
+10
+
+SELECT id FROM m WHERE r >= 4.5 ORDER BY id;
+----
+2
+7
+8
+10
+
+SELECT id FROM m WHERE r < 5.5 ORDER BY id;
+----
+1
+3
+5
+6
+9
+
+SELECT id FROM m WHERE r <= -0.5 ORDER BY id;
+----
+3
+9
+
+SELECT id FROM m WHERE r IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+10
+
+SELECT id FROM m WHERE r BETWEEN '1' AND '7' ORDER BY id;
+----
+1
+2
+10
+
+SELECT id FROM m WHERE r > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE r < x'00' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE r = 1e300 ORDER BY id;
+----
+8
+
+SELECT id FROM m WHERE r > -1e300 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE r IS '5' ORDER BY id;
+----
+
+SELECT id FROM m WHERE r = 12 ORDER BY id;
+----
+7
+
+SELECT id FROM m WHERE b = '5' ORDER BY id;
+----
+
+SELECT id FROM m WHERE b = 5.0 ORDER BY id;
+----
+
+SELECT id FROM m WHERE b = '5.0' ORDER BY id;
+----
+
+SELECT id FROM m WHERE b = 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE b < 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE b > 'abc' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE b > 4.5 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE b >= 4.5 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE b < 5.5 ORDER BY id;
+----
+
+SELECT id FROM m WHERE b <= -0.5 ORDER BY id;
+----
+
+SELECT id FROM m WHERE b IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE b BETWEEN '1' AND '7' ORDER BY id;
+----
+
+SELECT id FROM m WHERE b > x'00' ORDER BY id;
+----
+1
+2
+3
+7
+8
+9
+10
+
+SELECT id FROM m WHERE b < x'00' ORDER BY id;
+----
+5
+
+SELECT id FROM m WHERE b = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE b > -1e300 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE b IS '5' ORDER BY id;
+----
+
+SELECT id FROM m WHERE b = 12 ORDER BY id;
+----
+
+SELECT id FROM m WHERE d = '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE d = 5.0 ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE d = '5.0' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE d = 'abc' ORDER BY id;
+----
+
+SELECT id FROM m WHERE d < 'abc' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+10
+
+SELECT id FROM m WHERE d > 'abc' ORDER BY id;
+----
+9
+
+SELECT id FROM m WHERE d > 4.5 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+9
+10
+
+SELECT id FROM m WHERE d >= 4.5 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+9
+10
+
+SELECT id FROM m WHERE d < 5.5 ORDER BY id;
+----
+2
+8
+
+SELECT id FROM m WHERE d <= -0.5 ORDER BY id;
+----
+8
+
+SELECT id FROM m WHERE d IN ('5', 7.0, 'abc', x'35') ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE d BETWEEN '1' AND '7' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE d > x'00' ORDER BY id;
+----
+
+SELECT id FROM m WHERE d < x'00' ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE d = 1e300 ORDER BY id;
+----
+
+SELECT id FROM m WHERE d > -1e300 ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE d IS '5' ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE d = 12 ORDER BY id;
+----
+
+
+## IN
+# IN (list) converts the list by the affinity of what is looked for alone; IN (SELECT)
+# converts both sides as a comparison of the two does.
+SELECT id, i IN ('5', 'abc'), i IN (5, 1), i IN (5.0, '1'), i IN (x'35', '10'), i NOT IN ('5', 5), i IN (t), i IN (i), i IN (x) FROM m ORDER BY id;
+----
+1 0 1 1 0 1 1 1 1
+2 1 1 1 0 0 1 1 1
+3 0 0 0 0 1 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 1 1 1 1 1
+6 0 0 0 0 1 0 1 0
+7 0 0 0 0 1 1 1 1
+8 0 0 0 0 1 0 1 0
+9 0 0 0 0 1 0 1 0
+10 0 0 0 0 1 0 1 0
+
+SELECT id, r IN ('5', 'abc'), r IN (5, 1), r IN (5.0, '1'), r IN (x'35', '10'), r NOT IN ('5', 5), r IN (t), r IN (i), r IN (x) FROM m ORDER BY id;
+----
+1 0 1 1 0 1 1 1 1
+2 0 0 0 0 1 0 0 0
+3 0 0 0 0 1 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 1 0 0 0
+6 0 0 0 0 1 0 1 0
+7 0 0 0 0 1 1 1 1
+8 0 0 0 0 1 0 0 0
+9 0 0 0 0 1 0 0 0
+10 0 0 0 0 1 0 1 0
+
+SELECT id, n IN ('5', 'abc'), n IN (5, 1), n IN (5.0, '1'), n IN (x'35', '10'), n NOT IN ('5', 5), n IN (t), n IN (i), n IN (x) FROM m ORDER BY id;
+----
+1 0 1 1 0 1 1 1 1
+2 0 0 0 0 1 0 0 0
+3 0 0 0 0 1 0 1 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 1 1 1 1 1
+6 0 0 0 0 1 0 1 0
+7 0 0 0 0 1 1 1 1
+8 0 0 0 0 1 0 0 0
+9 0 0 0 0 1 0 0 0
+10 0 0 0 0 1 0 1 0
+
+SELECT id, t IN ('5', 'abc'), t IN (5, 1), t IN (5.0, '1'), t IN (x'35', '10'), t NOT IN ('5', 5), t IN (t), t IN (i), t IN (x) FROM m ORDER BY id;
+----
+1 0 1 1 0 1 1 1 1
+2 1 1 0 0 0 1 1 1
+3 1 0 0 0 1 1 0 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 1 1 1 1 0
+6 0 0 0 0 1 1 0 0
+7 0 0 0 0 1 1 0 1
+8 0 0 1 0 1 1 0 1
+9 0 0 0 0 1 1 0 1
+10 0 0 0 0 1 1 0 1
+
+SELECT id, x IN ('5', 'abc'), x IN (5, 1), x IN (5.0, '1'), x IN (x'35', '10'), x NOT IN ('5', 5), x IN (t), x IN (i), x IN (x) FROM m ORDER BY id;
+----
+1 0 1 0 0 1 0 1 1
+2 1 0 0 0 0 1 0 1
+3 1 0 0 0 1 1 0 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 1 0 1 1
+6 0 0 0 0 1 0 0 1
+7 0 0 0 0 1 1 0 1
+8 0 0 0 0 1 1 0 1
+9 0 0 0 0 1 0 0 1
+10 0 0 0 0 1 1 0 1
+
+SELECT id, b IN ('5', 'abc'), b IN (5, 1), b IN (5.0, '1'), b IN (x'35', '10'), b NOT IN ('5', 5), b IN (t), b IN (i), b IN (x) FROM m ORDER BY id;
+----
+1 0 0 0 0 1 0 0 0
+2 0 0 0 1 1 0 0 0
+3 0 0 0 0 1 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 0 1 0 0 0
+6 0 0 0 0 1 0 0 1
+7 0 0 0 0 1 0 0 0
+8 0 0 0 0 1 0 0 0
+9 0 0 0 0 1 0 0 0
+10 0 0 0 0 1 0 0 0
+
+SELECT id, d IN ('5', 'abc'), d IN (5, 1), d IN (5.0, '1'), d IN (x'35', '10'), d NOT IN ('5', 5), d IN (t), d IN (i), d IN (x) FROM m ORDER BY id;
+----
+1 0 0 0 0 1 0 0 0
+2 1 1 1 0 0 1 1 1
+3 0 0 0 0 1 0 0 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 0 0 1 1 1 1 1
+6 0 0 0 0 1 1 0 0
+7 0 0 0 0 1 0 0 0
+8 0 0 0 0 1 0 0 0
+9 0 0 0 0 1 0 0 0
+10 0 0 0 0 1 0 0 0
+
+SELECT id, tn IN ('5', 'abc'), tn IN (5, 1), tn IN (5.0, '1'), tn IN (x'35', '10'), tn NOT IN ('5', 5), tn IN (t), tn IN (i), tn IN (x) FROM m ORDER BY id;
+----
+1 0 0 0 0 1 0 0 0
+2 0 0 0 0 1 0 0 0
+3 1 0 0 0 1 1 0 1
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 1 0 0 0 1 0 0 0
+6 0 0 0 0 1 1 0 0
+7 0 0 0 0 1 0 1 0
+8 0 0 1 0 1 1 0 1
+9 0 0 0 0 1 1 0 1
+10 0 0 0 0 1 1 0 1
+
+SELECT id FROM m WHERE i IN (SELECT i FROM m WHERE i IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE i IN (SELECT t FROM m WHERE t IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+7
+
+SELECT id FROM m WHERE i IN (SELECT x FROM m WHERE x IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+7
+
+SELECT id FROM m WHERE i IN (SELECT r FROM m WHERE r IS NOT NULL) ORDER BY id;
+----
+1
+3
+6
+7
+10
+
+SELECT id FROM m WHERE i IN (SELECT b FROM m WHERE b IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE t IN (SELECT i FROM m WHERE i IS NOT NULL) ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+
+SELECT id FROM m WHERE t IN (SELECT t FROM m WHERE t IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE t IN (SELECT x FROM m WHERE x IS NOT NULL) ORDER BY id;
+----
+2
+3
+7
+8
+10
+
+SELECT id FROM m WHERE t IN (SELECT r FROM m WHERE r IS NOT NULL) ORDER BY id;
+----
+1
+7
+9
+
+SELECT id FROM m WHERE t IN (SELECT b FROM m WHERE b IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE x IN (SELECT i FROM m WHERE i IS NOT NULL) ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+
+SELECT id FROM m WHERE x IN (SELECT t FROM m WHERE t IS NOT NULL) ORDER BY id;
+----
+2
+3
+7
+8
+10
+
+SELECT id FROM m WHERE x IN (SELECT x FROM m WHERE x IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE x IN (SELECT r FROM m WHERE r IS NOT NULL) ORDER BY id;
+----
+1
+7
+9
+
+SELECT id FROM m WHERE x IN (SELECT b FROM m WHERE b IS NOT NULL) ORDER BY id;
+----
+6
+
+SELECT id FROM m WHERE r IN (SELECT i FROM m WHERE i IS NOT NULL) ORDER BY id;
+----
+1
+3
+6
+7
+10
+
+SELECT id FROM m WHERE r IN (SELECT t FROM m WHERE t IS NOT NULL) ORDER BY id;
+----
+1
+3
+7
+
+SELECT id FROM m WHERE r IN (SELECT x FROM m WHERE x IS NOT NULL) ORDER BY id;
+----
+1
+3
+7
+
+SELECT id FROM m WHERE r IN (SELECT r FROM m WHERE r IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE r IN (SELECT b FROM m WHERE b IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE b IN (SELECT i FROM m WHERE i IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE b IN (SELECT t FROM m WHERE t IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE b IN (SELECT x FROM m WHERE x IS NOT NULL) ORDER BY id;
+----
+6
+
+SELECT id FROM m WHERE b IN (SELECT r FROM m WHERE r IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE b IN (SELECT b FROM m WHERE b IS NOT NULL) ORDER BY id;
+----
+1
+2
+3
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m WHERE d IN (SELECT i FROM m WHERE i IS NOT NULL) ORDER BY id;
+----
+2
+5
+
+SELECT id FROM m WHERE d IN (SELECT t FROM m WHERE t IS NOT NULL) ORDER BY id;
+----
+2
+5
+6
+
+SELECT id FROM m WHERE d IN (SELECT x FROM m WHERE x IS NOT NULL) ORDER BY id;
+----
+2
+5
+
+SELECT id FROM m WHERE d IN (SELECT r FROM m WHERE r IS NOT NULL) ORDER BY id;
+----
+
+SELECT id FROM m WHERE d IN (SELECT b FROM m WHERE b IS NOT NULL) ORDER BY id;
+----
+
+SELECT 5 IN (SELECT t FROM m), 5 IN (SELECT i FROM m), 5 IN (SELECT x FROM m), 5 IN (SELECT r FROM m), 5 IN (SELECT b FROM m);
+----
+1 1 NULL NULL NULL
+
+SELECT '5' IN (SELECT t FROM m), '5' IN (SELECT i FROM m), '5' IN (SELECT x FROM m), '5' IN (SELECT r FROM m), '5' IN (SELECT b FROM m);
+----
+1 1 1 NULL NULL
+
+SELECT 5.0 IN (SELECT t FROM m), 5.0 IN (SELECT i FROM m), 5.0 IN (SELECT x FROM m), 5.0 IN (SELECT r FROM m), 5.0 IN (SELECT b FROM m);
+----
+1 1 NULL NULL NULL
+
+SELECT '5.0' IN (SELECT t FROM m), '5.0' IN (SELECT i FROM m), '5.0' IN (SELECT x FROM m), '5.0' IN (SELECT r FROM m), '5.0' IN (SELECT b FROM m);
+----
+1 1 1 NULL NULL
+
+SELECT ' 12 ' IN (SELECT t FROM m), ' 12 ' IN (SELECT i FROM m), ' 12 ' IN (SELECT x FROM m), ' 12 ' IN (SELECT r FROM m), ' 12 ' IN (SELECT b FROM m);
+----
+1 1 1 1 NULL
+
+SELECT 12 IN (SELECT t FROM m), 12 IN (SELECT i FROM m), 12 IN (SELECT x FROM m), 12 IN (SELECT r FROM m), 12 IN (SELECT b FROM m);
+----
+NULL 1 NULL 1 NULL
+
+SELECT x'35' IN (SELECT t FROM m), x'35' IN (SELECT i FROM m), x'35' IN (SELECT x FROM m), x'35' IN (SELECT r FROM m), x'35' IN (SELECT b FROM m);
+----
+NULL NULL NULL NULL 1
+
+SELECT id FROM m WHERE (i, t) IN (SELECT x, i FROM m) ORDER BY id;
+----
+1
+2
+5
+7
+
+SELECT id FROM m WHERE t IN (SELECT i FROM m UNION SELECT 'q') ORDER BY id;
+----
+1
+2
+5
+9
+
+SELECT id FROM m WHERE t IN (SELECT 'q' UNION SELECT i FROM m) ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+
+SELECT id FROM m WHERE i IN (SELECT '5' UNION ALL SELECT '7') ORDER BY id;
+----
+2
+10
+
+
+## CASE, BETWEEN, NULLIF and a subquery's affinity
+SELECT id, CASE i WHEN '5' THEN 'a' WHEN 5 THEN 'b' WHEN 'abc' THEN 'c' ELSE 'z' END, CASE 5 WHEN i THEN 'y' ELSE 'n' END, CASE '5' WHEN i THEN 'y' ELSE 'n' END, nullif(i, '5'), nullif(i, 5) FROM m ORDER BY id;
+----
+1 "z" "n" "n" 1 1
+2 "a" "y" "y" 5 NULL
+3 "z" "n" "n" -3 -3
+4 "z" "n" "n" NULL NULL
+5 "z" "n" "n" 10 10
+6 "z" "n" "n" 0 0
+7 "z" "n" "n" 12 12
+8 "z" "n" "n" 9223372036854775807 9223372036854775807
+9 "z" "n" "n" -9223372036854775808 -9223372036854775808
+10 "z" "n" "n" 7 7
+
+SELECT id, i BETWEEN 1 AND 6, i BETWEEN '1' AND '6', i NOT BETWEEN 'a' AND 'z', 5 BETWEEN i AND 10 FROM m ORDER BY id;
+----
+1 1 1 1 1
+2 1 1 1 1
+3 0 0 1 1
+4 NULL NULL NULL NULL
+5 0 0 1 0
+6 0 0 1 1
+7 0 0 1 0
+8 0 0 1 0
+9 0 0 1 1
+10 0 0 1 0
+
+SELECT id, CASE t WHEN '5' THEN 'a' WHEN 5 THEN 'b' WHEN 'abc' THEN 'c' ELSE 'z' END, CASE 5 WHEN t THEN 'y' ELSE 'n' END, CASE '5' WHEN t THEN 'y' ELSE 'n' END, nullif(t, '5'), nullif(t, 5) FROM m ORDER BY id;
+----
+1 "z" "n" "n" "1" "1"
+2 "a" "y" "y" NULL "5"
+3 "c" "n" "n" "abc" "abc"
+4 "z" "n" "n" NULL NULL
+5 "z" "n" "n" "10" "10"
+6 "z" "n" "n" "" ""
+7 "z" "n" "n" " 12 " " 12 "
+8 "z" "n" "n" "5.0" "5.0"
+9 "z" "n" "n" "-3" "-3"
+10 "z" "n" "n" "7abc" "7abc"
+
+SELECT id, t BETWEEN 1 AND 6, t BETWEEN '1' AND '6', t NOT BETWEEN 'a' AND 'z', 5 BETWEEN t AND 10 FROM m ORDER BY id;
+----
+1 1 1 1 1
+2 1 1 1 1
+3 0 0 0 0
+4 NULL NULL NULL NULL
+5 1 1 1 1
+6 0 0 1 1
+7 0 0 1 1
+8 1 1 1 0
+9 0 0 1 1
+10 0 0 1 0
+
+SELECT id, CASE x WHEN '5' THEN 'a' WHEN 5 THEN 'b' WHEN 'abc' THEN 'c' ELSE 'z' END, CASE 5 WHEN x THEN 'y' ELSE 'n' END, CASE '5' WHEN x THEN 'y' ELSE 'n' END, nullif(x, '5'), nullif(x, 5) FROM m ORDER BY id;
+----
+1 "z" "n" "n" 1 1
+2 "a" "n" "y" NULL "5"
+3 "c" "n" "n" "abc" "abc"
+4 "z" "n" "n" NULL NULL
+5 "z" "n" "n" 10.0 10.0
+6 "z" "n" "n" x'00' x'00'
+7 "z" "n" "n" " 12 " " 12 "
+8 "z" "n" "n" "5.0" "5.0"
+9 "z" "n" "n" -3 -3
+10 "z" "n" "n" "7abc" "7abc"
+
+SELECT id, x BETWEEN 1 AND 6, x BETWEEN '1' AND '6', x NOT BETWEEN 'a' AND 'z', 5 BETWEEN x AND 10 FROM m ORDER BY id;
+----
+1 1 0 1 1
+2 0 1 1 0
+3 0 0 0 0
+4 NULL NULL NULL NULL
+5 0 0 1 0
+6 0 0 1 0
+7 0 0 1 0
+8 0 1 1 0
+9 0 0 1 1
+10 0 0 1 0
+
+SELECT id, CASE r WHEN '5' THEN 'a' WHEN 5 THEN 'b' WHEN 'abc' THEN 'c' ELSE 'z' END, CASE 5 WHEN r THEN 'y' ELSE 'n' END, CASE '5' WHEN r THEN 'y' ELSE 'n' END, nullif(r, '5'), nullif(r, 5) FROM m ORDER BY id;
+----
+1 "z" "n" "n" 1.0 1.0
+2 "z" "n" "n" 5.5 5.5
+3 "z" "n" "n" -3.0 -3.0
+4 "z" "n" "n" NULL NULL
+5 "z" "n" "n" 0.5 0.5
+6 "z" "n" "n" 0.0 0.0
+7 "z" "n" "n" 12.0 12.0
+8 "z" "n" "n" 1e+300 1e+300
+9 "z" "n" "n" -0.5 -0.5
+10 "z" "n" "n" 7.0 7.0
+
+SELECT id, r BETWEEN 1 AND 6, r BETWEEN '1' AND '6', r NOT BETWEEN 'a' AND 'z', 5 BETWEEN r AND 10 FROM m ORDER BY id;
+----
+1 1 1 1 1
+2 1 1 1 0
+3 0 0 1 1
+4 NULL NULL NULL NULL
+5 0 0 1 1
+6 0 0 1 1
+7 0 0 1 0
+8 0 0 1 0
+9 0 0 1 1
+10 0 0 1 0
+
+SELECT id, CASE d WHEN '5' THEN 'a' WHEN 5 THEN 'b' WHEN 'abc' THEN 'c' ELSE 'z' END, CASE 5 WHEN d THEN 'y' ELSE 'n' END, CASE '5' WHEN d THEN 'y' ELSE 'n' END, nullif(d, '5'), nullif(d, 5) FROM m ORDER BY id;
+----
+1 "z" "n" "n" "2024-01-01" "2024-01-01"
+2 "a" "y" "y" 5 NULL
+3 "z" "n" "n" "2024-05-05" "2024-05-05"
+4 "z" "n" "n" NULL NULL
+5 "z" "n" "n" 10 10
+6 "z" "n" "n" "" ""
+7 "z" "n" "n" "12:00" "12:00"
+8 "z" "n" "n" -1 -1
+9 "z" "n" "n" "x" "x"
+10 "z" "n" "n" 7.5 7.5
+
+SELECT id, d BETWEEN 1 AND 6, d BETWEEN '1' AND '6', d NOT BETWEEN 'a' AND 'z', 5 BETWEEN d AND 10 FROM m ORDER BY id;
+----
+1 0 0 1 0
+2 1 1 1 1
+3 0 0 1 0
+4 NULL NULL NULL NULL
+5 0 0 1 0
+6 0 0 1 0
+7 0 0 1 0
+8 0 0 1 1
+9 0 0 0 0
+10 0 0 1 0
+
+SELECT id FROM m WHERE t = (SELECT i FROM m WHERE id = 2) ORDER BY id;
+----
+2
+8
+
+SELECT id FROM m WHERE t = (SELECT min(i) FROM m WHERE id = 2) ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE i = (SELECT t FROM m WHERE id = 2) ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE i = (SELECT '5') ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE t = (SELECT 5) ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE +t = 5 ORDER BY id;
+----
+
+SELECT id FROM m WHERE t = +5 ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE +i = '5' ORDER BY id;
+----
+
+SELECT id FROM m WHERE (t) = 5 ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE t COLLATE NOCASE = 5 ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE CAST(t AS INTEGER) = '5' ORDER BY id;
+----
+2
+8
+
+SELECT id FROM m WHERE CAST(i AS TEXT) = 5 ORDER BY id;
+----
+2
+
+SELECT id FROM m WHERE coalesce(t, 0) = 5 ORDER BY id;
+----
+
+SELECT id FROM m WHERE t || '' = 5 ORDER BY id;
+----
+
+
+## columns of queries in FROM
+# A column of a query in FROM has the affinity of its expression; of several queries
+# that of the first that has one, none where another gives a value of another kind.
+SELECT v FROM (SELECT i AS v FROM m) WHERE v = '5';
+----
+5
+
+SELECT v FROM (SELECT t AS v FROM m) WHERE v = 5;
+----
+"5"
+
+SELECT v FROM (SELECT i AS v FROM m UNION ALL SELECT 'a') WHERE v = '5';
+----
+
+SELECT v FROM (SELECT i AS v FROM m UNION ALL SELECT 6) WHERE v = '5';
+----
+5
+
+SELECT v FROM (SELECT t AS v FROM m UNION ALL SELECT 6) WHERE v = 5;
+----
+
+SELECT v FROM (SELECT t AS v FROM m UNION ALL SELECT 'z') WHERE v = 5;
+----
+"5"
+
+SELECT v FROM (SELECT 'a' AS v UNION ALL SELECT i FROM m) WHERE v = '5';
+----
+
+SELECT v FROM (SELECT NULL AS v UNION ALL SELECT i FROM m) WHERE v = '5';
+----
+5
+
+SELECT column1 FROM (VALUES (5), ('5'), (5.0)) WHERE column1 = '5';
+----
+"5"
+
+CREATE VIEW mv AS SELECT i, t, x FROM m;
+----
+ok
+
+SELECT i FROM mv WHERE i = '5';
+----
+5
+
+SELECT t FROM mv WHERE t = 5;
+----
+"5"
+
+SELECT t FROM mv WHERE t = i;
+----
+"1"
+"5"
+"10"
+" 12 "
+
+WITH c AS (SELECT t AS v FROM m) SELECT v FROM c WHERE v = 10;
+----
+"10"
+
+WITH c AS MATERIALIZED (SELECT i AS v FROM m) SELECT v FROM c WHERE v = '10';
+----
+10
+
+
+## the order of types
+# NULL, then numbers, texts and BLOBs: in ORDER BY, DISTINCT, GROUP BY, min() and max().
+SELECT x FROM m ORDER BY x, id;
+----
+NULL
+-3
+1
+10.0
+" 12 "
+"5"
+"5.0"
+"7abc"
+"abc"
+x'00'
+
+SELECT x FROM m ORDER BY x DESC, id;
+----
+x'00'
+"abc"
+"7abc"
+"5.0"
+"5"
+" 12 "
+10.0
+1
+-3
+NULL
+
+SELECT t FROM m ORDER BY t, id;
+----
+NULL
+""
+" 12 "
+"-3"
+"1"
+"10"
+"5"
+"5.0"
+"7abc"
+"abc"
+
+SELECT t FROM m ORDER BY t DESC, id;
+----
+"abc"
+"7abc"
+"5.0"
+"5"
+"10"
+"1"
+"-3"
+" 12 "
+""
+NULL
+
+SELECT b FROM m ORDER BY b, id;
+----
+NULL
+x''
+x'00'
+x'2d33'
+x'2d35'
+x'31'
+x'3132'
+x'35'
+x'37616263'
+x'616263'
+
+SELECT b FROM m ORDER BY b DESC, id;
+----
+x'616263'
+x'37616263'
+x'35'
+x'3132'
+x'31'
+x'2d35'
+x'2d33'
+x'00'
+x''
+NULL
+
+SELECT i FROM m ORDER BY i, id;
+----
+NULL
+-9223372036854775808
+-3
+0
+1
+5
+7
+10
+12
+9223372036854775807
+
+SELECT i FROM m ORDER BY i DESC, id;
+----
+9223372036854775807
+12
+10
+7
+5
+1
+0
+-3
+-9223372036854775808
+NULL
+
+SELECT DISTINCT x FROM m ORDER BY 1;
+----
+NULL
+-3
+1
+10.0
+" 12 "
+"5"
+"5.0"
+"7abc"
+"abc"
+x'00'
+
+SELECT x, count(*) FROM m GROUP BY x ORDER BY 1;
+----
+NULL 1
+-3 1
+1 1
+10.0 1
+" 12 " 1
+"5" 1
+"5.0" 1
+"7abc" 1
+"abc" 1
+x'00' 1
+
+SELECT min(x), max(x), min(t), max(t), min(b), max(b), min(d), max(d) FROM m;
+----
+-3 x'00' "" "abc" x'' x'616263' -1 "x"
+
+SELECT min(x), max(x) FROM m WHERE typeof(x) <> 'blob';
+----
+-3 "abc"
+
+SELECT x FROM m UNION SELECT t FROM m ORDER BY 1;
+----
+NULL
+-3
+1
+10.0
+""
+" 12 "
+"-3"
+"1"
+"10"
+"5"
+"5.0"
+"7abc"
+"abc"
+x'00'
+
+SELECT i FROM m INTERSECT SELECT t FROM m ORDER BY 1;
+----
+NULL
+
+SELECT i FROM m EXCEPT SELECT x FROM m ORDER BY 1;
+----
+-9223372036854775808
+0
+5
+7
+12
+9223372036854775807
+
+SELECT count(DISTINCT x), count(DISTINCT t), count(DISTINCT i) FROM m;
+----
+9 9 9
+
+SELECT 1 UNION SELECT '1' UNION SELECT 1.0 ORDER BY 1;
+----
+1.0
+"1"
+
+SELECT 1.0 UNION SELECT 1 ORDER BY 1;
+----
+1
+
+SELECT * FROM (VALUES (1), (1.0)) UNION SELECT 2 ORDER BY 1;
+----
+1
+2
+
+SELECT * FROM (VALUES (1.0), (1)) UNION SELECT 2;
+----
+1
+2
+
+SELECT * FROM (VALUES (1), (1.0)) INTERSECT SELECT 1;
+----
+1.0
+
+SELECT * FROM (VALUES (1.0), (1)) EXCEPT SELECT 2 ORDER BY 1;
+----
+1.0
+
+SELECT column1, count(*) FROM (VALUES (1.0), (1), ('1')) GROUP BY 1 ORDER BY 2;
+----
+"1" 1
+1.0 2
+
+SELECT DISTINCT column1 FROM (VALUES (1.0), (1), ('1'));
+----
+1.0
+"1"
+
+SELECT max(1, '1'), max('1', 1), min(1, 1.0), min(1.0, 1), max(1, 1.0), max(1.0, 1), min('a', x'00', 3), max('a', x'00', 3);
+----
+"1" "1" 1.0 1 1 1.0 3 x'00'
+
+SELECT max('a' COLLATE NOCASE, 'B'), max('a', 'B' COLLATE NOCASE), min('b', 'A' COLLATE NOCASE), max(tn, 'b') FROM m WHERE id = 1;
+----
+"B" "B" "A" "b"
+
+
+## arithmetic
+# A text or a BLOB is the number it begins with (0 without one); a division by zero is
+# NULL; an integer that overflows goes on as a REAL.
+SELECT id, t + 1, t - 0.5, t * 2, t / 2, t % 3, -t, t || 'z', t || t FROM m ORDER BY id;
+----
+1 2 0.5 2 0 1 -1 "1z" "11"
+2 6 4.5 10 2 2 -5 "5z" "55"
+3 1 -0.5 0 0 0 0 "abcz" "abcabc"
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 11 9.5 20 5 1 -10 "10z" "1010"
+6 1 -0.5 0 0 0 0 "z" ""
+7 13 11.5 24 6 0 -12 " 12 z" " 12  12 "
+8 6.0 4.5 10.0 2.5 2.0 -5.0 "5.0z" "5.05.0"
+9 -2 -3.5 -6 -1 0 3 "-3z" "-3-3"
+10 8 6.5 14 3 1 -7 "7abcz" "7abc7abc"
+
+SELECT id, t & 6, t | 1, t << 1, t >> 1, ~t, t / 0, t % 0, 1 / t FROM m ORDER BY id;
+----
+1 0 1 2 0 -2 NULL NULL 1
+2 4 5 10 2 -6 NULL NULL 0
+3 0 1 0 0 -1 NULL NULL NULL
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 2 11 20 5 -11 NULL NULL 0
+6 0 1 0 0 -1 NULL NULL NULL
+7 4 13 24 6 -13 NULL NULL 0
+8 4 5 10 2 -6 NULL NULL 0.2
+9 4 -3 -6 -2 2 NULL NULL 0
+10 6 7 14 3 -8 NULL NULL 0
+
+SELECT id, x + 1, x - 0.5, x * 2, x / 2, x % 3, -x, x || 'z', x || x FROM m ORDER BY id;
+----
+1 2 0.5 2 0 1 -1 "1z" "11"
+2 6 4.5 10 2 2 -5 "5z" "55"
+3 1 -0.5 0 0 0 0 "abcz" "abcabc"
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 11.0 9.5 20.0 5.0 1.0 -10.0 "10.0z" "10.010.0"
+6 1 -0.5 0 0 0 0 "\u0000z" "\u0000\u0000"
+7 13 11.5 24 6 0 -12 " 12 z" " 12  12 "
+8 6.0 4.5 10.0 2.5 2.0 -5.0 "5.0z" "5.05.0"
+9 -2 -3.5 -6 -1 0 3 "-3z" "-3-3"
+10 8 6.5 14 3 1 -7 "7abcz" "7abc7abc"
+
+SELECT id, x & 6, x | 1, x << 1, x >> 1, ~x, x / 0, x % 0, 1 / x FROM m ORDER BY id;
+----
+1 0 1 2 0 -2 NULL NULL 1
+2 4 5 10 2 -6 NULL NULL 0
+3 0 1 0 0 -1 NULL NULL NULL
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 2 11 20 5 -11 NULL NULL 0.1
+6 0 1 0 0 -1 NULL NULL NULL
+7 4 13 24 6 -13 NULL NULL 0
+8 4 5 10 2 -6 NULL NULL 0.2
+9 4 -3 -6 -2 2 NULL NULL 0
+10 6 7 14 3 -8 NULL NULL 0
+
+SELECT id, b + 1, b - 0.5, b * 2, b / 2, b % 3, -b, b || 'z', b || b FROM m ORDER BY id;
+----
+1 2 0.5 2 0 1 -1 "1z" "11"
+2 6 4.5 10 2 2 -5 "5z" "55"
+3 1 -0.5 0 0 0 0 "abcz" "abcabc"
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 1 -0.5 0 0 0 0 "z" ""
+6 1 -0.5 0 0 0 0 "\u0000z" "\u0000\u0000"
+7 13 11.5 24 6 0 -12 "12z" "1212"
+8 -4 -5.5 -10 -2 -2 5 "-5z" "-5-5"
+9 -2 -3.5 -6 -1 0 3 "-3z" "-3-3"
+10 8 6.5 14 3 1 -7 "7abcz" "7abc7abc"
+
+SELECT id, b & 6, b | 1, b << 1, b >> 1, ~b, b / 0, b % 0, 1 / b FROM m ORDER BY id;
+----
+1 0 1 2 0 -2 NULL NULL 1
+2 4 5 10 2 -6 NULL NULL 0
+3 0 1 0 0 -1 NULL NULL NULL
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 1 0 0 -1 NULL NULL NULL
+6 0 1 0 0 -1 NULL NULL NULL
+7 4 13 24 6 -13 NULL NULL 0
+8 2 -5 -10 -3 4 NULL NULL 0
+9 4 -3 -6 -2 2 NULL NULL 0
+10 6 7 14 3 -8 NULL NULL 0
+
+SELECT id, d + 1, d - 0.5, d * 2, d / 2, d % 3, -d, d || 'z', d || d FROM m ORDER BY id;
+----
+1 2025 2023.5 4048 1012 2 -2024 "2024-01-01z" "2024-01-012024-01-01"
+2 6 4.5 10 2 2 -5 "5z" "55"
+3 2025 2023.5 4048 1012 2 -2024 "2024-05-05z" "2024-05-052024-05-05"
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 11 9.5 20 5 1 -10 "10z" "1010"
+6 1 -0.5 0 0 0 0 "z" ""
+7 13 11.5 24 6 0 -12 "12:00z" "12:0012:00"
+8 0 -1.5 -2 0 -1 1 "-1z" "-1-1"
+9 1 -0.5 0 0 0 0 "xz" "xx"
+10 8.5 7.0 15.0 3.75 1.0 -7.5 "7.5z" "7.57.5"
+
+SELECT id, d & 6, d | 1, d << 1, d >> 1, ~d, d / 0, d % 0, 1 / d FROM m ORDER BY id;
+----
+1 0 2025 4048 1012 -2025 NULL NULL 0
+2 4 5 10 2 -6 NULL NULL 0
+3 0 2025 4048 1012 -2025 NULL NULL 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 2 11 20 5 -11 NULL NULL 0
+6 0 1 0 0 -1 NULL NULL NULL
+7 4 13 24 6 -13 NULL NULL 0
+8 6 -1 -2 -1 0 NULL NULL -1
+9 0 1 0 0 -1 NULL NULL NULL
+10 6 7 14 3 -8 NULL NULL 0.13333333333333333
+
+SELECT id, i + 1, i - 0.5, i * 2, i / 2, i % 3, -i, i || 'z', i || i FROM m ORDER BY id;
+----
+1 2 0.5 2 0 1 -1 "1z" "11"
+2 6 4.5 10 2 2 -5 "5z" "55"
+3 -2 -3.5 -6 -1 0 3 "-3z" "-3-3"
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 11 9.5 20 5 1 -10 "10z" "1010"
+6 1 -0.5 0 0 0 0 "0z" "00"
+7 13 11.5 24 6 0 -12 "12z" "1212"
+8 9.223372036854776e+18 9.223372036854776e+18 1.8446744073709552e+19 4611686018427387903 1 -9223372036854775807 "9223372036854775807z" "92233720368547758079223372036854775807"
+9 -9223372036854775807 -9.223372036854776e+18 -1.8446744073709552e+19 -4611686018427387904 -2 9.223372036854776e+18 "-9223372036854775808z" "-9223372036854775808-9223372036854775808"
+10 8 6.5 14 3 1 -7 "7z" "77"
+
+SELECT id, i & 6, i | 1, i << 1, i >> 1, ~i, i / 0, i % 0, 1 / i FROM m ORDER BY id;
+----
+1 0 1 2 0 -2 NULL NULL 1
+2 4 5 10 2 -6 NULL NULL 0
+3 4 -3 -6 -2 2 NULL NULL 0
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 2 11 20 5 -11 NULL NULL 0
+6 0 1 0 0 -1 NULL NULL NULL
+7 4 13 24 6 -13 NULL NULL 0
+8 6 9223372036854775807 -2 4611686018427387903 -9223372036854775808 NULL NULL 0
+9 0 -9223372036854775807 0 -4611686018427387904 9223372036854775807 NULL NULL 0
+10 6 7 14 3 -8 NULL NULL 0
+
+SELECT id, r + 1, r - 0.5, r * 2, r / 2, r % 3, -r, r || 'z', r || r FROM m ORDER BY id;
+----
+1 2.0 0.5 2.0 0.5 1.0 -1.0 "1.0z" "1.01.0"
+2 6.5 5.0 11.0 2.75 2.0 -5.5 "5.5z" "5.55.5"
+3 -2.0 -3.5 -6.0 -1.5 0.0 3.0 "-3.0z" "-3.0-3.0"
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 1.5 0.0 1.0 0.25 0.0 -0.5 "0.5z" "0.50.5"
+6 1.0 -0.5 0.0 0.0 0.0 0.0 "0.0z" "0.00.0"
+7 13.0 11.5 24.0 6.0 0.0 -12.0 "12.0z" "12.012.0"
+8 1e+300 1e+300 2e+300 5e+299 1.0 -1e+300 "1.0e+300z" "1.0e+3001.0e+300"
+9 0.5 -1.0 -1.0 -0.25 0.0 0.5 "-0.5z" "-0.5-0.5"
+10 8.0 6.5 14.0 3.5 1.0 -7.0 "7.0z" "7.07.0"
+
+SELECT id, r & 6, r | 1, r << 1, r >> 1, ~r, r / 0, r % 0, 1 / r FROM m ORDER BY id;
+----
+1 0 1 2 0 -2 NULL NULL 1.0
+2 4 5 10 2 -6 NULL NULL 0.18181818181818182
+3 4 -3 -6 -2 2 NULL NULL -0.3333333333333333
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+5 0 1 0 0 -1 NULL NULL 2.0
+6 0 1 0 0 -1 NULL NULL NULL
+7 4 13 24 6 -13 NULL NULL 0.08333333333333333
+8 6 9223372036854775807 -2 4611686018427387903 -9223372036854775808 NULL NULL 1e-300
+9 0 1 0 0 -1 NULL NULL -2.0
+10 6 7 14 3 -8 NULL NULL 0.14285714285714285
+
+SELECT '12abc' + 0, '12abc' * 1, '12abc' - 0.0, '12abc' / 1, '12abc' % 7, -'12abc', '12abc' & 255, ~'12abc', typeof('12abc' + 0);
+----
+12 12 12.0 12 5 -12 12 -13 "integer"
+
+SELECT ' 12 ' + 0, ' 12 ' * 1, ' 12 ' - 0.0, ' 12 ' / 1, ' 12 ' % 7, -' 12 ', ' 12 ' & 255, ~' 12 ', typeof(' 12 ' + 0);
+----
+12 12 12.0 12 5 -12 12 -13 "integer"
+
+SELECT '1.5x' + 0, '1.5x' * 1, '1.5x' - 0.0, '1.5x' / 1, '1.5x' % 7, -'1.5x', '1.5x' & 255, ~'1.5x', typeof('1.5x' + 0);
+----
+1.5 1.5 1.5 1.5 1.0 -1.5 1 -2 "real"
+
+SELECT '1e3' + 0, '1e3' * 1, '1e3' - 0.0, '1e3' / 1, '1e3' % 7, -'1e3', '1e3' & 255, ~'1e3', typeof('1e3' + 0);
+----
+1000.0 1000.0 1000.0 1000.0 1.0 -1000.0 1 -2 "real"
+
+SELECT '1e' + 0, '1e' * 1, '1e' - 0.0, '1e' / 1, '1e' % 7, -'1e', '1e' & 255, ~'1e', typeof('1e' + 0);
+----
+1 1 1.0 1 1 -1 1 -2 "integer"
+
+SELECT '1.e' + 0, '1.e' * 1, '1.e' - 0.0, '1.e' / 1, '1.e' % 7, -'1.e', '1.e' & 255, ~'1.e', typeof('1.e' + 0);
+----
+1.0 1.0 1.0 1.0 1.0 -1.0 1 -2 "real"
+
+SELECT '.' + 0, '.' * 1, '.' - 0.0, '.' / 1, '.' % 7, -'.', '.' & 255, ~'.', typeof('.' + 0);
+----
+0 0 0.0 0 0 0 0 -1 "integer"
+
+SELECT '-' + 0, '-' * 1, '-' - 0.0, '-' / 1, '-' % 7, -'-', '-' & 255, ~'-', typeof('-' + 0);
+----
+0 0 -0.0 0 0 0 0 -1 "integer"
+
+SELECT '+5' + 0, '+5' * 1, '+5' - 0.0, '+5' / 1, '+5' % 7, -'+5', '+5' & 255, ~'+5', typeof('+5' + 0);
+----
+5 5 5.0 5 5 -5 5 -6 "integer"
+
+SELECT '0x10' + 0, '0x10' * 1, '0x10' - 0.0, '0x10' / 1, '0x10' % 7, -'0x10', '0x10' & 255, ~'0x10', typeof('0x10' + 0);
+----
+0 0 0.0 0 0 0 0 -1 "integer"
+
+SELECT '' + 0, '' * 1, '' - 0.0, '' / 1, '' % 7, -'', '' & 255, ~'', typeof('' + 0);
+----
+0 0 0.0 0 0 0 0 -1 "integer"
+
+SELECT 'abc' + 0, 'abc' * 1, 'abc' - 0.0, 'abc' / 1, 'abc' % 7, -'abc', 'abc' & 255, ~'abc', typeof('abc' + 0);
+----
+0 0 0.0 0 0 0 0 -1 "integer"
+
+SELECT x'3132' + 0, x'3132' * 1, x'3132' - 0.0, x'3132' / 1, x'3132' % 7, -x'3132', x'3132' & 255, ~x'3132', typeof(x'3132' + 0);
+----
+12 12 12.0 12 5 -12 12 -13 "integer"
+
+SELECT x'2d31' + 0, x'2d31' * 1, x'2d31' - 0.0, x'2d31' / 1, x'2d31' % 7, -x'2d31', x'2d31' & 255, ~x'2d31', typeof(x'2d31' + 0);
+----
+-1 -1 -1.0 -1 -1 1 255 0 "integer"
+
+SELECT '9223372036854775807' + 0, '9223372036854775807' * 1, '9223372036854775807' - 0.0, '9223372036854775807' / 1, '9223372036854775807' % 7, -'9223372036854775807', '9223372036854775807' & 255, ~'9223372036854775807', typeof('9223372036854775807' + 0);
+----
+9223372036854775807 9223372036854775807 9.223372036854776e+18 9223372036854775807 0 -9223372036854775807 255 -9223372036854775808 "integer"
+
+SELECT '9223372036854775808' + 0, '9223372036854775808' * 1, '9223372036854775808' - 0.0, '9223372036854775808' / 1, '9223372036854775808' % 7, -'9223372036854775808', '9223372036854775808' & 255, ~'9223372036854775808', typeof('9223372036854775808' + 0);
+----
+9.223372036854776e+18 9.223372036854776e+18 9.223372036854776e+18 9.223372036854776e+18 0.0 -9.223372036854776e+18 255 -9223372036854775808 "real"
+
+SELECT '-9223372036854775808' + 0, '-9223372036854775808' * 1, '-9223372036854775808' - 0.0, '-9223372036854775808' / 1, '-9223372036854775808' % 7, -'-9223372036854775808', '-9223372036854775808' & 255, ~'-9223372036854775808', typeof('-9223372036854775808' + 0);
+----
+-9223372036854775808 -9223372036854775808 -9.223372036854776e+18 -9223372036854775808 -1 9.223372036854776e+18 0 9223372036854775807 "integer"
+
+SELECT '1e400' + 0, '1e400' * 1, '1e400' - 0.0, '1e400' / 1, '1e400' % 7, -'1e400', '1e400' & 255, ~'1e400', typeof('1e400' + 0);
+----
+inf inf inf inf 1.0 -inf 1 -2 "real"
+
+SELECT ' -2.5e-1 ' + 0, ' -2.5e-1 ' * 1, ' -2.5e-1 ' - 0.0, ' -2.5e-1 ' / 1, ' -2.5e-1 ' % 7, -' -2.5e-1 ', ' -2.5e-1 ' & 255, ~' -2.5e-1 ', typeof(' -2.5e-1 ' + 0);
+----
+-0.25 -0.25 -0.25 -0.25 -2.0 0.25 254 1 "real"
+
+SELECT 9223372036854775807 + 1, 9223372036854775807 - 1, 9223372036854775807 * 1, 9223372036854775807 / 1, 9223372036854775807 % 1, typeof(9223372036854775807 * 1);
+----
+9.223372036854776e+18 9223372036854775806 9223372036854775807 9223372036854775807 0 "integer"
+
+SELECT -9223372036854775808 + -1, -9223372036854775808 - -1, -9223372036854775808 * -1, -9223372036854775808 / -1, -9223372036854775808 % -1, typeof(-9223372036854775808 * -1);
+----
+-9.223372036854776e+18 -9223372036854775807 9.223372036854776e+18 9.223372036854776e+18 0 "real"
+
+SELECT -9223372036854775808 + 1, -9223372036854775808 - 1, -9223372036854775808 * 1, -9223372036854775808 / 1, -9223372036854775808 % 1, typeof(-9223372036854775808 * 1);
+----
+-9223372036854775807 -9.223372036854776e+18 -9223372036854775808 -9223372036854775808 0 "integer"
+
+SELECT 4611686018427387904 + 2, 4611686018427387904 - 2, 4611686018427387904 * 2, 4611686018427387904 / 2, 4611686018427387904 % 2, typeof(4611686018427387904 * 2);
+----
+4611686018427387906 4611686018427387902 9.223372036854776e+18 2305843009213693952 0 "real"
+
+SELECT 3037000500 + 3037000500, 3037000500 - 3037000500, 3037000500 * 3037000500, 3037000500 / 3037000500, 3037000500 % 3037000500, typeof(3037000500 * 3037000500);
+----
+6074001000 0 9.22337203700025e+18 1 0 "real"
+
+SELECT (-9223372036854775807 - 1) / -1, (-9223372036854775807 - 1) % -1, 5 % -1, -5 % 3, 5 % -3, 5.5 % 2, -5.5 % 2, 5.5 % 0.5, 1e300 * 1e300, -1e300 * 1e300, 1e308 + 1e308 - 1e308;
+----
+9.223372036854776e+18 0 0 -2 2 1.0 -1.0 NULL inf -inf inf
+
+SELECT 0.0 / 0, 1 / 0.0, 0 / 0, 1 % 0.0, 2.5 / 0.5, 7 / 2, 7.0 / 2, -7 / 2, -7 % 2;
+----
+NULL NULL NULL NULL 5.0 3 3.5 -3 -1
+
+SELECT -9223372036854775808, typeof(-9223372036854775808), - -9223372036854775808, -(-9223372036854775807 - 1), -(0.0), -(-0.0), 9223372036854775808, -9223372036854775809;
+----
+-9223372036854775808 "integer" 9.223372036854776e+18 9.223372036854776e+18 -0.0 0.0 9.223372036854776e+18 -9.223372036854776e+18
+
+SELECT 1 << 63, 1 << 64, -1 >> 1, -1 >> 64, 1 << -1, 8 >> -2, 5 & -1, 3 | 4, 1.9 | 0, -1.9 | 0, 1e20 | 0, -1e20 | 0;
+----
+-9223372036854775808 0 -1 -1 0 32 5 7 1 -1 9223372036854775807 -9223372036854775808
+
+SELECT 'a' || 1, 1 || 2, 1.5 || 'x', 1e20 || '', x'41' || 'b', 'b' || x'41', x'41' || x'42', typeof(x'41' || x'42'), NULL || 'a', TRUE || 1;
+----
+"a1" "12" "1.5x" "1.0e+20" "Ab" "bA" "AB" "text" NULL "11"
+
+
+## conditions
+# Any value is a condition: a text or a BLOB is true unless the number it begins with is 0.
+SELECT id FROM m WHERE t ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+10
+
+SELECT id FROM m WHERE NOT t ORDER BY id;
+----
+3
+6
+
+SELECT id, t AND 1, t OR 0, NOT t, CASE WHEN t THEN 1 ELSE 0 END, iif(t, 'y', 'n'), t IS TRUE, t IS FALSE FROM m ORDER BY id;
+----
+1 1 1 0 1 "y" 1 0
+2 1 1 0 1 "y" 1 0
+3 0 0 1 0 "n" 0 1
+4 NULL NULL NULL 0 "n" 0 0
+5 1 1 0 1 "y" 1 0
+6 0 0 1 0 "n" 0 1
+7 1 1 0 1 "y" 1 0
+8 1 1 0 1 "y" 1 0
+9 1 1 0 1 "y" 1 0
+10 1 1 0 1 "y" 1 0
+
+SELECT id FROM m WHERE x ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+10
+
+SELECT id FROM m WHERE NOT x ORDER BY id;
+----
+3
+6
+
+SELECT id, x AND 1, x OR 0, NOT x, CASE WHEN x THEN 1 ELSE 0 END, iif(x, 'y', 'n'), x IS TRUE, x IS FALSE FROM m ORDER BY id;
+----
+1 1 1 0 1 "y" 1 0
+2 1 1 0 1 "y" 1 0
+3 0 0 1 0 "n" 0 1
+4 NULL NULL NULL 0 "n" 0 0
+5 1 1 0 1 "y" 1 0
+6 0 0 1 0 "n" 0 1
+7 1 1 0 1 "y" 1 0
+8 1 1 0 1 "y" 1 0
+9 1 1 0 1 "y" 1 0
+10 1 1 0 1 "y" 1 0
+
+SELECT id FROM m WHERE b ORDER BY id;
+----
+1
+2
+7
+8
+9
+10
+
+SELECT id FROM m WHERE NOT b ORDER BY id;
+----
+3
+5
+6
+
+SELECT id, b AND 1, b OR 0, NOT b, CASE WHEN b THEN 1 ELSE 0 END, iif(b, 'y', 'n'), b IS TRUE, b IS FALSE FROM m ORDER BY id;
+----
+1 1 1 0 1 "y" 1 0
+2 1 1 0 1 "y" 1 0
+3 0 0 1 0 "n" 0 1
+4 NULL NULL NULL 0 "n" 0 0
+5 0 0 1 0 "n" 0 1
+6 0 0 1 0 "n" 0 1
+7 1 1 0 1 "y" 1 0
+8 1 1 0 1 "y" 1 0
+9 1 1 0 1 "y" 1 0
+10 1 1 0 1 "y" 1 0
+
+SELECT id FROM m WHERE d ORDER BY id;
+----
+1
+2
+3
+5
+7
+8
+10
+
+SELECT id FROM m WHERE NOT d ORDER BY id;
+----
+6
+9
+
+SELECT id, d AND 1, d OR 0, NOT d, CASE WHEN d THEN 1 ELSE 0 END, iif(d, 'y', 'n'), d IS TRUE, d IS FALSE FROM m ORDER BY id;
+----
+1 1 1 0 1 "y" 1 0
+2 1 1 0 1 "y" 1 0
+3 1 1 0 1 "y" 1 0
+4 NULL NULL NULL 0 "n" 0 0
+5 1 1 0 1 "y" 1 0
+6 0 0 1 0 "n" 0 1
+7 1 1 0 1 "y" 1 0
+8 1 1 0 1 "y" 1 0
+9 0 0 1 0 "n" 0 1
+10 1 1 0 1 "y" 1 0
+
+SELECT id FROM m WHERE tn ORDER BY id;
+----
+7
+8
+9
+10
+
+SELECT id FROM m WHERE NOT tn ORDER BY id;
+----
+1
+2
+3
+5
+6
+
+SELECT id, tn AND 1, tn OR 0, NOT tn, CASE WHEN tn THEN 1 ELSE 0 END, iif(tn, 'y', 'n'), tn IS TRUE, tn IS FALSE FROM m ORDER BY id;
+----
+1 0 0 1 0 "n" 0 1
+2 0 0 1 0 "n" 0 1
+3 0 0 1 0 "n" 0 1
+4 NULL NULL NULL 0 "n" 0 0
+5 0 0 1 0 "n" 0 1
+6 0 0 1 0 "n" 0 1
+7 1 1 0 1 "y" 1 0
+8 1 1 0 1 "y" 1 0
+9 1 1 0 1 "y" 1 0
+10 1 1 0 1 "y" 1 0
+
+SELECT id FROM m WHERE r ORDER BY id;
+----
+1
+2
+3
+5
+7
+8
+9
+10
+
+SELECT id FROM m WHERE NOT r ORDER BY id;
+----
+6
+
+SELECT id, r AND 1, r OR 0, NOT r, CASE WHEN r THEN 1 ELSE 0 END, iif(r, 'y', 'n'), r IS TRUE, r IS FALSE FROM m ORDER BY id;
+----
+1 1 1 0 1 "y" 1 0
+2 1 1 0 1 "y" 1 0
+3 1 1 0 1 "y" 1 0
+4 NULL NULL NULL 0 "n" 0 0
+5 1 1 0 1 "y" 1 0
+6 0 0 1 0 "n" 0 1
+7 1 1 0 1 "y" 1 0
+8 1 1 0 1 "y" 1 0
+9 1 1 0 1 "y" 1 0
+10 1 1 0 1 "y" 1 0
+
+SELECT CASE WHEN '1abc' THEN 1 ELSE 0 END, '1abc' AND 1, '1abc' OR 0, NOT '1abc', iif('1abc', 1, 0);
+----
+1 1 1 0 1
+
+SELECT CASE WHEN '0.5' THEN 1 ELSE 0 END, '0.5' AND 1, '0.5' OR 0, NOT '0.5', iif('0.5', 1, 0);
+----
+1 1 1 0 1
+
+SELECT CASE WHEN '0.0' THEN 1 ELSE 0 END, '0.0' AND 1, '0.0' OR 0, NOT '0.0', iif('0.0', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN '-0' THEN 1 ELSE 0 END, '-0' AND 1, '-0' OR 0, NOT '-0', iif('-0', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN ' 1' THEN 1 ELSE 0 END, ' 1' AND 1, ' 1' OR 0, NOT ' 1', iif(' 1', 1, 0);
+----
+1 1 1 0 1
+
+SELECT CASE WHEN '0x1' THEN 1 ELSE 0 END, '0x1' AND 1, '0x1' OR 0, NOT '0x1', iif('0x1', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN 'e1' THEN 1 ELSE 0 END, 'e1' AND 1, 'e1' OR 0, NOT 'e1', iif('e1', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN '.5' THEN 1 ELSE 0 END, '.5' AND 1, '.5' OR 0, NOT '.5', iif('.5', 1, 0);
+----
+1 1 1 0 1
+
+SELECT CASE WHEN x'31' THEN 1 ELSE 0 END, x'31' AND 1, x'31' OR 0, NOT x'31', iif(x'31', 1, 0);
+----
+1 1 1 0 1
+
+SELECT CASE WHEN x'00' THEN 1 ELSE 0 END, x'00' AND 1, x'00' OR 0, NOT x'00', iif(x'00', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN x'' THEN 1 ELSE 0 END, x'' AND 1, x'' OR 0, NOT x'', iif(x'', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN '1e-400' THEN 1 ELSE 0 END, '1e-400' AND 1, '1e-400' OR 0, NOT '1e-400', iif('1e-400', 1, 0);
+----
+0 0 0 1 0
+
+SELECT CASE WHEN 'abc' THEN 1 ELSE 0 END, 'abc' AND 1, 'abc' OR 0, NOT 'abc', iif('abc', 1, 0);
+----
+0 0 0 1 0
+
+SELECT count(*) FILTER (WHERE t), sum(i) FILTER (WHERE x AND id < 8), count(*) FILTER (WHERE b) FROM m;
+----
+7 28 6
+
+SELECT t, count(*) FROM m GROUP BY t HAVING t ORDER BY 1;
+----
+" 12 " 1
+"-3" 1
+"1" 1
+"10" 1
+"5" 1
+"5.0" 1
+"7abc" 1
+
+CREATE TABLE chk (a TEXT CHECK (a));
+----
+ok
+
+INSERT INTO chk VALUES ('1');
+----
+changes 1
+
+INSERT INTO chk VALUES ('2x');
+----
+changes 1
+
+INSERT INTO chk VALUES ('abc');
+----
+error: CHECK constraint failed: a
+
+INSERT INTO chk VALUES ('0.0');
+----
+error: CHECK constraint failed: a
+
+INSERT INTO chk VALUES (NULL);
+----
+changes 1
+
+SELECT a FROM chk ORDER BY 1;
+----
+NULL
+"1"
+"2x"
+
+CREATE INDEX m_part ON m (id) WHERE t;
+----
+ok
+
+SELECT id FROM m WHERE t AND id > 0 ORDER BY id;
+----
+1
+2
+5
+7
+8
+9
+10
+
+
+## CAST
+# As SQLite casts: the integer a text begins with, a REAL cut and held to the integers,
+# NUMERIC an integer where the text is one (a REAL stays a REAL), a BLOB's bytes as text.
+SELECT id, CAST(i AS INTEGER), typeof(CAST(i AS INTEGER)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 -3 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 9223372036854775807 "integer"
+9 -9223372036854775808 "integer"
+10 7 "integer"
+
+SELECT id, CAST(r AS INTEGER), typeof(CAST(r AS INTEGER)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 -3 "integer"
+4 NULL "null"
+5 0 "integer"
+6 0 "integer"
+7 12 "integer"
+8 9223372036854775807 "integer"
+9 0 "integer"
+10 7 "integer"
+
+SELECT id, CAST(n AS INTEGER), typeof(CAST(n AS INTEGER)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 -3 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 15000000000 "integer"
+9 -2 "integer"
+10 7 "integer"
+
+SELECT id, CAST(t AS INTEGER), typeof(CAST(t AS INTEGER)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 0 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 5 "integer"
+9 -3 "integer"
+10 7 "integer"
+
+SELECT id, CAST(b AS INTEGER), typeof(CAST(b AS INTEGER)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 0 "integer"
+4 NULL "null"
+5 0 "integer"
+6 0 "integer"
+7 12 "integer"
+8 -5 "integer"
+9 -3 "integer"
+10 7 "integer"
+
+SELECT id, CAST(x AS INTEGER), typeof(CAST(x AS INTEGER)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 0 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 5 "integer"
+9 -3 "integer"
+10 7 "integer"
+
+SELECT id, CAST(i AS REAL), typeof(CAST(i AS REAL)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.0 "real"
+3 -3.0 "real"
+4 NULL "null"
+5 10.0 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 9.223372036854776e+18 "real"
+9 -9.223372036854776e+18 "real"
+10 7.0 "real"
+
+SELECT id, CAST(r AS REAL), typeof(CAST(r AS REAL)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.5 "real"
+3 -3.0 "real"
+4 NULL "null"
+5 0.5 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 1e+300 "real"
+9 -0.5 "real"
+10 7.0 "real"
+
+SELECT id, CAST(n AS REAL), typeof(CAST(n AS REAL)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.5 "real"
+3 -3.0 "real"
+4 NULL "null"
+5 10.0 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 15000000000.0 "real"
+9 -2.5 "real"
+10 7.0 "real"
+
+SELECT id, CAST(t AS REAL), typeof(CAST(t AS REAL)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.0 "real"
+3 0.0 "real"
+4 NULL "null"
+5 10.0 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 5.0 "real"
+9 -3.0 "real"
+10 7.0 "real"
+
+SELECT id, CAST(b AS REAL), typeof(CAST(b AS REAL)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.0 "real"
+3 0.0 "real"
+4 NULL "null"
+5 0.0 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 -5.0 "real"
+9 -3.0 "real"
+10 7.0 "real"
+
+SELECT id, CAST(x AS REAL), typeof(CAST(x AS REAL)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.0 "real"
+3 0.0 "real"
+4 NULL "null"
+5 10.0 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 5.0 "real"
+9 -3.0 "real"
+10 7.0 "real"
+
+SELECT id, CAST(i AS NUMERIC), typeof(CAST(i AS NUMERIC)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 -3 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 9223372036854775807 "integer"
+9 -9223372036854775808 "integer"
+10 7 "integer"
+
+SELECT id, CAST(r AS NUMERIC), typeof(CAST(r AS NUMERIC)) FROM m ORDER BY id;
+----
+1 1.0 "real"
+2 5.5 "real"
+3 -3.0 "real"
+4 NULL "null"
+5 0.5 "real"
+6 0.0 "real"
+7 12.0 "real"
+8 1e+300 "real"
+9 -0.5 "real"
+10 7.0 "real"
+
+SELECT id, CAST(n AS NUMERIC), typeof(CAST(n AS NUMERIC)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5.5 "real"
+3 -3 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 15000000000 "integer"
+9 -2.5 "real"
+10 7 "integer"
+
+SELECT id, CAST(t AS NUMERIC), typeof(CAST(t AS NUMERIC)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 0 "integer"
+4 NULL "null"
+5 10 "integer"
+6 0 "integer"
+7 12 "integer"
+8 5 "integer"
+9 -3 "integer"
+10 7 "integer"
+
+SELECT id, CAST(b AS NUMERIC), typeof(CAST(b AS NUMERIC)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 0 "integer"
+4 NULL "null"
+5 0 "integer"
+6 0 "integer"
+7 12 "integer"
+8 -5 "integer"
+9 -3 "integer"
+10 7 "integer"
+
+SELECT id, CAST(x AS NUMERIC), typeof(CAST(x AS NUMERIC)) FROM m ORDER BY id;
+----
+1 1 "integer"
+2 5 "integer"
+3 0 "integer"
+4 NULL "null"
+5 10.0 "real"
+6 0 "integer"
+7 12 "integer"
+8 5 "integer"
+9 -3 "integer"
+10 7 "integer"
+
+SELECT id, CAST(i AS TEXT), typeof(CAST(i AS TEXT)) FROM m ORDER BY id;
+----
+1 "1" "text"
+2 "5" "text"
+3 "-3" "text"
+4 NULL "null"
+5 "10" "text"
+6 "0" "text"
+7 "12" "text"
+8 "9223372036854775807" "text"
+9 "-9223372036854775808" "text"
+10 "7" "text"
+
+SELECT id, CAST(r AS TEXT), typeof(CAST(r AS TEXT)) FROM m ORDER BY id;
+----
+1 "1.0" "text"
+2 "5.5" "text"
+3 "-3.0" "text"
+4 NULL "null"
+5 "0.5" "text"
+6 "0.0" "text"
+7 "12.0" "text"
+8 "1.0e+300" "text"
+9 "-0.5" "text"
+10 "7.0" "text"
+
+SELECT id, CAST(n AS TEXT), typeof(CAST(n AS TEXT)) FROM m ORDER BY id;
+----
+1 "1" "text"
+2 "5.5" "text"
+3 "-3" "text"
+4 NULL "null"
+5 "10" "text"
+6 "0" "text"
+7 "12" "text"
+8 "15000000000" "text"
+9 "-2.5" "text"
+10 "7" "text"
+
+SELECT id, CAST(t AS TEXT), typeof(CAST(t AS TEXT)) FROM m ORDER BY id;
+----
+1 "1" "text"
+2 "5" "text"
+3 "abc" "text"
+4 NULL "null"
+5 "10" "text"
+6 "" "text"
+7 " 12 " "text"
+8 "5.0" "text"
+9 "-3" "text"
+10 "7abc" "text"
+
+SELECT id, CAST(b AS TEXT), typeof(CAST(b AS TEXT)) FROM m ORDER BY id;
+----
+1 "1" "text"
+2 "5" "text"
+3 "abc" "text"
+4 NULL "null"
+5 "" "text"
+6 "\u0000" "text"
+7 "12" "text"
+8 "-5" "text"
+9 "-3" "text"
+10 "7abc" "text"
+
+SELECT id, CAST(x AS TEXT), typeof(CAST(x AS TEXT)) FROM m ORDER BY id;
+----
+1 "1" "text"
+2 "5" "text"
+3 "abc" "text"
+4 NULL "null"
+5 "10.0" "text"
+6 "\u0000" "text"
+7 " 12 " "text"
+8 "5.0" "text"
+9 "-3" "text"
+10 "7abc" "text"
+
+SELECT id, CAST(i AS BLOB), typeof(CAST(i AS BLOB)) FROM m ORDER BY id;
+----
+1 x'31' "blob"
+2 x'35' "blob"
+3 x'2d33' "blob"
+4 NULL "null"
+5 x'3130' "blob"
+6 x'30' "blob"
+7 x'3132' "blob"
+8 x'39323233333732303336383534373735383037' "blob"
+9 x'2d39323233333732303336383534373735383038' "blob"
+10 x'37' "blob"
+
+SELECT id, CAST(r AS BLOB), typeof(CAST(r AS BLOB)) FROM m ORDER BY id;
+----
+1 x'312e30' "blob"
+2 x'352e35' "blob"
+3 x'2d332e30' "blob"
+4 NULL "null"
+5 x'302e35' "blob"
+6 x'302e30' "blob"
+7 x'31322e30' "blob"
+8 x'312e30652b333030' "blob"
+9 x'2d302e35' "blob"
+10 x'372e30' "blob"
+
+SELECT id, CAST(n AS BLOB), typeof(CAST(n AS BLOB)) FROM m ORDER BY id;
+----
+1 x'31' "blob"
+2 x'352e35' "blob"
+3 x'2d33' "blob"
+4 NULL "null"
+5 x'3130' "blob"
+6 x'30' "blob"
+7 x'3132' "blob"
+8 x'3135303030303030303030' "blob"
+9 x'2d322e35' "blob"
+10 x'37' "blob"
+
+SELECT id, CAST(t AS BLOB), typeof(CAST(t AS BLOB)) FROM m ORDER BY id;
+----
+1 x'31' "blob"
+2 x'35' "blob"
+3 x'616263' "blob"
+4 NULL "null"
+5 x'3130' "blob"
+6 x'' "blob"
+7 x'20313220' "blob"
+8 x'352e30' "blob"
+9 x'2d33' "blob"
+10 x'37616263' "blob"
+
+SELECT id, CAST(b AS BLOB), typeof(CAST(b AS BLOB)) FROM m ORDER BY id;
+----
+1 x'31' "blob"
+2 x'35' "blob"
+3 x'616263' "blob"
+4 NULL "null"
+5 x'' "blob"
+6 x'00' "blob"
+7 x'3132' "blob"
+8 x'2d35' "blob"
+9 x'2d33' "blob"
+10 x'37616263' "blob"
+
+SELECT id, CAST(x AS BLOB), typeof(CAST(x AS BLOB)) FROM m ORDER BY id;
+----
+1 x'31' "blob"
+2 x'35' "blob"
+3 x'616263' "blob"
+4 NULL "null"
+5 x'31302e30' "blob"
+6 x'00' "blob"
+7 x'20313220' "blob"
+8 x'352e30' "blob"
+9 x'2d33' "blob"
+10 x'37616263' "blob"
+
+SELECT CAST('12abc' AS INTEGER), CAST('12abc' AS REAL), CAST('12abc' AS NUMERIC), typeof(CAST('12abc' AS NUMERIC)), CAST('12abc' AS TEXT), CAST('12abc' AS BLOB);
+----
+12 12.0 12 "integer" "12abc" x'3132616263'
+
+SELECT CAST(' 12 ' AS INTEGER), CAST(' 12 ' AS REAL), CAST(' 12 ' AS NUMERIC), typeof(CAST(' 12 ' AS NUMERIC)), CAST(' 12 ' AS TEXT), CAST(' 12 ' AS BLOB);
+----
+12 12.0 12 "integer" " 12 " x'20313220'
+
+SELECT CAST('1.5x' AS INTEGER), CAST('1.5x' AS REAL), CAST('1.5x' AS NUMERIC), typeof(CAST('1.5x' AS NUMERIC)), CAST('1.5x' AS TEXT), CAST('1.5x' AS BLOB);
+----
+1 1.5 1.5 "real" "1.5x" x'312e3578'
+
+SELECT CAST('1e3' AS INTEGER), CAST('1e3' AS REAL), CAST('1e3' AS NUMERIC), typeof(CAST('1e3' AS NUMERIC)), CAST('1e3' AS TEXT), CAST('1e3' AS BLOB);
+----
+1 1000.0 1000 "integer" "1e3" x'316533'
+
+SELECT CAST('1e' AS INTEGER), CAST('1e' AS REAL), CAST('1e' AS NUMERIC), typeof(CAST('1e' AS NUMERIC)), CAST('1e' AS TEXT), CAST('1e' AS BLOB);
+----
+1 1.0 1 "integer" "1e" x'3165'
+
+SELECT CAST('-' AS INTEGER), CAST('-' AS REAL), CAST('-' AS NUMERIC), typeof(CAST('-' AS NUMERIC)), CAST('-' AS TEXT), CAST('-' AS BLOB);
+----
+0 -0.0 0 "integer" "-" x'2d'
+
+SELECT CAST('0x10' AS INTEGER), CAST('0x10' AS REAL), CAST('0x10' AS NUMERIC), typeof(CAST('0x10' AS NUMERIC)), CAST('0x10' AS TEXT), CAST('0x10' AS BLOB);
+----
+0 0.0 0 "integer" "0x10" x'30783130'
+
+SELECT CAST('' AS INTEGER), CAST('' AS REAL), CAST('' AS NUMERIC), typeof(CAST('' AS NUMERIC)), CAST('' AS TEXT), CAST('' AS BLOB);
+----
+0 0.0 0 "integer" "" x''
+
+SELECT CAST('abc' AS INTEGER), CAST('abc' AS REAL), CAST('abc' AS NUMERIC), typeof(CAST('abc' AS NUMERIC)), CAST('abc' AS TEXT), CAST('abc' AS BLOB);
+----
+0 0.0 0 "integer" "abc" x'616263'
+
+SELECT CAST(x'3132' AS INTEGER), CAST(x'3132' AS REAL), CAST(x'3132' AS NUMERIC), typeof(CAST(x'3132' AS NUMERIC)), CAST(x'3132' AS TEXT), CAST(x'3132' AS BLOB);
+----
+12 12.0 12 "integer" "12" x'3132'
+
+SELECT CAST('9223372036854775808' AS INTEGER), CAST('9223372036854775808' AS REAL), CAST('9223372036854775808' AS NUMERIC), typeof(CAST('9223372036854775808' AS NUMERIC)), CAST('9223372036854775808' AS TEXT), CAST('9223372036854775808' AS BLOB);
+----
+9223372036854775807 9.223372036854776e+18 9.223372036854776e+18 "real" "9223372036854775808" x'39323233333732303336383534373735383038'
+
+SELECT CAST('-9223372036854775809' AS INTEGER), CAST('-9223372036854775809' AS REAL), CAST('-9223372036854775809' AS NUMERIC), typeof(CAST('-9223372036854775809' AS NUMERIC)), CAST('-9223372036854775809' AS TEXT), CAST('-9223372036854775809' AS BLOB);
+----
+-9223372036854775808 -9.223372036854776e+18 -9.223372036854776e+18 "real" "-9223372036854775809" x'2d39323233333732303336383534373735383039'
+
+SELECT CAST('99999999999999999999' AS INTEGER), CAST('99999999999999999999' AS REAL), CAST('99999999999999999999' AS NUMERIC), typeof(CAST('99999999999999999999' AS NUMERIC)), CAST('99999999999999999999' AS TEXT), CAST('99999999999999999999' AS BLOB);
+----
+9223372036854775807 1e+20 1e+20 "real" "99999999999999999999" x'3939393939393939393939393939393939393939'
+
+SELECT CAST('1e400' AS INTEGER), CAST('1e400' AS REAL), CAST('1e400' AS NUMERIC), typeof(CAST('1e400' AS NUMERIC)), CAST('1e400' AS TEXT), CAST('1e400' AS BLOB);
+----
+1 inf inf "real" "1e400" x'3165343030'
+
+SELECT CAST('-1e400' AS INTEGER), CAST('-1e400' AS REAL), CAST('-1e400' AS NUMERIC), typeof(CAST('-1e400' AS NUMERIC)), CAST('-1e400' AS TEXT), CAST('-1e400' AS BLOB);
+----
+-1 -inf -inf "real" "-1e400" x'2d3165343030'
+
+SELECT CAST(1e20 AS INTEGER), CAST(1e20 AS REAL), CAST(1e20 AS NUMERIC), typeof(CAST(1e20 AS NUMERIC)), CAST(1e20 AS TEXT), CAST(1e20 AS BLOB);
+----
+9223372036854775807 1e+20 1e+20 "real" "1.0e+20" x'312e30652b3230'
+
+SELECT CAST(-1e20 AS INTEGER), CAST(-1e20 AS REAL), CAST(-1e20 AS NUMERIC), typeof(CAST(-1e20 AS NUMERIC)), CAST(-1e20 AS TEXT), CAST(-1e20 AS BLOB);
+----
+-9223372036854775808 -1e+20 -1e+20 "real" "-1.0e+20" x'2d312e30652b3230'
+
+SELECT CAST(9.2e18 AS INTEGER), CAST(9.2e18 AS REAL), CAST(9.2e18 AS NUMERIC), typeof(CAST(9.2e18 AS NUMERIC)), CAST(9.2e18 AS TEXT), CAST(9.2e18 AS BLOB);
+----
+9200000000000000000 9.2e+18 9.2e+18 "real" "9.2e+18" x'392e32652b3138'
+
+SELECT CAST(-9223372036854775808.0 AS INTEGER), CAST(-9223372036854775808.0 AS REAL), CAST(-9223372036854775808.0 AS NUMERIC), typeof(CAST(-9223372036854775808.0 AS NUMERIC)), CAST(-9223372036854775808.0 AS TEXT), CAST(-9223372036854775808.0 AS BLOB);
+----
+-9223372036854775808 -9.223372036854776e+18 -9.223372036854776e+18 "real" "-9.22337203685478e+18" x'2d392e3232333337323033363835343738652b3138'
+
+SELECT CAST(9223372036854775807.0 AS INTEGER), CAST(9223372036854775807.0 AS REAL), CAST(9223372036854775807.0 AS NUMERIC), typeof(CAST(9223372036854775807.0 AS NUMERIC)), CAST(9223372036854775807.0 AS TEXT), CAST(9223372036854775807.0 AS BLOB);
+----
+9223372036854775807 9.223372036854776e+18 9.223372036854776e+18 "real" "9.22337203685478e+18" x'392e3232333337323033363835343738652b3138'
+
+SELECT CAST(5.0 AS INTEGER), CAST(5.0 AS REAL), CAST(5.0 AS NUMERIC), typeof(CAST(5.0 AS NUMERIC)), CAST(5.0 AS TEXT), CAST(5.0 AS BLOB);
+----
+5 5.0 5.0 "real" "5.0" x'352e30'
+
+SELECT CAST(5.5 AS INTEGER), CAST(5.5 AS REAL), CAST(5.5 AS NUMERIC), typeof(CAST(5.5 AS NUMERIC)), CAST(5.5 AS TEXT), CAST(5.5 AS BLOB);
+----
+5 5.5 5.5 "real" "5.5" x'352e35'
+
+SELECT CAST(-0.0 AS INTEGER), CAST(-0.0 AS REAL), CAST(-0.0 AS NUMERIC), typeof(CAST(-0.0 AS NUMERIC)), CAST(-0.0 AS TEXT), CAST(-0.0 AS BLOB);
+----
+0 -0.0 -0.0 "real" "0.0" x'302e30'
+
+SELECT CAST('5.0' AS INTEGER), CAST('5.0' AS REAL), CAST('5.0' AS NUMERIC), typeof(CAST('5.0' AS NUMERIC)), CAST('5.0' AS TEXT), CAST('5.0' AS BLOB);
+----
+5 5.0 5 "integer" "5.0" x'352e30'
+
+SELECT CAST('-0.0' AS INTEGER), CAST('-0.0' AS REAL), CAST('-0.0' AS NUMERIC), typeof(CAST('-0.0' AS NUMERIC)), CAST('-0.0' AS TEXT), CAST('-0.0' AS BLOB);
+----
+0 -0.0 0 "integer" "-0.0" x'2d302e30'
+
+SELECT CAST('2020-01-01' AS INTEGER), CAST('2020-01-01' AS REAL), CAST('2020-01-01' AS NUMERIC), typeof(CAST('2020-01-01' AS NUMERIC)), CAST('2020-01-01' AS TEXT), CAST('2020-01-01' AS BLOB);
+----
+2020 2020.0 2020 "integer" "2020-01-01" x'323032302d30312d3031'
+
+SELECT CAST('1.0e2' AS INTEGER), CAST('1.0e2' AS REAL), CAST('1.0e2' AS NUMERIC), typeof(CAST('1.0e2' AS NUMERIC)), CAST('1.0e2' AS TEXT), CAST('1.0e2' AS BLOB);
+----
+1 100.0 100 "integer" "1.0e2" x'312e306532'
+
+SELECT CAST(' +7 ' AS INTEGER), CAST(' +7 ' AS REAL), CAST(' +7 ' AS NUMERIC), typeof(CAST(' +7 ' AS NUMERIC)), CAST(' +7 ' AS TEXT), CAST(' +7 ' AS BLOB);
+----
+7 7.0 7 "integer" " +7 " x'202b3720'
+
+SELECT CAST(TRUE AS INTEGER), CAST(TRUE AS REAL), CAST(TRUE AS NUMERIC), typeof(CAST(TRUE AS NUMERIC)), CAST(TRUE AS TEXT), CAST(TRUE AS BLOB);
+----
+1 1.0 1 "integer" "1" x'31'
+
+
+## LIMIT and OFFSET
+# What becomes an integer without a loss is taken; anything else is a mismatch.
+SELECT id FROM m ORDER BY id LIMIT '2';
+----
+1
+2
+
+SELECT id FROM m ORDER BY id LIMIT 2.0;
+----
+1
+2
+
+SELECT id FROM m ORDER BY id LIMIT ' 2 ';
+----
+1
+2
+
+SELECT id FROM m ORDER BY id LIMIT '2.0';
+----
+1
+2
+
+SELECT id FROM m ORDER BY id LIMIT 2.5;
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT '2.5';
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT 'two';
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT x'02';
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT NULL;
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT -1;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m ORDER BY id LIMIT '-1';
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m ORDER BY id LIMIT TRUE;
+----
+1
+
+SELECT id FROM m ORDER BY id LIMIT 1e2;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m ORDER BY id LIMIT '1e1';
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+SELECT id FROM m ORDER BY id LIMIT 2 OFFSET '3';
+----
+4
+5
+
+SELECT id FROM m ORDER BY id LIMIT 2 OFFSET 3.0;
+----
+4
+5
+
+SELECT id FROM m ORDER BY id LIMIT 2 OFFSET '3.5';
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT 2 OFFSET -2;
+----
+1
+2
+
+SELECT id FROM m ORDER BY id LIMIT 2 OFFSET NULL;
+----
+error: datatype mismatch
+
+SELECT id FROM m ORDER BY id LIMIT (SELECT t FROM m WHERE id = 2);
+----
+1
+2
+3
+4
+5
+
+SELECT id FROM m ORDER BY id LIMIT 3, '2';
+----
+4
+5
+
+
+## functions with arguments of other types
+SELECT abs('-5'), abs(x'2d35'), abs('x'), abs(''), abs(TRUE), abs(-9223372036854775807);
+----
+5.0 5.0 0.0 0.0 1 9223372036854775807
+
+SELECT round('1.5'), round('2.567', '1'), round(2.5), round(-2.5), round(0.49999999999999994), round(1.005, 2);
+----
+2.0 2.6 3.0 -3.0 1.0 1.0
+
+SELECT round(2.675, 2), round(5e-324, 2), round(1e17 + 0.5), round(123.456, -1), round(123.456, 40), round('abc', 2);
+----
+2.67 0.0 1e+17 123.0 123.456 0.0
+
+SELECT round(x'31', 1), floor('5.5'), floor('5'), typeof(floor('5')), floor('x'), ceil('-1.5');
+----
+1.0 5.0 5 "integer" NULL -1.0
+
+SELECT trunc('7.9'), floor(x'35'), sign('-3'), sign('x'), sign(x'31'), sign('');
+----
+7.0 NULL -1 NULL NULL NULL
+
+SELECT sign('0.0'), sqrt('16'), sqrt('x'), sqrt(-1), ln(0), ln('1');
+----
+0 4.0 NULL NULL NULL 0.0
+
+SELECT log(10, 100), log(1, 100), log(0.5, 4), log('100'), log(100, 'x'), pow('2', '10');
+----
+2.0 NULL NULL 2.0 NULL 1024.0
+
+SELECT pow(x'32', 2), mod('7', '3'), mod(7, 0), exp(1000), atan2('1', 1), length(12.0);
+----
+NULL 1.0 NULL inf 0.7853981633974483 4
+
+SELECT length(-0.0), length(x'0001'), length('a' || char(0) || 'b'), octet_length(1.5), upper(x'61'), lower(12);
+----
+3 2 1 3 "A" "12"
+
+SELECT substr('abcdef', '2', '2.9'), substr(12345, 2, 2), substr(1.5e10, 1, 3), substr(x'01020304', 2, 2), substr('abc', 0, 2), substr('abc', -1);
+----
+"bc" "23" "150" x'0203' "a" "c"
+
+SELECT substr('abc', 2, -1), substr('abc', -5, 3), substr('abc', 1.9), instr(123, 2), instr(x'010203', x'02'), instr('abc', x'62');
+----
+"a" "a" "abc" 2 2 2
+
+SELECT instr(x'616263', 'c'), instr(1.5, '.'), replace(12345, 3, 'x'), replace('abc', 'b', 1.5), replace('a,b,c', x'', NULL), replace('abc', '', NULL);
+----
+3 2 "12x45" "a1.5c" "a,b,c" "abc"
+
+SELECT replace('abc', NULL, 'x'), replace(NULL, 'a', 'b'), replace('aaa', 'a', x'42'), trim(12321, 1), ltrim(x'202061', ' '), rtrim(1.500, '0');
+----
+NULL NULL "BBB" "232" "a" "1.5"
+
+SELECT hex(1.5), hex(-1), hex('é'), hex(TRUE), char('65', 66.9, x'43'), unicode(65);
+----
+"312E35" "2D31" "C3A9" "31" "AB\u0000" 54
+
+SELECT unicode(''), quote(1.5), quote('it''s'), quote(x'00ff'), quote(-0.0), zeroblob('3');
+----
+NULL "1.5" "'it''s'" "X'00FF'" "0.0" x'000000'
+
+SELECT length(zeroblob(-1)), length(randomblob('4')), typeof(randomblob(0)), coalesce(NULL, '5') = 5, iif('1', 'y', 'n'), iif('a', 'y', 'n');
+----
+0 4 "blob" 0 "y" "n"
+
+SELECT nullif('5', 5), nullif(5, 5.0), nullif('A' COLLATE NOCASE, 'a'), like('a%', 'ABC'), x'41' LIKE 'A', 'abc' LIKE x'61' || '%';
+----
+"5" NULL NULL 1 1 1
+
+SELECT 12 LIKE '1%', 1.5 LIKE '1._', 'a' GLOB x'61', 123 GLOB '1*3', 'a' || x'00' || 'b' = 'a', length(CAST(x'610062' AS TEXT));
+----
+1 1 1 1 0 1
+
+SELECT glob('[^a]*', x'00'), x'610062' LIKE 'a', x'610062' GLOB 'a*b', like('a', x'610062'), substr(x'610062' || '', 1, 3) = 'a', length(substr(CAST(x'610062' AS TEXT), -2));
+----
+0 1 0 1 1 1
+
+SELECT strftime(x'2559002559', '2024-01-01'), unicode(x'00'), unicode(x'0061'), hex(unhex(x'00')), unhex('61 62', ' '), unhex('6g');
+----
+"2024" NULL NULL "" x'6162' NULL
+
+
+## aggregates of other types
+SELECT sum(t), total(t), avg(t), sum(x), total(x), avg(x), count(t) FROM m WHERE typeof(x) <> 'blob';
+----
+37.0 37.0 4.625 37.0 37.0 4.625 8
+
+SELECT sum(b), total(b), avg(b) FROM m;
+----
+17.0 17.0 1.8888888888888888
+
+SELECT sum(t), typeof(sum(t)) FROM m WHERE id IN (1, 2, 5);
+----
+16 "integer"
+
+SELECT sum(x), typeof(sum(x)) FROM m WHERE id IN (1, 2, 5);
+----
+16.0 "real"
+
+SELECT sum(i) FROM m;
+----
+error: integer overflow
+
+SELECT sum(i) FROM m WHERE id IN (8, 1);
+----
+error: integer overflow
+
+SELECT total(i), avg(i) FROM m WHERE id IN (8, 1);
+----
+9.223372036854776e+18 4.611686018427388e+18
+
+SELECT sum(v) FROM (SELECT 9223372036854775807 AS v UNION ALL SELECT 1 UNION ALL SELECT 0.5);
+----
+9.223372036854776e+18
+
+SELECT sum(v) FROM (SELECT 0.5 AS v UNION ALL SELECT 9223372036854775807 UNION ALL SELECT 1);
+----
+9.223372036854776e+18
+
+SELECT sum(v) FROM (SELECT '9223372036854775807' AS v UNION ALL SELECT '1');
+----
+error: integer overflow
+
+SELECT group_concat(b), group_concat(x, x'2d'), group_concat(r, 1) FROM m WHERE id < 4;
+----
+"1,5,abc" "1-5-abc" "1.015.51-3.0"
+
+SELECT group_concat(DISTINCT x) FROM m WHERE id IN (1, 2, 5);
+----
+"1,5,10.0"
+
+SELECT count(DISTINCT v) FROM (SELECT 1 AS v UNION ALL SELECT 1.0 UNION ALL SELECT '1');
+----
+2
+
+SELECT min(v), max(v) FROM (SELECT 1 AS v UNION ALL SELECT 'a' UNION ALL SELECT x'00' UNION ALL SELECT NULL);
+----
+1 x'00'
+
+
+## window functions with arguments of other types
+SELECT id, ntile('3') OVER (ORDER BY id), ntile(2.5) OVER (ORDER BY id), nth_value(id, '2') OVER (ORDER BY id), nth_value(id, 2.0) OVER (ORDER BY id), lag(id, '1') OVER (ORDER BY id), lead(id, 'abc') OVER (ORDER BY id), lag(id, 1.5, -1) OVER (ORDER BY id) FROM m ORDER BY id;
+----
+1 1 1 NULL NULL NULL 1 -1
+2 1 1 2 2 1 2 -1
+3 1 1 2 2 2 3 -1
+4 1 1 2 2 3 4 -1
+5 2 1 2 2 4 5 -1
+6 2 2 2 2 5 6 -1
+7 2 2 2 2 6 7 -1
+8 3 2 2 2 7 8 -1
+9 3 2 2 2 8 9 -1
+10 3 2 2 2 9 10 -1
+
+SELECT id, ntile('x') OVER (ORDER BY id) FROM m;
+----
+error: argument of ntile must be a positive integer
+
+SELECT id, nth_value(id, 2.5) OVER (ORDER BY id) FROM m;
+----
+error: second argument to nth_value must be a positive integer
+
+SELECT id, nth_value(id, 'a') OVER (ORDER BY id) FROM m;
+----
+error: second argument to nth_value must be a positive integer
+
+SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN '1' PRECEDING AND 1.0 FOLLOWING) FROM m ORDER BY id;
+----
+1 3
+2 6
+3 9
+4 12
+5 15
+6 18
+7 21
+8 24
+9 27
+10 19
+
+SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM m;
+----
+error: frame starting offset must be a non-negative integer
+
+SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 'x' PRECEDING AND CURRENT ROW) FROM m;
+----
+error: frame starting offset must be a non-negative integer
+
+SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND -1 FOLLOWING) FROM m;
+----
+error: frame ending offset must be a non-negative integer
+
+SELECT id, sum(id) OVER (ORDER BY id RANGE BETWEEN '1.5' PRECEDING AND 0.5 FOLLOWING) FROM m ORDER BY id;
+----
+1 1
+2 3
+3 5
+4 7
+5 9
+6 11
+7 13
+8 15
+9 17
+10 19
+
+SELECT id, sum(id) OVER (ORDER BY id GROUPS BETWEEN '1' PRECEDING AND CURRENT ROW) FROM m ORDER BY id;
+----
+1 1
+2 3
+3 5
+4 7
+5 9
+6 11
+7 13
+8 15
+9 17
+10 19
+
+SELECT id, x, rank() OVER (ORDER BY x), dense_rank() OVER (PARTITION BY typeof(x) ORDER BY x DESC) FROM m ORDER BY id;
+----
+1 1 3 1
+2 "5" 6 4
+3 "abc" 9 1
+4 NULL 1 1
+5 10.0 4 1
+6 x'00' 10 1
+7 " 12 " 5 5
+8 "5.0" 7 3
+9 -3 2 2
+10 "7abc" 8 2
+
+SELECT id, min(x) OVER (ORDER BY id), max(t) OVER (ORDER BY id ROWS 2 PRECEDING), sum(t) OVER (ORDER BY id) FROM m WHERE id < 8 ORDER BY id;
+----
+1 1 "1" 1
+2 1 "5" 6
+3 1 "abc" 6.0
+4 1 "abc" 6.0
+5 1 "abc" 16.0
+6 1 "10" 16.0
+7 1 "10" 28.0
+
+
+## NEW, OLD and excluded compare without an affinity
+# SQLite converts nothing beside the values of a row a trigger runs for, or beside the
+# new values of an upsert; the columns of the table itself convert as everywhere.
+CREATE TABLE z (a INTEGER PRIMARY KEY, b TEXT, n INTEGER);
+----
+ok
+
+CREATE TABLE zlog (v);
+----
+ok
+
+CREATE TRIGGER z_a AFTER INSERT ON z WHEN NEW.a = '5' BEGIN INSERT INTO zlog VALUES ('a=5'); END;
+----
+ok
+
+CREATE TRIGGER z_b AFTER INSERT ON z WHEN NEW.b = 5 BEGIN INSERT INTO zlog VALUES ('b=5'); END;
+----
+ok
+
+CREATE TRIGGER z_c AFTER INSERT ON z BEGIN INSERT INTO zlog SELECT 'in' WHERE NEW.a IN ('5'); INSERT INTO zlog SELECT 'a=b' WHERE NEW.a = NEW.b; INSERT INTO zlog SELECT 'cond' WHERE NEW.b; INSERT INTO zlog SELECT 'sum' WHERE NEW.b + 1 = 6; END;
+----
+ok
+
+CREATE TRIGGER z_u AFTER UPDATE ON z WHEN OLD.n < NEW.b BEGIN INSERT INTO zlog VALUES ('old<new ' || OLD.n || ' ' || NEW.b); END;
+----
+ok
+
+INSERT INTO z VALUES (5, '5', 1);
+----
+changes 1
+
+INSERT INTO z VALUES (6, '6x', 2);
+----
+changes 1
+
+SELECT v FROM zlog ORDER BY rowid;
+----
+"in"
+"a=b"
+"cond"
+"sum"
+"a=5"
+"cond"
+
+INSERT INTO z VALUES (5, '7', 2) ON CONFLICT (a) DO UPDATE SET n = 10 WHERE excluded.b = 7;
+----
+changes 0
+
+INSERT INTO z VALUES (5, '8', 3) ON CONFLICT (a) DO UPDATE SET n = 20 WHERE b = 5;
+----
+changes 1
+
+INSERT INTO z VALUES (6, '9', 3) ON CONFLICT (a) DO UPDATE SET n = excluded.b + 1 WHERE excluded.b > 1;
+----
+changes 1
+
+UPDATE z SET b = '3' WHERE a = 6;
+----
+changes 1
+
+SELECT * FROM z ORDER BY a;
+----
+5 "5" 20
+6 "3" 10
+
+SELECT v FROM zlog ORDER BY rowid;
+----
+"in"
+"a=b"
+"cond"
+"sum"
+"a=5"
+"cond"
+"old<new 1 5"
+"old<new 2 6x"
+"old<new 10 3"
+
+INSERT INTO z VALUES (7, '7', 7) RETURNING a = '7', b = 7, n || b, b + 1;
+----
+1 1 "77" 8
+
+CREATE TABLE g (a INTEGER, b AS (a = '5'), c TEXT, d AS (c = 5), e AS (c + 1));
+----
+ok
+
+INSERT INTO g (a, c) VALUES (5, '5'), (6, '6x'), (NULL, '');
+----
+changes 3
+
+SELECT * FROM g ORDER BY a;
+----
+NULL NULL "" 0 1
+5 1 "5" 1 6
+6 0 "6x" 0 7
+
+
+## dates as SQLite writes them
+# A date or a time is written back as it was given while no modifier computes it anew: the
+# hour 24, seconds cut and not rounded; words of modifiers are whole, without spaces.
+SELECT datetime('2024-03-15 24:00:00'), date('2024-03-15 24:00:00'), time('24:00'), julianday('2024-03-15 24:00:00'), datetime('2024-03-15 24:00:00', '+0 days');
+----
+"2024-03-15 24:00:00" "2024-03-15" "24:00:00" 2460385.5 "2024-03-16 00:00:00"
+
+SELECT strftime('%H %M %S %d %j %s', '2024-03-15 24:00:00'), datetime('2024-03-15T24:00Z'), datetime('2024-03-15 24:00 +00:00'), datetime('2024-03-15 10:00 +01:00'), datetime('2024-03-15 10:00 -02:30');
+----
+"24 00 00 15 075 1710547200" "2024-03-15 24:00:00" "2024-03-15 24:00:00" "2024-03-15 09:00:00" "2024-03-15 12:30:00"
+
+SELECT datetime('2024-03-15 24:00', 'utc'), datetime('2024-03-15 10:20:30.999999'), time('10:20:30.9999'), strftime('%f', '10:20:30.9999'), strftime('%f', '10:20:30.4996');
+----
+"2024-03-15 16:00:00" "2024-03-15 10:20:30" "10:20:30" "30.999" "30.500"
+
+SELECT time('10:20:30.9996', '+0 seconds'), datetime('2024-03-15 10:20:30.9999', 'subsec'), time('10:20:30.1235', 'subsec'), time('10:20:30.12345', 'subsec'), unixepoch('2024-03-15 10:20:30.9999', 'subsec');
+----
+"10:20:30" "2024-03-15 10:20:30.999" "10:20:30.124" "10:20:30.123" 1710498030.999
+
+SELECT strftime('%s', '2024-03-15 10:20:30.9999'), strftime('%s', '2024-03-15 10:20:30.25', 'subsec'), julianday('2024-03-15 10:20:30.12345'), strftime('%J', '2024-03-15 10:20:30.12345'), date('2024-03-15', ' +1 day');
+----
+"1710498030" "1710498030.250" 2460384.930904201 "2460384.930904201" NULL
+
+SELECT date('2024-03-15', '+1 day '), date('2024-03-15', '+1  day'), date('2024-03-15', ' start of month'), date('2024-03-15', 'start of month '), date('2024-03-15', 'START OF MONTH');
+----
+NULL "2024-03-16" NULL NULL "2024-03-01"
+
+SELECT date('2024-03-15', 'weekday  1'), date('2024-03-15', 'weekday 1 '), date('2024-03-15', '+1day'), date(' 2024-03-15'), date('2024-03-15 ');
+----
+"2024-03-18" "2024-03-18" NULL NULL "2024-03-15"
+
+SELECT date('2024-03-15', 'utc '), date('2024-03-15', '+ 1 day'), date('2024-03-15', '+1.day'), date('2024-03-15', '1 day'), date('2024-03-15', '.5 days');
+----
+NULL NULL NULL "2024-03-16" NULL
+
+SELECT date('2024-03-15', '+1e1 days'), date('2024-03-15', '+1 dayss'), date('2024-03-15', '+1 DAYS'), datetime('2024-03-15 10:00', '-0000-01-00 12:00'), datetime('2024-03-15 10:00', '+0001-00-00 12:00:30');
+----
+"2024-03-25" NULL "2024-03-16" "2024-02-14 22:00:00" "2025-03-15 22:00:30"
+
+SELECT datetime('2024-03-15 10:00', '+24:00'), datetime('2024-03-15 10:00', '+25:00'), datetime('2024-03-15 10:00', '+01:30:15.5'), datetime('2024-03-15 10:00', '-00:00:30'), datetime('2024-03-15 10:00', '+12345-00-00');
+----
+"2024-03-15 10:00:00" NULL "2024-03-15 11:30:15" "2024-03-15 09:59:30" NULL
+
+SELECT datetime('2024-03-15', '+0001-12-00'), datetime('2024-03-15', '+0001-00-31'), date('2023-02-30'), date('2023-02-30', 'floor'), date('2023-02-30', '+0 days', 'floor');
+----
+NULL NULL "2023-03-02" "2023-02-28" "2023-03-02"
+
+SELECT date('2023-01-31', '+1 month', 'floor'), date('2023-01-31', '+1 month', '+1 day', 'floor'), date('2023-01-31', '+1 month', 'start of day', 'floor'), date('2023-01-31', '+1 month', 'subsec', 'floor'), date('2023-01-31', '+1 month', 'weekday 1', 'floor');
+----
+"2023-02-28" "2023-03-04" "2023-02-28" "2023-02-28" "2023-03-03"
+
+SELECT date('2023-01-31', '+1 month', 'start of month', 'floor'), date('2023-01-31', '+1 month', '+01:00', 'floor'), date('2023-01-31', '+1 month', 'floor', 'floor'), date('2023-01-31', '+1 month', 'ceiling', 'floor'), date('2023-01-31', '+0001-01-00', 'floor');
+----
+"2023-02-26" "2023-02-28" "2023-02-25" "2023-03-03" "2024-02-29"
+
+SELECT date('2023-12-31 23:59:59', '-1 month', '+1 DAY', 'floor'), date('2024-01-31', '+1 year', '+1 month', 'floor'), date('2023-02-30', 'subsec'), date('2023-02-29', 'start of day'), datetime('2024-02-30 10:00');
+----
+"2023-12-02" "2025-02-28" "2023-02-30" "2023-02-29" "2024-03-01 10:00:00"
+
+SELECT strftime('%d', '2024-02-30'), date('2024-02-30', '+1 month'), date(x'323032342d30312d3031'), date('2024-01-01', x'2b312064617973'), date('2024-01-01', 5);
+----
+"01" "2024-03-30" "2024-01-01" "2024-01-02" NULL
+
+SELECT datetime(TRUE), date(2460000.5, ' unixepoch'), date('2024-01-01', '+1 month', 'subsec', 'utc', 'subsec');
+----
+"-4713-11-25 12:00:00" NULL "2024-01-31"
+
+
+## printf as SQLite writes
+SELECT printf('%5s|%-5s|', 'é', '中'), printf('%!5s|%!-5s|', 'é', '中'), printf('%q|%Q', x'00', x'6100'), printf('%s', x'610062');
+----
+"   é|中  |" "    é|中    |" "|'a'" "a"
+
+SELECT printf(''), printf('%s', ''), printf('%s', NULL), printf('%z');
+----
+NULL "" "" ""
+
+SELECT printf('%y'), printf('a%yb'), printf('%n'), printf('%5%|');
+----
+NULL "a" "" "    %|"
+
+SELECT printf('%'), printf('abc%'), printf('%#g|%#.3g|%g|%G', 1.0, 2.5, 100000.0, 1e-10), printf('%.20f', 0.1);
+----
+"%" "abc%" "1.00000|2.50|100000|1E-10" "0.10000000000000000000"
+
+SELECT printf('%!.20f', 436.81635), printf('%.0f|%.0f', 9223372036854775807, -1e100), printf('%e|%.0e|%E', 12345.678, 5.5, 0.000123), printf('%,d|%,.2f|%,d', 1234567, 1234567.891, -1000);
+----
+"436.81635" "9223372036854776000|-10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" "1.234568e+04|6e+00|1.230000E-04" "1,234,567|1,234,567.89|-1,000"
+
+SELECT printf('%08.3f|%-8.3f|%+.2f|% .2f', -3.14159, 2.5, 2.5, 2.5), printf('%d|%d|%d', '12abc', 1.9, x'3432'), printf('%x|%X|%o|%#x|%#o', -1, 255, 8, 255, 8), printf('%u', -1);
+----
+"-003.142|2.500   |+2.50| 2.50" "12|1|42" "ffffffffffffffff|FF|10|0xff|010" "18446744073709551615"
+
+SELECT printf('%c|%5c|%-3c|%.3c', 'abc', 'é', 'x', 'y'), printf('%*d|%-*d|%.*f', 5, 42, 4, 7, 2, 3.14159), printf('%*d', 9223372036854775807, 1), printf('%r %r %r %r %r', 1, 2, 3, 11, 112);
+----
+"a|    é|x  |yyy" "   42|7   |3.14" "1" "1st 2nd 3rd 11th 112th"
+
+SELECT printf('%.3d|%05d|%-05d|%+05d', 7, -42, 42, 42), printf('%f|%f|%f', 1e300, -0.0, 1.5), printf('%g|%g|%g', 1e300, 123456789, 0.0001234), printf('%.15g|%.17g', 0.1, 0.1);
+----
+"007|-0042|00042|+0042" "1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.000000|0.000000|1.500000" "1e+300|1.23457e+08|0.0001234" "0.1|0.1"
+
+SELECT printf('%05s|%5.2s|', 'ab', 'abc'), printf('%w|%w', 'a"b', NULL), printf('%d %s %f', NULL, NULL, NULL), printf('%lld|%ld|%li', 5, 6, 7);
+----
+"   ab|   ab|" "a\"\"b|(NULL)" "0  0.000000" "5|6|7"
+
+SELECT printf('%.2f|%.2f|%.2f', 2.675, 1.005, 0.125), printf('%.3g|%.10g', 2.0/3, 2.0/3), printf('%i|%5.1d', 3.7, 9);
+----
+"2.67|1.00|0.13" "0.667|0.6666666667" "3|    9"
+
+SELECT typeof(printf('')), typeof(printf('%s', '')), typeof(printf('%y'));
+----
+"null" "text" "null"
+
+
+## round, substr and replace at their edges
+SELECT round(436.81635, 4), round(2.5e-5, 5), round(1.0005, 3), round(-1.5), round(1.5), round(-0.5);
+----
+436.8164 3e-05 1.0 -2.0 2.0 -1.0
+
+SELECT round(0.5), round(4503599627370497.5), round(1e300, 2), round(-2.675, 2), round(123456.789e-5, 7), round(0.000123456789, 30);
+----
+1.0 4503599627370498.0 1e+300 -2.67 1.2345679 0.000123456789
+
+SELECT substr('1e3', -9223372036854775807 - 1), substr('abc', -9223372036854775807), substr('abc', 9223372036854775807), substr('abc', 2, 9223372036854775807), substr('abc', 2, -9223372036854775807 - 1), substr('abcdef', -3, -2);
+----
+"" "" "" "bc" "a" "bc"
+
+SELECT substr('abcdef', 0, -1), substr('abcdef', 4, -9), substr('中文字', 2), substr(NULL, 1), substr('abc', NULL), replace('abc', 'b', NULL);
+----
+"" "abc" "文字" NULL NULL NULL
+
+SELECT replace('abc', x'00', 'z'), replace('abc', x'0062', 'z'), replace('', '', 'x'), replace('aaa', 'aa', 'b'), replace(1.0, '.', ',');
+----
+"abc" "abc" "" "ba" "1,0"

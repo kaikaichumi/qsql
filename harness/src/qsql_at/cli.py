@@ -88,6 +88,41 @@ def cmd_pg(args) -> int:
     return 0
 
 
+def cmd_funcfuzz(args) -> int:
+    from collections import Counter
+
+    from .funcfuzz import known, run as run_funcs
+
+    t0 = time.perf_counter()
+    r = run_funcs(args.calls, args.seed)
+    seconds = time.perf_counter() - t0
+    kinds = [known(m) for m in r.mismatches]
+    new = [m for m, k in zip(r.mismatches, kinds) if k is None]
+    print(
+        f"funcfuzz：{r.calls} 個呼叫，兩邊都拒絕 {r.both_failed} 個，只有 Qsql 拒絕 {sum(r.refused.values())} 個，"
+        f"不一致 {len(r.mismatches)} 個（已知的 {len(r.mismatches) - len(new)} 個、新的 {len(new)} 個），{seconds:.1f} 秒"
+    )
+    if r.refused:
+        print("  只有 Qsql 拒絕：" + "、".join(f"{name} {n}" for name, n in r.refused.most_common(10)))
+    # the known kinds stay in view: one that no longer comes up was fixed
+    for (kind, meant), n in Counter(k for k in kinds if k).most_common():
+        print(f"  {'刻意不同' if meant else '已知缺陷'} {n} 個：{kind}")
+    for name, sql, q, s in new[:20]:
+        print(f"  - {sql}\n    Qsql {q!r}；SQLite {s!r}")
+    if args.out:
+        report = {
+            "calls": r.calls,
+            "seed": args.seed,
+            "both_failed": r.both_failed,
+            "refused": dict(r.refused),
+            "refusals": [{"function": name, "error": error, "call": sql, "sqlite": repr(s)} for (name, error), (sql, s) in r.refusals.items()],
+            "mismatches": [{"function": m[0], "call": m[1], "qsql": repr(m[2]), "sqlite": repr(m[3]), "known": k[0] if k else None, "meant": bool(k and k[1])} for m, k in zip(r.mismatches, kinds)],
+            "seconds": round(seconds, 1),
+        }
+        Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    return 0 if not new else 1
+
+
 def cmd_bench(args) -> int:
     from .compare import NotReady
 
@@ -174,7 +209,19 @@ def main(argv: list[str] | None = None) -> int:
     fz.add_argument("--seeds", type=int, default=20)
     fz.add_argument("--statements", type=int, default=400, help="每個種子的查詢與寫入數")
     fz.add_argument("--first-seed", type=int, default=1)
+    fz.add_argument("--keys", type=int, default=0, help="另外以各種型別的值查主鍵與索引（WHERE、join、IN 子查詢）的種子數")
+    fz.add_argument("--joins", type=int, default=0, help="另外比對較大資料表之間隨機 join 的種子數")
     fz.add_argument("--out", help="寫入 JSON 報告的路徑")
+    ff = sub.add_parser("funcfuzz", help="純量函式的對照測試：同樣的隨機函式呼叫同時送進 Qsql 與 SQLite，兩邊都回答時值與型別必須相同")
+    ff.add_argument("--calls", type=int, default=20000)
+    ff.add_argument("--seed", type=int, default=1)
+    ff.add_argument("--out", help="寫入 JSON 報告的路徑")
+    wf = sub.add_parser("writefuzz", help="寫入的對照測試：隨機的資料表定義、限制、衝突、觸發器、外鍵與交易同時送進 Qsql 與 SQLite，結果、計數與每張表的內容必須一致")
+    wf.add_argument("--seeds", type=int, default=200, help="資料庫數，每個種子一個")
+    wf.add_argument("--statements", type=int, default=40, help="每個資料庫的敘述數")
+    wf.add_argument("--first-seed", type=int, default=1)
+    wf.add_argument("--show", type=int, default=5, help="印出幾個不一致的資料庫（連同導致不一致的敘述）")
+    wf.add_argument("--out", help="寫入 JSON 報告的路徑")
     sub.add_parser("systems", help="列出可測的系統")
     bp = sub.add_parser("bench", help="和常見方案比較（SQLite、DuckDB、LanceDB、Chroma）：載入、大小、記憶體、檢索品質與速度、過濾、寫入後立即查詢")
     bsub = bp.add_subparsers(dest="bench_cmd", required=True)
@@ -213,9 +260,39 @@ def main(argv: list[str] | None = None) -> int:
         )
         for m in r.mismatches[:20]:
             print("  -", m)
+        if args.keys:
+            from .sqlfuzz import run_keys
+
+            k = run_keys(args.keys, first_seed=args.first_seed)
+            print(f"鍵與索引：{k.seeds} 個種子、{k.queries} 個查詢，兩邊都拒絕 {k.both_failed} 個，不一致 {len(k.mismatches)} 個，{k.seconds:.1f} 秒")
+            for m in k.mismatches[:20]:
+                print("  -", m)
+            r.mismatches += k.mismatches
+        if args.joins:
+            from .sqlfuzz import run_joins
+
+            j = run_joins(args.joins, first_seed=args.first_seed)
+            print(f"join：{j.seeds} 個種子、{j.queries} 個查詢，結果太大而略過 {j.too_long} 個，兩邊都拒絕 {j.both_failed} 個，不一致 {len(j.mismatches)} 個，{j.seconds:.1f} 秒")
+            for m in j.mismatches[:20]:
+                print("  -", m)
+            r.mismatches += j.mismatches
         if args.out:
             Path(args.out).write_text(json.dumps(asdict(r), ensure_ascii=False, indent=1), encoding="utf-8")
         return 0 if not r.mismatches else 1
+    if args.cmd == "funcfuzz":
+        return cmd_funcfuzz(args)
+    if args.cmd == "writefuzz":
+        from dataclasses import asdict
+
+        from .writefuzz import run as run_writes
+
+        r = run_writes(args.first_seed, args.seeds, args.statements, args.show)
+        print(f"writefuzz：{r.databases} 個資料庫、{r.statements} 個敘述，不一致 {r.differing} 個，{r.seconds:.1f} 秒")
+        for s in r.shown:
+            print("  -", s)
+        if args.out:
+            Path(args.out).write_text(json.dumps(asdict(r), ensure_ascii=False, indent=1), encoding="utf-8")
+        return 0 if not r.differing else 1
     if args.cmd == "eval":
         from .evalset import run_eval
 

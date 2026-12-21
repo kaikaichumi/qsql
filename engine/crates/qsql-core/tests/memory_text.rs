@@ -102,8 +102,13 @@ fn a_commit_of_text_leaves_the_index_of_it_and_little_more() {
     assert!(kept <= 19 * raw, "{:.1} MB stay in memory for {:.1} MB of text until the checkpoint", mb(kept), mb(raw));
     assert!(high <= 25 * raw, "the commit took {:.1} times the size of its text", high as f64 / raw as f64);
 
-    // the checkpoint writes it and nothing of it stays
-    db.checkpoint().unwrap();
+    // the program pauses: a checkpoint writes it, and nothing of it stays
+    let since = std::time::Instant::now();
+    while db.status().storage.checkpoints == 3 {
+        assert!(since.elapsed().as_secs() < 60, "a minute without a commit, and no checkpoint");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("written after {:.1} s without a commit", since.elapsed().as_secs_f64());
     let left = db.status().storage.resident_bytes.saturating_sub(held);
     println!("{:.2} MB more than before the commit once it is checkpointed", mb(left));
     assert!(left <= raw / 10, "{:.1} MB stay allocated after a commit of {:.1} MB and its checkpoint", mb(left), mb(raw));
@@ -115,4 +120,9 @@ fn a_commit_of_text_leaves_the_index_of_it_and_little_more() {
     let found = db.sql("SELECT id FROM retrieve(p_ri, text => $1) LIMIT 5", &[Value::Text(passage(&mut 5u64, 6))]).unwrap().pop().unwrap().rows;
     assert_eq!(found.first(), Some(&vec![Value::Int(0)]));
     db.check().unwrap();
+
+    // a commit that leaves little waiting is not worth a checkpoint
+    db.sql("INSERT INTO p VALUES (-1, 'short')", &[]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(db.status().storage.checkpoints, 4);
 }

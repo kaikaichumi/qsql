@@ -1,0 +1,404 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Aggregates: count, sum, total, avg, min, max, group_concat and string_agg with DISTINCT,
+# FILTER and ORDER BY; GROUP BY and HAVING; aggregates over nothing and over NULL.
+
+## the table
+CREATE TABLE sale (id INTEGER PRIMARY KEY, region TEXT, item TEXT, qty INTEGER, price REAL, day TEXT);
+----
+ok
+
+INSERT INTO sale VALUES (1, 'north', 'pen', 10, 1.5, '2024-01-01'), (2, 'north', 'ink', 2, 7.25, '2024-01-01'), (3, 'south', 'pen', 5, 1.5, '2024-01-02'), (4, 'south', 'pad', NULL, 3.0, '2024-01-02'), (5, 'east', 'pen', 7, NULL, '2024-01-03'), (6, 'north', 'pen', 3, 1.75, '2024-01-03'), (7, NULL, 'pad', 1, 3.0, '2024-01-04'), (8, 'south', 'ink', 4, 7.25, '2024-01-04');
+----
+changes 8
+
+## plain aggregates
+SELECT count(*), count(qty), count(price), count(region), count(DISTINCT region), count(DISTINCT item) FROM sale;
+----
+8 7 7 7 3 3
+
+SELECT sum(qty), total(qty), avg(qty), min(qty), max(qty) FROM sale;
+----
+32 32.0 4.571428571428571 1 10
+
+SELECT sum(price), total(price), avg(price), min(price), max(price) FROM sale;
+----
+25.25 25.25 3.607142857142857 1.5 7.25
+
+SELECT typeof(sum(qty)), typeof(total(qty)), typeof(avg(qty)), typeof(sum(price)), typeof(min(qty)), typeof(max(price)) FROM sale;
+----
+"integer" "real" "real" "real" "integer" "real"
+
+SELECT sum(qty * price), sum(qty) * 1.0 / count(qty), avg(qty * 2) FROM sale;
+----
+74.25 4.571428571428571 9.142857142857142
+
+SELECT min(item), max(item), min(day), max(day), min(region), max(region) FROM sale;
+----
+"ink" "pen" "2024-01-01" "2024-01-04" "east" "south"
+
+SELECT count(*), sum(qty), total(qty), avg(qty), min(qty), max(qty), group_concat(item) FROM sale WHERE id > 100;
+----
+0 NULL 0.0 NULL NULL NULL NULL
+
+SELECT typeof(sum(qty)), typeof(total(qty)), typeof(avg(qty)) FROM sale WHERE id > 100;
+----
+"null" "real" "null"
+
+SELECT sum(DISTINCT qty), avg(DISTINCT price), count(DISTINCT price), total(DISTINCT price) FROM sale;
+----
+32 3.375 4 13.5
+
+SELECT sum(qty) FROM sale WHERE qty IS NULL;
+----
+NULL
+
+SELECT sum(9223372036854775807) FROM (SELECT 1 UNION ALL SELECT 2);
+----
+error: integer overflow
+
+SELECT total(9223372036854775807) FROM (SELECT 1 UNION ALL SELECT 2);
+----
+1.8446744073709552e+19
+
+SELECT sum(x) FROM (SELECT 1 AS x UNION ALL SELECT 2.5 UNION ALL SELECT NULL);
+----
+3.5
+
+SELECT avg(x), typeof(avg(x)) FROM (SELECT 2 AS x UNION ALL SELECT 4);
+----
+3.0 "real"
+
+SELECT count(*) FROM (SELECT 1 WHERE 0);
+----
+0
+
+SELECT max(x), min(x) FROM (SELECT 1 AS x UNION ALL SELECT 2.5 UNION ALL SELECT 2);
+----
+2.5 1
+
+## group_concat and string_agg
+SELECT group_concat(item) FROM (SELECT item FROM sale ORDER BY id);
+----
+"pen,ink,pen,pad,pen,pen,pad,ink"
+
+SELECT group_concat(item, '; ') FROM (SELECT item FROM sale ORDER BY id);
+----
+"pen; ink; pen; pad; pen; pen; pad; ink"
+
+SELECT group_concat(item, '') FROM (SELECT item FROM sale ORDER BY id);
+----
+"peninkpenpadpenpenpadink"
+
+SELECT group_concat(DISTINCT item) FROM (SELECT item FROM sale ORDER BY item);
+----
+"ink,pad,pen"
+
+SELECT group_concat(region, '/') FROM (SELECT region FROM sale ORDER BY id);
+----
+"north/north/south/south/east/north/south"
+
+SELECT group_concat(qty) FROM (SELECT qty FROM sale ORDER BY id);
+----
+"10,2,5,7,3,1,4"
+
+SELECT group_concat(price) FROM (SELECT price FROM sale ORDER BY id);
+----
+"1.5,7.25,1.5,3.0,1.75,3.0,7.25"
+
+SELECT group_concat(item, ',' ORDER BY item), group_concat(item, ',' ORDER BY item DESC) FROM sale;
+----
+"ink,ink,pad,pad,pen,pen,pen,pen" "pen,pen,pen,pen,pad,pad,ink,ink"
+
+SELECT group_concat(id ORDER BY qty DESC, id), group_concat(id, '-' ORDER BY price, id DESC) FROM sale;
+----
+"1,5,3,8,6,2,7,4" "5-3-1-6-7-4-8-2"
+
+SELECT string_agg(item, ',' ORDER BY id), string_agg(item, '|') FILTER (WHERE id < 3) FROM sale;
+----
+"pen,ink,pen,pad,pen,pen,pad,ink" "pen|ink"
+
+SELECT string_agg(DISTINCT item, '|' ORDER BY item) FROM sale;
+----
+error: DISTINCT aggregates must have exactly one argument
+
+SELECT group_concat(NULL), group_concat('x', NULL), typeof(group_concat(NULL)) FROM sale;
+----
+NULL "xxxxxxxx" "null"
+
+SELECT group_concat(DISTINCT item ORDER BY item DESC) FROM sale;
+----
+"pen,pad,ink"
+
+## FILTER
+SELECT count(*) FILTER (WHERE qty > 4), sum(qty) FILTER (WHERE region = 'north'), avg(price) FILTER (WHERE item = 'pen') FROM sale;
+----
+3 15 1.5833333333333333
+
+SELECT region, count(*) FILTER (WHERE item = 'pen') AS pens, max(qty) FILTER (WHERE price > 2) FROM sale GROUP BY region ORDER BY region;
+----
+NULL 0 1
+"east" 1 NULL
+"north" 2 2
+"south" 1 4
+
+SELECT count(DISTINCT item) FILTER (WHERE qty IS NOT NULL), group_concat(id) FILTER (WHERE price IS NULL) FROM sale;
+----
+3 "5"
+
+SELECT sum(qty) FILTER (WHERE 0), count(*) FILTER (WHERE NULL), total(qty) FILTER (WHERE 0) FROM sale;
+----
+NULL 0 0.0
+
+SELECT group_concat(item, ',' ORDER BY id DESC) FILTER (WHERE qty > 3) FROM sale;
+----
+"ink,pen,pen,pen"
+
+## GROUP BY
+SELECT region, count(*), sum(qty) FROM sale GROUP BY region ORDER BY region;
+----
+NULL 1 1
+"east" 1 7
+"north" 3 15
+"south" 3 9
+
+SELECT region, item, count(*) FROM sale GROUP BY region, item ORDER BY region, item;
+----
+NULL "pad" 1
+"east" "pen" 1
+"north" "ink" 1
+"north" "pen" 2
+"south" "ink" 1
+"south" "pad" 1
+"south" "pen" 1
+
+SELECT item, sum(qty * price) AS revenue FROM sale GROUP BY item ORDER BY revenue DESC;
+----
+"ink" 43.5
+"pen" 27.75
+"pad" 3.0
+
+SELECT day, count(DISTINCT item) FROM sale GROUP BY day ORDER BY day;
+----
+"2024-01-01" 2
+"2024-01-02" 2
+"2024-01-03" 1
+"2024-01-04" 2
+
+SELECT substr(day, 1, 7) AS month, count(*) FROM sale GROUP BY month;
+----
+"2024-01" 8
+
+SELECT region IS NULL, count(*) FROM sale GROUP BY region IS NULL ORDER BY 1;
+----
+0 7
+1 1
+
+SELECT qty > 4, count(*) FROM sale GROUP BY 1 ORDER BY 1;
+----
+NULL 1
+0 4
+1 3
+
+SELECT item, count(*) AS n FROM sale GROUP BY 1 ORDER BY 2 DESC, 1;
+----
+"pen" 4
+"ink" 2
+"pad" 2
+
+SELECT coalesce(region, 'none') AS r, count(*) FROM sale GROUP BY r ORDER BY r;
+----
+"east" 1
+"none" 1
+"north" 3
+"south" 3
+
+SELECT region, item FROM sale GROUP BY region, item ORDER BY 1, 2;
+----
+NULL "pad"
+"east" "pen"
+"north" "ink"
+"north" "pen"
+"south" "ink"
+"south" "pad"
+"south" "pen"
+
+SELECT count(*) FROM sale GROUP BY item ORDER BY 1;
+----
+2
+2
+4
+
+SELECT region, max(price), min(price) FROM sale GROUP BY region ORDER BY region NULLS LAST;
+----
+"east" NULL NULL
+"north" 7.25 1.5
+"south" 7.25 1.5
+NULL 3.0 3.0
+
+SELECT DISTINCT count(*) FROM sale GROUP BY region;
+----
+1
+3
+
+SELECT region, count(*) FROM sale WHERE qty IS NOT NULL GROUP BY region ORDER BY count(*) DESC, region;
+----
+"north" 3
+"south" 2
+NULL 1
+"east" 1
+
+SELECT item, avg(price), total(qty) FROM sale GROUP BY item ORDER BY item;
+----
+"ink" 7.25 6.0
+"pad" 3.0 1.0
+"pen" 1.5833333333333333 25.0
+
+## HAVING
+SELECT region, count(*) FROM sale GROUP BY region HAVING count(*) > 1 ORDER BY region;
+----
+"north" 3
+"south" 3
+
+SELECT item, sum(qty) AS s FROM sale GROUP BY item HAVING s > 5 ORDER BY item;
+----
+"ink" 6
+"pen" 25
+
+SELECT item FROM sale GROUP BY item HAVING max(price) > 2 AND min(qty) < 5 ORDER BY item;
+----
+"ink"
+"pad"
+
+SELECT region, sum(qty) FROM sale GROUP BY region HAVING region LIKE 'n%' OR region IS NULL ORDER BY 1;
+----
+NULL 1
+"north" 15
+
+SELECT count(*) FROM sale HAVING count(*) > 5;
+----
+8
+
+SELECT count(*) FROM sale HAVING count(*) > 50;
+----
+
+SELECT item, count(*) FROM sale GROUP BY item HAVING count(DISTINCT region) = 2 ORDER BY item;
+----
+"ink" 2
+
+SELECT region FROM sale GROUP BY region HAVING sum(qty) FILTER (WHERE item = 'pen') >= 7 ORDER BY region;
+----
+"east"
+"north"
+
+## aggregates and subqueries
+SELECT id FROM sale WHERE qty = (SELECT max(qty) FROM sale);
+----
+1
+
+SELECT id FROM sale WHERE price > (SELECT avg(price) FROM sale) ORDER BY id;
+----
+2
+8
+
+SELECT item, (SELECT count(*) FROM sale s2 WHERE s2.item = s1.item) FROM sale s1 GROUP BY item ORDER BY item;
+----
+"ink" 2
+"pad" 2
+"pen" 4
+
+SELECT region, sum(qty), (SELECT sum(qty) FROM sale) AS total FROM sale GROUP BY region ORDER BY region;
+----
+NULL 1 32
+"east" 7 32
+"north" 15 32
+"south" 9 32
+
+SELECT max(n) FROM (SELECT region, count(*) AS n FROM sale GROUP BY region);
+----
+3
+
+SELECT avg(s) FROM (SELECT sum(qty) AS s FROM sale GROUP BY day);
+----
+8.0
+
+SELECT r, n FROM (SELECT region AS r, count(*) AS n FROM sale GROUP BY region) WHERE n >= 2 ORDER BY r;
+----
+"north" 3
+"south" 3
+
+SELECT count(*), sum(c) FROM (SELECT count(*) AS c FROM sale GROUP BY item, region);
+----
+7 8
+
+SELECT sum(qty) / count(*), sum(qty) % 3, -sum(qty), abs(min(qty) - max(qty)) FROM sale;
+----
+4 2 -32 9
+
+SELECT max(qty) + min(qty), max(qty) - (SELECT min(qty) FROM sale), count(*) * 2 FROM sale;
+----
+11 9 16
+
+## NULL and empty groups
+CREATE TABLE empty (x INTEGER, y TEXT);
+----
+ok
+
+SELECT count(*), count(x), sum(x), total(x), avg(x), min(x), max(x), group_concat(y) FROM empty;
+----
+0 0 NULL 0.0 NULL NULL NULL NULL
+
+SELECT x, count(*) FROM empty GROUP BY x;
+----
+
+SELECT count(*) FROM empty HAVING count(*) = 0;
+----
+0
+
+INSERT INTO empty VALUES (NULL, NULL), (NULL, NULL);
+----
+changes 2
+
+SELECT count(*), count(x), sum(x), total(x), avg(x), min(x), max(x), group_concat(y), count(DISTINCT x) FROM empty;
+----
+2 0 NULL 0.0 NULL NULL NULL NULL 0
+
+SELECT x, count(*) FROM empty GROUP BY x;
+----
+NULL 2
+
+SELECT count(DISTINCT y) FROM empty;
+----
+0
+
+## kinds of values together
+CREATE TABLE mixed (k INTEGER, v);
+----
+ok
+
+INSERT INTO mixed VALUES (1, 1), (1, 2.5), (1, 'a'), (1, x'00'), (1, NULL), (2, 3), (2, 3.0), (3, 'b'), (3, 'B');
+----
+changes 9
+
+SELECT k, count(v), min(v), max(v) FROM mixed GROUP BY k ORDER BY k;
+----
+1 4 1 x'00'
+2 2 3 3
+3 2 "B" "b"
+
+SELECT k, count(DISTINCT v) FROM mixed GROUP BY k ORDER BY k;
+----
+1 4
+2 1
+3 2
+
+SELECT k, sum(v) FROM mixed WHERE k = 2 GROUP BY k;
+----
+2 6.0
+
+SELECT group_concat(v, '|') FROM (SELECT v FROM mixed WHERE k = 3 ORDER BY v);
+----
+"B|b"
+
+SELECT max(v), min(v) FROM mixed WHERE typeof(v) IN ('integer', 'real');
+----
+3 1

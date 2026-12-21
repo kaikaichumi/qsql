@@ -359,7 +359,7 @@ def test_a_thread_that_ends_inside_its_transaction_does_not_keep_the_others_out(
     db.close()
 
 
-def test_one_opener_per_file(tmp_path):
+def test_one_opener_per_process_and_any_number_of_processes(tmp_path):
     path = tmp_path / "one.qsql"
     a = qsql.connect(path)
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
@@ -370,20 +370,21 @@ def test_one_opener_per_file(tmp_path):
     assert a.raw is b.raw
     with pytest.raises(qsql.InvalidError):
         qsql.connect(path, memory_budget=64 << 20)
-    # the low-level class opens files itself: a second opener is refused
+    # the low-level class opens files itself: a second opener in this process is refused
     with pytest.raises(qsql.BusyError):
         qsql.Database.open(str(path))
-    # another process is refused too
-    child = subprocess.run([sys.executable, "-c", "import sys, qsql\nqsql.connect(sys.argv[1])", str(path)], capture_output=True, text=True)
-    assert child.returncode != 0 and "BusyError" in child.stderr and "already open" in child.stderr, child.stderr
+    # another process opens it, reads it and writes it (0.15), and this one sees its commit
+    child = subprocess.run([sys.executable, "-c", "import sys, qsql\ndb = qsql.connect(sys.argv[1])\nprint(db.execute('SELECT count(*) FROM t').scalar())\ndb.execute('INSERT INTO t VALUES (2)')\ndb.commit()", str(path)], capture_output=True, text=True)
+    assert child.returncode == 0 and child.stdout.strip() == "1", child.stderr
+    assert a.execute("SELECT count(*) FROM t").scalar() == 2
     a.close()
     with pytest.raises(qsql.InvalidError):
         a.execute("SELECT 1")
-    assert b.execute("SELECT count(*) FROM t").scalar() == 1, "the file stays open for the other connection"
+    assert b.execute("SELECT count(*) FROM t").scalar() == 2, "the file stays open for the other connection"
     b.close()
     # closed by its last connection: anyone may open it now
     child = subprocess.run([sys.executable, "-c", "import sys, qsql\nprint(qsql.connect(sys.argv[1]).execute('SELECT count(*) FROM t').scalar())", str(path)], capture_output=True, text=True)
-    assert child.stdout.strip() == "1", child.stderr
+    assert child.stdout.strip() == "2", child.stderr
     with pytest.raises(qsql.InvalidError):
         qsql.connect(tmp_path / "missing.qsql", create=False)
 
@@ -561,8 +562,9 @@ def test_a_file_of_0_13_is_read_as_it_is_and_vacuum_writes_it_as_this_version_do
         db.execute("DELETE FROM papers WHERE id IN (499, 700)")
         assert answers(db)[0] == [(53, 137443 - 12753, 12778)]
         db.check()
-    # and is not longer for it once it is closed: what the session logged is not in the file
-    assert path.stat().st_size <= small + (1 << 17)
+    # and is hardly longer for it once it is closed (some pages that its checkpoint took): what
+    # the session logged is not in the file
+    assert path.stat().st_size <= small + (1 << 18)
 
 
 def test_a_database_that_holds_little_is_a_small_file(tmp_path):
@@ -595,6 +597,48 @@ def test_a_cursor_for_code_that_wants_one(db):
     assert cur.fetchone() == (0, "0") and cur.fetchmany(2) == [(1, "1"), (2, "2")] and cur.fetchall() == [(3, "3"), (4, "4")]
     assert cur.fetchone() is None
     assert (qsql.apilevel, qsql.paramstyle) == ("2.0", "qmark")
+
+
+def test_functions_aggregates_and_collations_of_the_program(db):
+    db.execute("CREATE TABLE s (g TEXT, n INTEGER)")
+    db.executemany("INSERT INTO s VALUES (?, ?)", [("a", 1), ("b", 2), ("a", 3), ("b", 4), ("c", 5)])
+
+    class Spread:
+        def __init__(self):
+            self.values = []
+
+        def step(self, n):
+            self.values.append(n)
+
+        def inverse(self, n):
+            self.values.remove(n)
+
+        def value(self):
+            return max(self.values) - min(self.values) if self.values else None
+
+        finalize = value
+
+    db.create_function("twice", 1, lambda n: 2 * n)
+    db.create_aggregate("spread", 1, Spread)
+    assert db.execute("SELECT g, spread(twice(n)) FROM s GROUP BY g ORDER BY g").fetchall() == [("a", 4), ("b", 4), ("c", 0)]
+    with pytest.raises(qsql.InvalidError, match="spread\\(\\) may not be used as a window function"):
+        db.execute("SELECT spread(n) OVER () FROM s")
+    db.create_window_function("spread", 1, Spread)
+    assert db.execute("SELECT spread(n) OVER (ORDER BY n ROWS 1 PRECEDING) FROM s ORDER BY n").fetchall() == [(0,), (1,), (1,), (1,), (1,)]
+    db.create_collation("backwards", lambda a, b: (a < b) - (a > b))
+    assert db.execute("SELECT g FROM s GROUP BY g ORDER BY g COLLATE backwards").fetchall() == [("c",), ("b",), ("a",)]
+    # what a collation raises is raised by the statement; what an aggregate raises fails it
+    db.create_collation("broken", lambda a, b: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        db.execute("SELECT g FROM s ORDER BY g COLLATE broken")
+    db.create_aggregate("spread", 1, lambda: 1 / 0)
+    with pytest.raises(qsql.InvalidError, match="spread\\(\\): user-defined aggregate's '__init__' method raised error: ZeroDivisionError"):
+        db.execute("SELECT spread(n) FROM s")
+    for name in ("twice", "spread"):
+        db.create_function(name, 1, None)
+    db.create_collation("backwards", None)
+    with pytest.raises(qsql.InvalidError, match="no such collation sequence: backwards"):
+        db.execute("SELECT g FROM s ORDER BY g COLLATE backwards")
 
 
 def test_the_low_level_class_is_still_there(tmp_path):
@@ -663,3 +707,47 @@ def test_a_process_holds_what_the_engine_counts_after_a_load(tmp_path):
     assert rows == 10000
     assert engine <= 64 << 20, f"the engine counts {engine >> 20} MiB under a budget of 64"
     assert held - engine <= over, f"the process holds {held >> 20} MiB ten seconds after the load, the engine counts {engine >> 20}"
+
+
+def test_executemany_shows_its_rows_to_whoever_looks(tmp_path):
+    """The rows are run some hundred at a time; a generator that reads the database, or
+    another connection of the thread, finds what was run for the rows before."""
+    with qsql.connect(tmp_path / "a.qsql") as db, qsql.connect(tmp_path / "a.qsql") as other:
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, e VECTOR(2))")
+
+        def rows():
+            for i in range(1200):
+                if i == 777:
+                    assert db.execute("SELECT count(*) FROM t").scalar() == 777
+                if i == 1100:
+                    assert other.execute("SELECT max(id) FROM t").scalar() == 1099
+                yield (i, i % 7, [i, 1.5])
+
+        assert db.executemany("INSERT INTO t VALUES (?, ?, ?)", rows()) == 1200
+        assert not db.in_transaction
+        assert db.executemany("UPDATE t SET n = :n WHERE id = :id", [{"id": i, "n": -1} for i in range(1150, 1250)]) == 50
+        with pytest.raises(qsql.IntegrityError):
+            db.executemany("INSERT INTO t (id) VALUES (?)", ((i,) for i in range(2000, 900, -1)))
+        assert db.execute("SELECT count(*), sum(n < 0) FROM t").first() == (1200, 50)
+        with pytest.raises(qsql.IntegrityError), db.transaction():
+            db.executemany("INSERT INTO t (id) VALUES (?)", [(5000,), (5001,)])
+            with pytest.raises(qsql.IntegrityError):
+                db.executemany("INSERT INTO t (id) VALUES (?)", [(i,) for i in range(6000, 6700)] + [(1,)])
+            # inside a transaction of the caller the rows before the one that failed are there
+            assert db.execute("SELECT count(*) FROM t WHERE id >= 5000").scalar() == 702
+            db.execute("INSERT INTO t (id) VALUES (1)")
+        assert db.execute("SELECT count(*) FROM t").scalar() == 1200
+
+
+def test_backup(tmp_path):
+    with qsql.connect(tmp_path / "a.qsql") as db:
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); CREATE RETRIEVAL INDEX i ON t (body)")
+        db.execute("INSERT INTO t VALUES (1, 'a red apple'), (2, 'a green pear')")
+        copy = tmp_path / "copy.qsql"
+        assert db.backup(copy) == copy.stat().st_size
+        with pytest.raises(qsql.StorageError):
+            db.backup(copy)
+        db.execute("DELETE FROM t")
+    with qsql.connect(copy) as db:
+        db.check()
+        assert db.execute("SELECT id FROM retrieve(i, text => 'pear')").rows == [(2,)]

@@ -10,7 +10,8 @@
 //! in the leaf and the rest in a blob, so a scan that needs only the leading columns never
 //! reads the long tail. (Before E14 the blob held the whole row, the head a second time:
 //! such entries are read as they are until their row is written again, or a `VACUUM` writes
-//! all of them the new way: `DiskMap::rest_only`.)
+//! all of them the new way: `DiskMap::rest_only`.) The vectors of the rows lie in arrays of
+//! their own (see `vectors`).
 //!
 //! A write transaction never touches these maps: its changes live in an `Overlay` (row images
 //! and index entries relative to the committed maps, plus a working copy of the catalog) that
@@ -22,14 +23,20 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as Atomic};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::paged::{PagedArray, PagedMeta};
+use crate::sql::{Action, Compiled, KeptPlan, OnFail, Stmt};
 use crate::store::{BlobRef, Checkpoint, Store, PAGE};
-use crate::value::{decode_one, decode_row, decode_row_into, encode_key, encode_keys, key_int, Type, Value};
+use crate::value::{self, decode_one, decode_row_into, decode_row_over, decode_row_with, encode_key_as, encode_keys, encode_row, key_int, KeyAs, Type, Value};
+use crate::vectors::{ArrayMeta, Arrays, Shared};
+
+/// Bytes of rows that `DiskMap::set_vectors_apart` takes at a time.
+const APART_AT_ONCE: usize = 4 << 20;
 
 /// The longest encoded key (index columns plus primary key).
 pub const MAX_KEY: usize = 2048;
@@ -51,30 +58,63 @@ const MERGE_BELOW: usize = PAGE / 4;
 
 /// A row as a scan sees it: whole, or the head of a long row with the address of the blob
 /// that holds the rest of it (`rest`) or all of it.
-pub enum RowRef<'a> {
-    Full(&'a [u8]),
-    Split { head: &'a [u8], blob: BlobRef, rest: bool, store: &'a Store },
+#[derive(Clone, Copy)]
+pub struct RowRef<'a> {
+    head: &'a [u8],
+    /// Where the rest lies: the blob, and whether it holds only what comes after the head.
+    tail: Option<(BlobRef, bool, &'a Store)>,
+    /// The vectors the row may refer to.
+    vectors: Option<&'a Arrays>,
 }
 
 impl<'a> RowRef<'a> {
-    pub fn head(&self) -> &'a [u8] {
-        match self {
-            RowRef::Full(b) => b,
-            RowRef::Split { head, .. } => head,
-        }
+    /// A row that is all there.
+    pub fn of(row: &'a [u8]) -> Self {
+        RowRef { head: row, tail: None, vectors: None }
     }
 
-    pub fn full(&self) -> Result<Cow<'a, [u8]>> {
-        match self {
-            RowRef::Full(b) => Ok(Cow::Borrowed(b)),
-            RowRef::Split { blob, store, rest: false, .. } => Ok(Cow::Owned(store.read_blob(*blob)?)),
-            RowRef::Split { head, blob, store, rest: true } => {
-                let mut row = Vec::with_capacity(head.len() + blob.len as usize);
-                row.extend_from_slice(head);
-                row.extend_from_slice(&store.read_blob(*blob)?);
+    #[cfg(test)]
+    fn head(&self) -> &'a [u8] {
+        self.head
+    }
+
+    /// The whole row as it is stored: it may refer to vectors that lie apart.
+    fn stored(&self) -> Result<Cow<'a, [u8]>> {
+        match self.tail {
+            None => Ok(Cow::Borrowed(self.head)),
+            Some((blob, false, store)) => Ok(Cow::Owned(store.read_blob(blob)?)),
+            Some((blob, true, store)) => {
+                let mut row = Vec::with_capacity(self.head.len() + blob.len as usize);
+                row.extend_from_slice(self.head);
+                row.extend_from_slice(&store.read_blob(blob)?);
                 Ok(Cow::Owned(row))
             }
         }
+    }
+
+    /// The whole row, with its vectors.
+    pub fn full(&self) -> Result<Cow<'a, [u8]>> {
+        let row = self.stored()?;
+        match self.vectors {
+            None => Ok(row),
+            Some(v) => value::whole(&row, v).map(Cow::Owned).ok_or_else(|| self.undecodable("a row")),
+        }
+    }
+
+    /// Why a row of `what` did not decode.
+    fn undecodable(&self, what: &str) -> Error {
+        self.vectors.and_then(Arrays::why).unwrap_or_else(|| Error::Corrupt(what.to_string(), "a row does not decode".into()))
+    }
+
+    /// The vectors of the row that lie apart: (column, length, number).
+    fn apart(&self) -> Result<Vec<(usize, u32, u32)>> {
+        if self.vectors.is_none() {
+            return Ok(Vec::new());
+        }
+        if let Some(refs) = value::apart(self.head) {
+            return Ok(refs);
+        }
+        value::apart(&self.stored()?).ok_or_else(|| self.undecodable("a row"))
     }
 }
 
@@ -120,10 +160,7 @@ struct EntryRef<'a> {
 
 impl<'a> EntryRef<'a> {
     fn row(&self, store: &'a Store) -> RowRef<'a> {
-        match self.blob {
-            Some(blob) => RowRef::Split { head: self.head, blob, rest: self.rest, store },
-            None => RowRef::Full(self.head),
-        }
+        RowRef { head: self.head, tail: self.blob.map(|blob| (blob, self.rest, store)), vectors: None }
     }
 }
 
@@ -229,8 +266,13 @@ fn beyond(hi: Bound<&[u8]>, key: &[u8]) -> bool {
 /// Walk `base` in key order (from the last key down when `rev`: `base` and `over` then come
 /// in that order) with the changes of `over` laid on top: an entry of `over` replaces the
 /// base entry with the same key, a None hides it.
-fn merge_scan<'o>(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: impl Iterator<Item = (&'o Vec<u8>, &'o Option<Vec<u8>>)>, rev: bool, f: &mut Emit<'_>) -> Result<()> {
+fn merge_scan<'o>(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: impl Iterator<Item = (&'o Vec<u8>, &'o Option<Vec<u8>>)>, vectors: Option<&Arrays>, rev: bool, f: &mut Emit<'_>) -> Result<()> {
+    // (the rows of `over` refer to `vectors`; those of `base` come as they are to be seen)
+    let row = |v| RowRef { vectors, ..RowRef::of(v) };
     let mut over = over.peekable();
+    if over.peek().is_none() {
+        return base(f);
+    }
     let mut stopped = false;
     base(&mut |k, r| {
         while let Some((ok, ov)) = over.peek() {
@@ -239,7 +281,7 @@ fn merge_scan<'o>(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: impl Ite
             match side {
                 Ordering::Less => {
                     if let Some(v) = ov {
-                        if !f(ok, RowRef::Full(v))? {
+                        if !f(ok, row(v))? {
                             stopped = true;
                             return Ok(false);
                         }
@@ -248,7 +290,7 @@ fn merge_scan<'o>(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: impl Ite
                 }
                 Ordering::Equal => {
                     let go = match ov {
-                        Some(v) => f(ok, RowRef::Full(v))?,
+                        Some(v) => f(ok, row(v))?,
                         None => true,
                     };
                     over.next();
@@ -267,7 +309,7 @@ fn merge_scan<'o>(base: impl FnOnce(&mut Emit<'_>) -> Result<()>, over: impl Ite
     if !stopped {
         for (ok, ov) in over {
             if let Some(v) = ov {
-                if !f(ok, RowRef::Full(v))? {
+                if !f(ok, row(v))? {
                     break;
                 }
             }
@@ -287,11 +329,14 @@ pub struct DiskMap {
     /// Write long rows as before E14, the whole row in the blob: for the tests of reading
     /// such entries, which the files of earlier versions hold.
     whole: bool,
+    /// The vectors of the rows, where they lie apart: in a map of rows with a VECTOR column
+    /// (one of a file written before 0.14.0 gets them with a `VACUUM`).
+    vectors: Option<Arrays>,
 }
 
 impl DiskMap {
     pub fn new(store: Arc<Store>, keep: bool) -> Self {
-        DiskMap { pages: PagedArray::new(store.clone(), PAGE, keep), store, leaves: Vec::new(), free: Vec::new(), delta: BTreeMap::new(), delta_bytes: 0, whole: false }
+        DiskMap { pages: PagedArray::new(store.clone(), PAGE, keep), store, leaves: Vec::new(), free: Vec::new(), delta: BTreeMap::new(), delta_bytes: 0, whole: false, vectors: None }
     }
 
     pub fn restore(store: Arc<Store>, meta: &MapMeta, keep: bool) -> Self {
@@ -303,6 +348,7 @@ impl DiskMap {
             delta: BTreeMap::new(),
             delta_bytes: 0,
             whole: false,
+            vectors: None,
         }
     }
 
@@ -314,15 +360,23 @@ impl DiskMap {
 
     pub fn set_keep(&mut self, keep: bool) {
         self.pages.set_keep(keep);
+        if let Some(v) = &mut self.vectors {
+            v.set_keep(keep);
+        }
     }
 
     pub fn resident_bytes(&self) -> usize {
-        self.pages.resident_bytes() + self.leaves.iter().map(|l| l.first.len() + 40).sum::<usize>() + self.delta_bytes
+        self.pages.resident_bytes() + self.leaves.iter().map(|l| l.first.len() + 40).sum::<usize>() + self.delta_bytes + self.vectors.as_ref().map_or(0, Arrays::resident_bytes)
     }
 
     /// Bytes only a checkpoint can drop.
     pub fn delta_bytes(&self) -> usize {
-        self.delta_bytes
+        self.delta_bytes + self.vectors.as_ref().map_or(0, Arrays::dirty_bytes)
+    }
+
+    /// The entry as whoever reads the map sees it.
+    fn seen<'a>(&'a self, row: RowRef<'a>) -> RowRef<'a> {
+        RowRef { vectors: self.vectors.as_ref(), ..row }
     }
 
     fn leaf_of(&self, key: &[u8]) -> usize {
@@ -337,7 +391,7 @@ impl DiskMap {
     /// is copied, and of a long row only the head is read until `f` asks for the rest.
     pub fn with<T>(&self, key: &[u8], f: impl FnOnce(RowRef<'_>) -> Result<T>) -> Result<Option<T>> {
         if let Some(v) = self.delta.get(key) {
-            return v.as_ref().map(|v| f(RowRef::Full(v))).transpose();
+            return v.as_ref().map(|v| f(self.seen(RowRef::of(v)))).transpose();
         }
         if self.leaves.is_empty() {
             return Ok(None);
@@ -348,7 +402,7 @@ impl DiskMap {
         if i < count(&page) {
             let e = entry(&page, i);
             if e.key == key {
-                return f(e.row(&self.store)).map(Some);
+                return f(self.seen(e.row(&self.store))).map(Some);
             }
         }
         Ok(None)
@@ -369,6 +423,101 @@ impl DiskMap {
 
     pub fn delete(&mut self, key: Vec<u8>) {
         self.change(key, None);
+    }
+
+    /// The vectors the row of `key` keeps apart: (column, length, number).
+    pub fn apart(&self, key: &[u8]) -> Result<Vec<(usize, u32, u32)>> {
+        if self.vectors.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self.with(key, |r| r.apart())?.unwrap_or_default())
+    }
+
+    /// `put` of a whole row: where the map keeps vectors apart, they go there. One that the
+    /// row had in the same column before keeps its number (see `vectors`).
+    pub fn put_row(&mut self, key: Vec<u8>, row: &[u8]) -> Result<()> {
+        let mut old = self.apart(&key)?;
+        let Some(vectors) = &mut self.vectors else {
+            self.put(key, row.to_vec());
+            return Ok(());
+        };
+        let new = value::set_apart(row, &mut |c, v| {
+            if !Arrays::takes(v.len()) {
+                return Ok(None);
+            }
+            if let Some(i) = old.iter().position(|o| o.0 == c) {
+                if vectors.is(old[i].1, old[i].2, v)? {
+                    return Ok(Some(old.swap_remove(i).2));
+                }
+            }
+            vectors.add(v).map(Some)
+        });
+        let new = new.unwrap_or_else(|| Err(corrupt("a row does not decode")))?;
+        for (_, dim, number) in old {
+            vectors.let_go(dim, number);
+        }
+        self.put(key, new);
+        Ok(())
+    }
+
+    /// `delete` of a row, with its vectors.
+    pub fn delete_row(&mut self, key: Vec<u8>) -> Result<()> {
+        for (_, dim, number) in self.apart(&key)? {
+            if let Some(v) = &mut self.vectors {
+                v.let_go(dim, number);
+            }
+        }
+        self.delete(key);
+        Ok(())
+    }
+
+    /// Keep the vectors of the rows apart from here on, those there are as well: what an
+    /// earlier version wrote. The rows are written again within this checkpoint, some
+    /// megabytes of them at a time.
+    pub fn set_vectors_apart(&mut self, cp: &mut Checkpoint<'_>) -> Result<()> {
+        if self.vectors.is_some() {
+            return Ok(());
+        }
+        self.vectors = Some(Arrays::new(self.store.clone(), self.pages.keeps()));
+        self.whole = false;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let (mut rows, mut bytes) = (Vec::new(), 0);
+            let lo = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            self.scan(lo, Bound::Unbounded, &mut |k, r| {
+                let row = r.full()?.into_owned();
+                bytes += row.len();
+                rows.push((k.to_vec(), row));
+                Ok(bytes < APART_AT_ONCE)
+            })?;
+            let Some((last, _)) = rows.last() else { return Ok(()) };
+            after = Some(last.clone());
+            for (key, row) in rows {
+                self.put_row(key, &row)?;
+            }
+            self.flush(cp)?;
+        }
+    }
+
+    /// `Arrays::pack`, and the rows that name a vector which moved.
+    pub fn pack_vectors(&mut self) -> Result<HashMap<(u32, u32), u32>> {
+        let Some(vectors) = &mut self.vectors else { return Ok(HashMap::new()) };
+        let moved = vectors.pack()?;
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        let mut rows = Vec::new();
+        self.scan(Bound::Unbounded, Bound::Unbounded, &mut |k, r| {
+            if r.apart()?.iter().any(|&(_, dim, n)| moved.contains_key(&(dim, n))) {
+                let row = value::renumbered(&r.stored()?, &|dim, n| moved.get(&(dim, n)).copied()).ok_or_else(|| r.undecodable("a row"))?;
+                rows.push((k.to_vec(), row));
+            }
+            Ok(true)
+        })?;
+        for (k, row) in rows {
+            self.put(k, row);
+        }
+        Ok(moved)
     }
 
     fn scan_leaves(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, f: &mut Emit<'_>) -> Result<()> {
@@ -398,7 +547,7 @@ impl DiskMap {
                 if beyond(hi, e.key) {
                     return Ok(());
                 }
-                if !f(e.key, e.row(&self.store))? {
+                if !f(e.key, self.seen(e.row(&self.store)))? {
                     return Ok(());
                 }
             }
@@ -433,7 +582,7 @@ impl DiskMap {
                 if below(lo, e.key) {
                     return Ok(());
                 }
-                if !f(e.key, e.row(&self.store))? {
+                if !f(e.key, self.seen(e.row(&self.store)))? {
                     return Ok(());
                 }
             }
@@ -453,9 +602,9 @@ impl DiskMap {
         }
         let over = self.delta.range::<[u8], _>((lo, hi));
         if rev {
-            merge_scan(|g| self.scan_leaves_rev(lo, hi, g), over.rev(), true, f)
+            merge_scan(|g| self.scan_leaves_rev(lo, hi, g), over.rev(), self.vectors.as_ref(), true, f)
         } else {
-            merge_scan(|g| self.scan_leaves(lo, hi, g), over, false, f)
+            merge_scan(|g| self.scan_leaves(lo, hi, g), over, self.vectors.as_ref(), false, f)
         }
     }
 
@@ -578,6 +727,9 @@ impl DiskMap {
             for &page in &self.free {
                 self.pages.drop_page(page as usize, cp);
             }
+        }
+        if let Some(v) = &mut self.vectors {
+            v.flush(cp)?;
         }
         self.pages.flush(cp)
     }
@@ -708,6 +860,9 @@ impl DiskMap {
         self.delta.clear();
         self.delta_bytes = 0;
         self.pages.release(cp);
+        if let Some(v) = &mut self.vectors {
+            v.release(cp);
+        }
         Ok(())
     }
 
@@ -745,9 +900,44 @@ pub struct ColumnDef {
     pub not_null: bool,
     /// The default as one encoded value.
     pub default: Option<Vec<u8>>,
+    /// Kept apart on disk (`Declared`), so that files of earlier versions read as they are.
+    #[serde(skip)]
+    pub more: ColumnMore,
+}
+
+/// What a column declares beyond its type, NOT NULL and a constant default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnMore {
+    /// `COLLATE NOCASE`: texts compare without regard to the case of A to Z.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nocase: bool,
+    /// The type as it was written; None for a column without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<String>,
+    /// The text of its DEFAULT. One that is no constant is computed for every new row
+    /// (`ColumnDef::default` is None then).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// `GENERATED ALWAYS AS (expression)`, and whether it said STORED. Either way the value
+    /// is computed when the row is written and lies in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated: Option<(String, bool)>,
+    /// `NOT NULL ON CONFLICT ...`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub null_fails: Option<OnFail>,
+    /// A dropped column of which rows may still hold values (see `ColumnDef::gone`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 impl ColumnDef {
+    /// A dropped column: it has no name any more, and keeps its place so that the rows
+    /// written before it was dropped read as they are.
+    pub fn gone(&self) -> bool {
+        self.name.is_empty()
+    }
+
     pub fn default_value(&self) -> Value {
         self.default.as_deref().and_then(decode_one).unwrap_or(Value::Null)
     }
@@ -769,52 +959,275 @@ pub struct TableDef {
     /// Primary key columns; empty for a table keyed by a hidden row number.
     pub pk: Vec<u32>,
     pub indexes: Vec<IndexDef>,
+    #[serde(skip)]
+    pub more: TableMore,
+    /// The table's expressions, ready to be computed (`TableDef::compiled`).
+    #[serde(skip)]
+    pub ready: Ready,
+}
+
+/// Column numbers in `IndexDef::columns` from here on are not columns but the expressions of
+/// `TableMore::parts`.
+pub const EXPR: u32 = 1 << 24;
+
+/// Tables and indexes with an id from here on are temporary: they are in memory only, never
+/// in the log or in a checkpoint, and gone when the file is closed.
+pub const TEMP: u32 = 1 << 31;
+
+/// The expressions a table declares, bound once and shared by every copy of the definition
+/// that declares the same.
+#[derive(Default)]
+pub struct Ready(OnceLock<std::result::Result<Arc<Compiled>, String>>);
+
+impl Clone for Ready {
+    fn clone(&self) -> Self {
+        Ready::default()
+    }
+}
+
+impl std::fmt::Debug for Ready {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl PartialEq for Ready {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// `[CONSTRAINT name] CHECK (text)`
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: Option<String>,
+    pub text: String,
+}
+
+/// `FOREIGN KEY (columns) REFERENCES table (parent)`
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    pub name: Option<String>,
+    pub columns: Vec<u32>,
+    pub table: String,
+    /// Empty: the primary key of that table.
+    pub parent: Vec<String>,
+    pub on_delete: Action,
+    pub on_update: Action,
+    pub deferred: bool,
+}
+
+/// What an index declares beyond its columns.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexMore {
+    /// Made by a UNIQUE of the table's declaration, not by CREATE INDEX.
+    pub constraint: bool,
+    /// The name that constraint was given.
+    pub named: Option<String>,
+    /// The CREATE INDEX as it was written, until the table is altered.
+    pub sql: Option<String>,
+    /// A partial index: the condition of the rows that are in it.
+    pub filter: Option<String>,
+    /// The columns said to be DESC (an index is read from either end, so it makes no
+    /// difference to it).
+    pub desc: Vec<bool>,
+    pub fails: Option<OnFail>,
+}
+
+/// What a table declares beyond its columns, its primary key and its indexes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TableMore {
+    /// Every type is checked as STRICT says (they are anyway, but for a few conversions).
+    pub strict: bool,
+    pub without_rowid: bool,
+    /// No number of a row that was there is ever given again.
+    pub autoincrement: bool,
+    /// The CREATE TABLE as it was written, until the table is altered.
+    pub sql: Option<String>,
+    /// How many of the UNIQUE constraints were declared before the PRIMARY KEY.
+    pub pk_after: u32,
+    /// The name the PRIMARY KEY was given.
+    pub pk_named: Option<String>,
+    pub pk_fails: Option<OnFail>,
+    pub checks: Vec<Check>,
+    pub references: Vec<Reference>,
+    /// The expressions indexes are made of.
+    pub parts: Vec<String>,
+    /// By index id; an index without an entry declares nothing more.
+    pub indexes: BTreeMap<u32, IndexMore>,
+}
+
+/// What a table declares, as it is written beside its definition.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Declared {
+    pub name: String,
+    pub columns: Vec<(String, ColumnMore)>,
+    pub more: TableMore,
+    /// The names of the indexes, by id: those of the table's constraints change with its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<(u32, String)>,
+}
+
+impl Declared {
+    fn of(def: &TableDef) -> Declared {
+        let indexes = def.indexes.iter().map(|ix| (ix.id, ix.name.clone())).collect();
+        Declared { name: def.name.clone(), columns: def.columns.iter().map(|c| (c.name.clone(), c.more.clone())).collect(), more: def.more.clone(), indexes }
+    }
+
+    /// Whether it says anything the definition does not.
+    fn is_needed(def: &TableDef) -> bool {
+        def.more != TableMore::default() || def.columns.iter().any(|c| c.more != ColumnMore::default() || c.gone())
+    }
+
+    fn text(&self) -> String {
+        serde_json::to_string(self).expect("in-memory serialization cannot fail")
+    }
+
+    fn put_into(text: &str, def: &mut TableDef) -> Result<()> {
+        let d: Declared = serde_json::from_str(text).map_err(|e| corrupt(format!("table {}: what it declares: {e}", def.name)))?;
+        def.name = d.name;
+        for (c, (name, more)) in def.columns.iter_mut().zip(d.columns) {
+            c.name = name;
+            c.more = more;
+            if c.gone() {
+                c.not_null = false;
+                c.default = None;
+            }
+        }
+        def.more = d.more;
+        for (id, name) in d.indexes {
+            if let Some(ix) = def.indexes.iter_mut().find(|ix| ix.id == id) {
+                ix.name = name;
+            }
+        }
+        def.ready = Ready::default();
+        Ok(())
+    }
 }
 
 impl TableDef {
+    /// A table without columns.
+    pub fn named(name: &str) -> TableDef {
+        TableDef { id: 0, name: name.to_string(), columns: Vec::new(), pk: Vec::new(), indexes: Vec::new(), more: TableMore::default(), ready: Ready::default() }
+    }
+
+    pub fn is_temp(&self) -> bool {
+        self.id >= TEMP
+    }
+
+    /// The column of this name, whatever the case it is written in.
     pub fn col(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == name)
+        if name.is_empty() {
+            return None;
+        }
+        self.columns.iter().position(|c| c.name == name).or_else(|| self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)))
+    }
+
+    /// The columns there are, with their places: those dropped are passed over.
+    pub fn live(&self) -> impl Iterator<Item = (usize, &ColumnDef)> {
+        self.columns.iter().enumerate().filter(|(_, c)| !c.gone())
+    }
+
+    /// The expressions of the table, bound.
+    pub fn compiled(&self) -> Result<&Arc<Compiled>> {
+        self.ready.0.get_or_init(|| Compiled::of(self).map(Arc::new).map_err(|e| e.to_string())).as_ref().map_err(|e| corrupt(format!("table {}: {e}", self.name)))
+    }
+
+    /// Whether an index entry takes more than the row's values: an expression to compute.
+    fn computes(&self) -> bool {
+        !self.more.parts.is_empty() || self.more.indexes.values().any(|m| m.filter.is_some())
+    }
+
+    /// How the values of a column, or of an index's expression, are encoded in keys.
+    pub fn key_as(&self, column: u32) -> KeyAs {
+        if column >= EXPR {
+            return KeyAs { fold: self.compiled().is_ok_and(|c| c.part_folds((column - EXPR) as usize)), mixed: true };
+        }
+        self.columns.get(column as usize).map_or(KeyAs::default(), |c| KeyAs { fold: c.more.nocase, mixed: c.ty.mixed() })
+    }
+
+    /// The type of the values of a key's column.
+    pub fn key_type(&self, column: u32) -> Type {
+        if column >= EXPR {
+            return Type::Any;
+        }
+        self.columns.get(column as usize).map_or(Type::Int, |c| c.ty)
     }
 
     /// Whether new rows may take their key from the table's counter: a hidden row number, or
     /// a primary key that is one INTEGER column.
     pub fn int_key(&self) -> bool {
-        self.pk.is_empty() || (self.pk.len() == 1 && self.columns[self.pk[0] as usize].ty == Type::Int)
+        self.pk.is_empty() || (self.pk.len() == 1 && self.columns[self.pk[0] as usize].ty == Type::Int && !self.more.without_rowid)
     }
 
     pub fn key_of(&self, row: &[Value]) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(self.pk.len() * 10);
         for &c in &self.pk {
-            encode_key(&row[c as usize], &mut out)?;
+            encode_key_as(&row[c as usize], self.key_as(c), &mut out)?;
         }
         check_key(&out, "primary key")?;
         Ok(out)
     }
 
-    pub fn index_key(&self, ix: &IndexDef, row: &[Value], pk: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(ix.columns.len() * 10 + pk.len());
-        for &c in &ix.columns {
-            encode_key(row.get(c as usize).unwrap_or(&Value::Null), &mut out)?;
+    /// The values of a row that lead its entry in an index, encoded, and whether one of them
+    /// is NULL. None for a row that is not in it (a partial index).
+    pub fn index_prefix(&self, ix: &IndexDef, row: &[Value], room: usize) -> Result<Option<(Vec<u8>, bool)>> {
+        let mut out = Vec::with_capacity(ix.columns.len() * 10 + room);
+        let mut null = false;
+        if !self.computes() {
+            for &c in &ix.columns {
+                let v = row.get(c as usize).unwrap_or(&Value::Null);
+                null |= v.is_null();
+                encode_key_as(v, self.key_as(c), &mut out)?;
+            }
+            return Ok(Some((out, null)));
         }
-        out.extend_from_slice(pk);
-        check_key(&out, &ix.name)?;
-        Ok(out)
+        let compiled = self.compiled()?;
+        if !compiled.in_index(ix.id, row)? {
+            return Ok(None);
+        }
+        for &c in &ix.columns {
+            let computed;
+            let v = if c >= EXPR {
+                computed = compiled.part((c - EXPR) as usize, row)?;
+                &computed
+            } else {
+                row.get(c as usize).unwrap_or(&Value::Null)
+            };
+            null |= v.is_null();
+            encode_key_as(v, self.key_as(c), &mut out)?;
+        }
+        Ok(Some((out, null)))
     }
 
-    /// Columns an index entry is computed from: one past the highest indexed column.
-    fn index_width(&self) -> usize {
-        self.indexes.iter().flat_map(|ix| ix.columns.iter()).map(|&c| c as usize + 1).max().unwrap_or(0)
+    /// The entry of a row in an index, if it has one there.
+    pub fn index_key(&self, ix: &IndexDef, row: &[Value], pk: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some((mut out, _)) = self.index_prefix(ix, row, pk.len())? else { return Ok(None) };
+        out.extend_from_slice(pk);
+        check_key(&out, &ix.name)?;
+        Ok(Some(out))
+    }
+
+    /// Columns the entries of these indexes are computed from: one past the highest indexed
+    /// column, or all of them when there are expressions.
+    pub fn index_width<'i>(&self, indexes: impl Iterator<Item = &'i IndexDef>) -> usize {
+        let mut width = 0;
+        for ix in indexes {
+            if ix.columns.iter().any(|&c| c >= EXPR) || self.more.indexes.get(&ix.id).is_some_and(|m| m.filter.is_some()) {
+                return self.columns.len();
+            }
+            width = width.max(ix.columns.iter().map(|&c| c as usize + 1).max().unwrap_or(0));
+        }
+        width
     }
 
     /// The first `want` columns of a stored row; columns added after the row was written get
     /// their default.
     pub fn decode(&self, bytes: &[u8], want: usize) -> Result<Vec<Value>> {
-        let want = want.min(self.columns.len());
-        let mut row = decode_row(bytes, want).ok_or_else(|| Error::Corrupt(format!("table {}", self.name), "a row does not decode".into()))?;
-        for c in row.len()..want {
-            row.push(self.columns[c].default_value());
-        }
-        Ok(row)
+        self.decode_ref(&RowRef::of(bytes), want)
     }
 
     /// The columns of a stored row marked in `used` (the others NULL), from the head of a long
@@ -827,34 +1240,81 @@ impl TableDef {
                 out.push(if used[c] { self.columns[c].default_value() } else { Value::Null });
             }
         };
-        if let RowRef::Split { head, .. } = row {
-            if decode_row_into(head, used, out).is_some() {
-                pad(out);
-                return Ok(());
-            }
+        if row.tail.is_some() && decode_row_into(row.head, used, out, row.vectors).is_some() {
+            pad(out);
+            return Ok(());
         }
-        let full = row.full()?;
-        decode_row_into(&full, used, out).ok_or_else(|| Error::Corrupt(format!("table {}", self.name), "a row does not decode".into()))?;
+        decode_row_into(&row.stored()?, used, out, row.vectors).ok_or_else(|| row.undecodable(&format!("table {}", self.name)))?;
         pad(out);
         Ok(())
+    }
+
+    /// The same into a row that is there already: the columns in `used` (whose last one is
+    /// read) into their places, the others left as they are.
+    pub fn decode_over(&self, row: &RowRef<'_>, used: &[bool], out: &mut [Value]) -> Result<()> {
+        let from_head = if row.tail.is_some() { decode_row_over(row.head, used, out, row.vectors) } else { None };
+        let n = match from_head {
+            Some(n) => n,
+            None => decode_row_over(&row.stored()?, used, out, row.vectors).ok_or_else(|| row.undecodable(&format!("table {}", self.name)))?,
+        };
+        for c in (n..used.len()).filter(|c| used[*c]) {
+            out[c] = self.columns[c].default_value();
+        }
+        Ok(())
+    }
+
+    /// Where an index's entries hold the columns in `used`: for each value of an entry (its own
+    /// columns, then the primary key) the place it has in a row, up to the last one needed.
+    /// None when a column is not there as it was stored.
+    pub fn covered(&self, ix: &IndexDef, used: &[bool]) -> Option<Vec<Option<usize>>> {
+        let n = self.columns.len();
+        let rowid = [n as u32];
+        let pk: &[u32] = if self.pk.is_empty() { &rowid } else { &self.pk };
+        let mut places: Vec<Option<usize>> = vec![None; ix.columns.len() + pk.len()];
+        // (the number of a row without a key is always given)
+        for c in (0..used.len()).filter(|c| used[*c]).chain(if self.pk.is_empty() { Some(n) } else { None }) {
+            if c < n && (self.key_as(c as u32) != KeyAs::default() || matches!(self.columns[c].ty, Type::Vector(_) | Type::Json)) {
+                return None;
+            }
+            let at = ix.columns.iter().chain(pk).position(|k| *k as usize == c)?;
+            places[at] = Some(c);
+        }
+        places.truncate(places.iter().rposition(Option::is_some).map_or(0, |i| i + 1));
+        Some(places)
     }
 
     /// The same from a scan's row: the head alone when it holds the wanted columns.
     pub fn decode_ref(&self, row: &RowRef<'_>, want: usize) -> Result<Vec<Value>> {
         let want = want.min(self.columns.len());
-        if let RowRef::Split { head, .. } = row {
-            if let Some(mut out) = decode_row(head, want) {
-                for c in out.len()..want {
-                    out.push(self.columns[c].default_value());
-                }
-                return Ok(out);
-            }
+        let from_head = if row.tail.is_some() { decode_row_with(row.head, want, row.vectors) } else { None };
+        let mut out = match from_head {
+            Some(out) => out,
+            None => decode_row_with(&row.stored()?, want, row.vectors).ok_or_else(|| row.undecodable(&format!("table {}", self.name)))?,
+        };
+        for c in out.len()..want {
+            out.push(self.columns[c].default_value());
         }
-        self.decode(&row.full()?, want)
+        Ok(out)
+    }
+
+    /// Whether the table has a column of vectors.
+    fn has_vectors(&self) -> bool {
+        self.columns.iter().any(|c| matches!(c.ty, Type::Vector(_)))
     }
 }
 
-fn check_key(key: &[u8], what: &str) -> Result<()> {
+impl TableDef {
+    /// Take an index out of the definition, with what it declares. (Its expressions keep
+    /// their places among the others'.)
+    fn forget_index(&mut self, id: u32) {
+        self.indexes.retain(|ix| ix.id != id);
+        self.more.indexes.remove(&id);
+        let used = self.indexes.iter().flat_map(|ix| &ix.columns).filter(|c| **c >= EXPR).map(|c| (c - EXPR) as usize + 1).max().unwrap_or(0);
+        self.more.parts.truncate(used);
+    }
+}
+
+pub fn check_key(key: &[u8], what: &str) -> Result<()> {
     if key.len() > MAX_KEY {
         return Err(Error::Invalid(format!("{what}: a key of {} bytes; the limit is {MAX_KEY}", key.len())));
     }
@@ -970,29 +1430,104 @@ pub struct Generations {
     pub members: Vec<Generation>,
 }
 
+/// A view or a trigger: its text, read when it is needed.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ObjectDef {
+    pub name: String,
+    /// The table (or view) a trigger is on.
+    #[serde(default)]
+    pub table: String,
+    /// Its place among the views, or among the triggers, in the order they were made.
+    #[serde(default)]
+    pub made: u32,
+    pub sql: String,
+    /// Not in the log and not in a checkpoint: gone when the file is closed.
+    #[serde(skip)]
+    pub temp: bool,
+    #[serde(skip)]
+    pub parsed: OnceLock<std::result::Result<Arc<Stmt>, String>>,
+    /// The plans of a trigger's condition and of its statements.
+    #[serde(skip)]
+    pub kept: OnceLock<Box<[KeptPlan]>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectKind {
+    View,
+    Trigger,
+    /// A number a program keeps in the file: `PRAGMA user_version`.
+    Setting,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Arc<TableDef>>,
+    pub views: BTreeMap<String, Arc<ObjectDef>>,
+    pub triggers: BTreeMap<String, Arc<ObjectDef>>,
+    pub settings: BTreeMap<String, i64>,
     /// Every retrieval definition, by its own name: the index's name for its first
     /// generation, `index#number` for the later ones.
     pub retrievals: BTreeMap<String, Arc<RetrievalDef>>,
     /// By index name.
     pub generations: BTreeMap<String, Generations>,
     pub next_id: u32,
+    /// How many ids of temporary tables and indexes were given.
+    pub temps: u32,
+}
+
+/// A catalog that the committed state, transactions and plans made by it share. Whoever
+/// changes it gets a copy of its own (if others hold it), with a version no other one has.
+#[derive(Clone, Debug, Default)]
+pub struct SharedCatalog(Arc<(u64, Catalog)>);
+
+impl SharedCatalog {
+    /// Two with the same version say the same.
+    pub fn version(&self) -> u64 {
+        self.0 .0
+    }
+}
+
+impl std::ops::Deref for SharedCatalog {
+    type Target = Catalog;
+
+    fn deref(&self) -> &Catalog {
+        &self.0 .1
+    }
+}
+
+impl std::ops::DerefMut for SharedCatalog {
+    fn deref_mut(&mut self) -> &mut Catalog {
+        static VERSIONS: AtomicU64 = AtomicU64::new(1);
+        let (version, catalog) = Arc::make_mut(&mut self.0);
+        *version = VERSIONS.fetch_add(1, Atomic::Relaxed);
+        catalog
+    }
 }
 
 impl Catalog {
+    /// The table of this name, whatever the case it is written in.
     pub fn get(&self, name: &str) -> Option<&Arc<TableDef>> {
-        self.tables.get(name)
+        self.tables.get(name).or_else(|| self.tables.values().find(|t| t.name.eq_ignore_ascii_case(name)))
     }
 
     pub fn by_id(&self, id: u32) -> Option<&Arc<TableDef>> {
         self.tables.values().find(|t| t.id == id)
     }
 
+    /// The view of this name.
+    pub fn view(&self, name: &str) -> Option<&Arc<ObjectDef>> {
+        self.views.get(name).or_else(|| self.views.values().find(|v| v.name.eq_ignore_ascii_case(name)))
+    }
+
+    /// The trigger of this name.
+    pub fn trigger(&self, name: &str) -> Option<&Arc<ObjectDef>> {
+        self.triggers.get(name).or_else(|| self.triggers.values().find(|v| v.name.eq_ignore_ascii_case(name)))
+    }
+
     /// The table that owns an index name (index names are unique in the database).
     pub fn index_owner(&self, name: &str) -> Option<(&Arc<TableDef>, &IndexDef)> {
-        self.tables.values().find_map(|t| t.indexes.iter().find(|ix| ix.name == name).map(|ix| (t, ix)))
+        let found = |same: &dyn Fn(&str) -> bool| self.tables.values().find_map(|t| t.indexes.iter().find(|ix| same(&ix.name)).map(|ix| (t, ix)));
+        found(&|n| n == name).or_else(|| found(&|n| n.eq_ignore_ascii_case(name)))
     }
 
     /// The retrieval indexes of a table.
@@ -1008,6 +1543,12 @@ impl Catalog {
     pub fn take_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id - 1
+    }
+
+    /// An id for a temporary table or an index of one.
+    pub fn take_temp_id(&mut self) -> u32 {
+        self.temps += 1;
+        TEMP + self.temps - 1
     }
 
     pub fn retrieval_by_id(&self, id: u32) -> Option<&Arc<RetrievalDef>> {
@@ -1113,6 +1654,95 @@ impl Catalog {
     fn replace(&mut self, def: TableDef) {
         self.tables.insert(def.name.clone(), Arc::new(def));
     }
+
+    /// Change what is said of a table, its name too, as `TableOp::Declare` records it.
+    fn declare(&mut self, id: u32, text: &str) -> Result<()> {
+        let old = self.by_id(id).cloned().ok_or_else(|| corrupt(format!("no table {id}")))?;
+        let mut def = (*old).clone();
+        Declared::put_into(text, &mut def)?;
+        self.tables.remove(&old.name);
+        self.replace(def);
+        Ok(())
+    }
+
+    /// The views, or the triggers, in the order they were made.
+    pub fn objects(&self, kind: ObjectKind) -> Vec<Arc<ObjectDef>> {
+        let mut out: Vec<Arc<ObjectDef>> = if kind == ObjectKind::View { self.views.values() } else { self.triggers.values() }.cloned().collect();
+        out.sort_by_key(|o| o.made);
+        out
+    }
+
+    /// The place the next one gets.
+    pub fn next_object(&self, kind: ObjectKind) -> u32 {
+        self.objects(kind).last().map_or(1, |o| o.made.saturating_add(1))
+    }
+
+    /// Set or remove a view, a trigger or a setting, as `TableOp::Object` records it.
+    fn set_object(&mut self, kind: ObjectKind, name: &str, text: Option<&str>, temp: bool) -> Result<()> {
+        let bad = |e: serde_json::Error| corrupt(format!("{kind:?} {name}: {e}"));
+        let objects = match kind {
+            ObjectKind::Setting => {
+                match text {
+                    Some(t) => self.settings.insert(name.to_string(), serde_json::from_str(t).map_err(bad)?),
+                    None => self.settings.remove(name),
+                };
+                return Ok(());
+            }
+            ObjectKind::View => &mut self.views,
+            ObjectKind::Trigger => &mut self.triggers,
+        };
+        match text {
+            Some(t) => {
+                let mut def: ObjectDef = serde_json::from_str(t).map_err(bad)?;
+                def.temp = temp;
+                objects.insert(name.to_string(), Arc::new(def));
+            }
+            None => {
+                objects.remove(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// What a checkpoint writes of it that the tables' definitions do not hold: nothing for a
+    /// database that uses none of it.
+    pub fn schema_meta(&self) -> SchemaMeta {
+        let object = |kind: ObjectKind| move |(n, d): (&String, &Arc<ObjectDef>)| (kind, n.clone(), serde_json::to_string(&**d).expect("in-memory serialization cannot fail"));
+        let mut objects: Vec<(ObjectKind, String, String)> = self.views.iter().filter(|(_, v)| !v.temp).map(object(ObjectKind::View)).collect();
+        objects.extend(self.triggers.iter().filter(|(_, v)| !v.temp).map(object(ObjectKind::Trigger)));
+        objects.extend(self.settings.iter().map(|(n, v)| (ObjectKind::Setting, n.clone(), v.to_string())));
+        let tables = self.tables.values().filter(|t| !t.is_temp());
+        SchemaMeta {
+            new_types: tables.clone().any(|t| t.columns.iter().any(|c| c.ty.mixed())),
+            tables: tables.filter(|t| Declared::is_needed(t)).map(|t| (t.id, Declared::of(t).text())).collect(),
+            objects,
+        }
+    }
+
+    pub fn set_schema_meta(&mut self, meta: SchemaMeta) -> Result<()> {
+        for (id, text) in meta.tables {
+            self.declare(id, &text)?;
+        }
+        for (kind, name, text) in meta.objects {
+            self.set_object(kind, &name, Some(&text), false)?;
+        }
+        Ok(())
+    }
+}
+
+/// What the tables declare, the views, the triggers and the settings, in a checkpoint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SchemaMeta {
+    /// Columns have types that a version before this section does not know.
+    new_types: bool,
+    tables: Vec<(u32, String)>,
+    objects: Vec<(ObjectKind, String, String)>,
+}
+
+impl SchemaMeta {
+    pub fn is_empty(&self) -> bool {
+        !self.new_types && self.tables.is_empty() && self.objects.is_empty()
+    }
 }
 
 /// One logged change to the tables.
@@ -1139,6 +1769,30 @@ pub enum TableOp {
     SwitchGeneration { index: String, id: u32 },
     /// The generation `id` of `index` is dropped with its space.
     DropGeneration { index: String, id: u32 },
+    /// What the table declares from now on beside its columns, its key and its indexes, and
+    /// the names of it and of its columns (`Declared`, as JSON).
+    Declare { table: u32, text: String },
+    /// A view or a trigger (`ObjectDef`, as JSON) or a setting (a number); None removes it.
+    Object { kind: ObjectKind, name: String, text: Option<String> },
+    /// The same of a temporary one: it is applied and not logged.
+    TempObject { kind: ObjectKind, name: String, text: Option<String> },
+    /// The number the table's next row gets (`UPDATE sqlite_sequence`), or with `at_least`
+    /// the lowest it may get: rows with AUTOINCREMENT numbers came and went in one
+    /// transaction.
+    NextRow { table: u32, next: i64, at_least: bool },
+}
+
+impl TableOp {
+    /// Whether it is about something temporary: applied, never logged.
+    pub fn is_temp(&self) -> bool {
+        match self {
+            TableOp::CreateTable(def) => def.is_temp(),
+            TableOp::DropTable(id) => *id >= TEMP,
+            TableOp::CreateIndex { table, .. } | TableOp::DropIndex { table, .. } | TableOp::AddColumn { table, .. } | TableOp::Put { table, .. } | TableOp::Delete { table, .. } | TableOp::Declare { table, .. } | TableOp::NextRow { table, .. } => *table >= TEMP,
+            TableOp::TempObject { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 // ---- the committed tables ----
@@ -1147,13 +1801,37 @@ struct TableData {
     rows: DiskMap,
     indexes: HashMap<u32, DiskMap>,
     count: u64,
+    /// The number the next row gets: one more than the highest there is, or with
+    /// AUTOINCREMENT than the highest there ever was. 0: not known, the rows say it.
     next_rowid: i64,
+}
+
+impl TableData {
+    /// The highest row number in the table.
+    fn top(&self) -> Result<Option<i64>> {
+        let mut top = None;
+        self.rows.scan_dir(Bound::Unbounded, Bound::Unbounded, true, &mut |k, _| {
+            top = key_int(k);
+            Ok(false)
+        })?;
+        Ok(top)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct TablesMeta {
     next_id: u32,
     tables: Vec<TableMeta>,
+}
+
+/// What a checkpoint records beside `TablesMeta`.
+#[derive(Default, Serialize, Deserialize)]
+pub struct VectorsMeta {
+    /// The vectors of each table that keeps them apart.
+    tables: Vec<(u32, Vec<ArrayMeta>)>,
+    /// The retrieval spaces whose vectors are those of their table's rows, and the numbers
+    /// these have there.
+    pub spaces: Vec<(u32, PagedMeta)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1165,8 +1843,17 @@ struct TableMeta {
     next_rowid: i64,
 }
 
+/// The temporary tables, views and triggers of a state (`Tables::take_temps`).
+pub struct Temps {
+    tables: Vec<Arc<TableDef>>,
+    data: Vec<(u32, TableData)>,
+    views: Vec<(String, Arc<ObjectDef>)>,
+    triggers: Vec<(String, Arc<ObjectDef>)>,
+    temps: u32,
+}
+
 pub struct Tables {
-    pub catalog: Catalog,
+    pub catalog: SharedCatalog,
     data: HashMap<u32, TableData>,
     /// Maps of dropped tables and indexes, released by the next checkpoint.
     dropped: Vec<DiskMap>,
@@ -1182,10 +1869,10 @@ fn corrupt(what: impl Into<String>) -> Error {
 
 impl Tables {
     pub fn new(store: Arc<Store>, keep: bool) -> Self {
-        Tables { catalog: Catalog::default(), data: HashMap::new(), dropped: Vec::new(), store, keep, whole_rows: false }
+        Tables { catalog: SharedCatalog::default(), data: HashMap::new(), dropped: Vec::new(), store, keep, whole_rows: false }
     }
 
-    pub fn restore(store: Arc<Store>, meta: TablesMeta, keep: bool) -> Self {
+    pub fn restore(store: Arc<Store>, meta: TablesMeta, vectors: VectorsMeta, keep: bool) -> Result<Self> {
         let mut t = Tables::new(store.clone(), keep);
         t.catalog.next_id = meta.next_id;
         for m in meta.tables {
@@ -1198,7 +1885,118 @@ impl Tables {
             t.data.insert(m.def.id, data);
             t.catalog.replace(m.def);
         }
-        t
+        for (table, arrays) in vectors.tables {
+            let data = t.data.get_mut(&table).ok_or_else(|| corrupt(format!("vectors of the table {table}, which is not there")))?;
+            data.rows.vectors = Some(Arrays::restore(store.clone(), arrays, keep)?);
+        }
+        Ok(t)
+    }
+
+    /// Whether a lasting table keeps its vectors apart, so that the snapshot has to say where.
+    pub fn keeps_vectors_apart(&self) -> bool {
+        self.data.iter().any(|(id, d)| *id < TEMP && d.rows.vectors.is_some())
+    }
+
+    /// Only after `checkpoint`.
+    pub fn vectors_meta(&self, spaces: Vec<(u32, PagedMeta)>) -> Result<VectorsMeta> {
+        let lasting = self.catalog.tables.values().filter(|t| !t.is_temp());
+        let tables = lasting.filter_map(|t| Some((t.id, self.data.get(&t.id)?.rows.vectors.as_ref()?))).map(|(id, v)| Ok((id, v.meta()?)));
+        Ok(VectorsMeta { tables: tables.collect::<Result<_>>()?, spaces })
+    }
+
+    /// Whether a table has vectors in its rows still, as the versions before 0.14.0 wrote
+    /// them.
+    pub fn vectors_in_rows(&self) -> bool {
+        self.catalog.tables.values().any(|t| !t.is_temp() && t.has_vectors() && self.data.get(&t.id).is_some_and(|d| d.rows.vectors.is_none()))
+    }
+
+    /// `DiskMap::set_vectors_apart` for every table.
+    pub fn set_vectors_apart(&mut self, cp: &mut Checkpoint<'_>) -> Result<()> {
+        for def in self.catalog.tables.values().filter(|t| !t.is_temp() && t.has_vectors()) {
+            if let Some(data) = self.data.get_mut(&def.id) {
+                data.rows.set_vectors_apart(cp)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `DiskMap::pack_vectors` for every table: what moved, by table.
+    pub fn pack_vectors(&mut self) -> Result<Vec<(u32, HashMap<(u32, u32), u32>)>> {
+        let mut out = Vec::new();
+        for (id, data) in self.data.iter_mut().filter(|(id, _)| **id < TEMP) {
+            let moved = data.rows.pack_vectors()?;
+            if !moved.is_empty() {
+                out.push((*id, moved));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether every vector of the column lies apart under a number, so that a retrieval
+    /// index over it needs to keep no more than the numbers.
+    pub fn is_apart(&self, table: u32, column: u32) -> bool {
+        let Some(c) = self.catalog.by_id(table).and_then(|t| t.columns.get(column as usize)) else { return false };
+        // (a column added with a default has a vector in rows that do not say so)
+        matches!(c.ty, Type::Vector(n) if Arrays::takes(n as usize)) && c.default.is_none() && self.data.get(&table).is_some_and(|d| d.rows.vectors.is_some())
+    }
+
+    /// The vectors of a column that `is_apart`, for an index over it.
+    pub fn share(&mut self, table: u32, column: u32) -> Option<Shared> {
+        if !self.is_apart(table, column) {
+            return None;
+        }
+        let Type::Vector(dim) = self.catalog.by_id(table)?.columns.get(column as usize)?.ty else { return None };
+        Some(self.data.get_mut(&table)?.rows.vectors.as_mut()?.share(dim))
+    }
+
+    /// The number of the vector in this column of the row, if it has one there.
+    pub fn vector_number(&self, table: u32, key: &[u8], column: u32) -> Result<Option<u32>> {
+        let Some(data) = self.data.get(&table) else { return Ok(None) };
+        Ok(data.rows.apart(key)?.iter().find(|r| r.0 == column as usize).map(|r| r.2))
+    }
+
+    /// Hold the vectors of the tables against their rows.
+    pub fn check(&self) -> Result<()> {
+        for def in self.catalog.tables.values() {
+            let Some(rows) = self.data.get(&def.id).map(|d| &d.rows) else { continue };
+            let Some(vectors) = &rows.vectors else { continue };
+            let mut refs = Vec::new();
+            rows.scan(Bound::Unbounded, Bound::Unbounded, &mut |_, r| {
+                refs.extend(r.apart()?.iter().map(|&(_, dim, n)| (dim, n)));
+                Ok(true)
+            })?;
+            vectors.check(refs.into_iter()).map_err(|e| Error::Corrupt(format!("the vectors of table {}", def.name), e))?;
+        }
+        Ok(())
+    }
+
+    /// Take out the temporary tables, views and triggers: what a state built anew from a
+    /// newer checkpoint (another process wrote it) gets of this one, which no checkpoint
+    /// and no log holds (see `put_temps`).
+    pub fn take_temps(&mut self) -> Temps {
+        let tables: Vec<Arc<TableDef>> = self.catalog.tables.values().filter(|t| t.is_temp()).cloned().collect();
+        for t in &tables {
+            self.catalog.tables.remove(&t.name);
+        }
+        let ids: Vec<u32> = self.data.keys().copied().filter(|id| *id >= TEMP).collect();
+        let data = ids.into_iter().filter_map(|id| self.data.remove(&id).map(|d| (id, d))).collect();
+        let take = |objects: &mut BTreeMap<String, Arc<ObjectDef>>| {
+            let names: Vec<String> = objects.iter().filter(|(_, o)| o.temp).map(|(n, _)| n.clone()).collect();
+            names.into_iter().filter_map(|n| objects.remove(&n).map(|o| (n, o))).collect::<Vec<_>>()
+        };
+        let views = take(&mut self.catalog.views);
+        let triggers = take(&mut self.catalog.triggers);
+        Temps { tables, data, views, triggers, temps: self.catalog.temps }
+    }
+
+    pub fn put_temps(&mut self, t: Temps) {
+        for def in t.tables {
+            self.catalog.tables.insert(def.name.clone(), def);
+        }
+        self.data.extend(t.data);
+        self.catalog.views.extend(t.views);
+        self.catalog.triggers.extend(t.triggers);
+        self.catalog.temps = self.catalog.temps.max(t.temps);
     }
 
     /// `DiskMap::rest_only` for every table and index.
@@ -1220,7 +2018,7 @@ impl Tables {
             map.release(cp)?;
         }
         let mut tables = Vec::with_capacity(self.data.len());
-        for def in self.catalog.tables.values() {
+        for def in self.catalog.tables.values().filter(|t| !t.is_temp()) {
             let data = self.data.get_mut(&def.id).ok_or_else(|| corrupt(format!("table {} has no data", def.name)))?;
             data.rows.whole = self.whole_rows;
             data.rows.flush(cp)?;
@@ -1245,6 +2043,9 @@ impl Tables {
             out.push((format!("table {}: rows", def.name), pages * PAGE as u64, entries));
             if blobs > 0 {
                 out.push((format!("table {}: what long rows keep beside their leaf", def.name), blobs, 0));
+            }
+            if let Some((pages, vectors)) = data.rows.vectors.as_ref().map(Arrays::storage).filter(|s| s.1 > 0) {
+                out.push((format!("table {}: vectors", def.name), pages * PAGE as u64, vectors));
             }
             for ix in &def.indexes {
                 if let Some(map) = data.indexes.get(&ix.id) {
@@ -1275,7 +2076,8 @@ impl Tables {
     /// Bytes only a checkpoint can drop: the maps' deltas (and, under a budget, their dirty
     /// pages, which the deltas become only at a checkpoint).
     pub fn dirty_bytes(&self) -> usize {
-        self.maps().map(DiskMap::delta_bytes).sum()
+        // (a checkpoint drops nothing of a temporary table)
+        self.data.iter().filter(|(id, _)| **id < TEMP).flat_map(|(_, d)| std::iter::once(&d.rows).chain(d.indexes.values())).map(DiskMap::delta_bytes).sum()
     }
 
     pub fn rows(&self, table: u32) -> u64 {
@@ -1288,16 +2090,72 @@ impl Tables {
         Ok((def, data))
     }
 
+    /// `apply` of an operation the caller has no more use for (a commit applies what it
+    /// logged): the key and the row of a put go into the table as they are, where `apply`
+    /// copies them.
+    pub fn apply_owned(&mut self, op: TableOp) -> Result<()> {
+        match op {
+            TableOp::Put { table, key, row } => self.put_one(table, Cow::Owned(key), Cow::Owned(row)),
+            op => self.apply(&op),
+        }
+    }
+
+    fn put_one(&mut self, table: u32, key: Cow<'_, [u8]>, row: Cow<'_, [u8]>) -> Result<()> {
+        let (def, data) = self.data_mut(table)?;
+        let want = def.index_width(def.indexes.iter());
+        // (a row above every other is not looked for: rows loaded in the order of their
+        // numbers; see `View::above_all`)
+        let above = def.int_key() && !def.more.autoincrement && data.next_rowid != 0 && key_int(&key).is_some_and(|k| k >= data.next_rowid);
+        debug_assert!(!above || data.rows.with(&key, |_| Ok(()))?.is_none(), "a row of {} at or above its next number {}", def.name, data.next_rowid);
+        let old = if above { None } else { data.rows.with(&key, |r| if def.indexes.is_empty() { Ok(Vec::new()) } else { def.decode_ref(&r, want) })? };
+        if !def.indexes.is_empty() {
+            let new = def.decode(&row, want)?;
+            for ix in &def.indexes {
+                let map = data.indexes.get_mut(&ix.id).ok_or_else(|| corrupt(format!("index {} has no data", ix.name)))?;
+                let new_key = def.index_key(ix, &new, &key)?;
+                if let Some(old) = &old {
+                    let old_key = def.index_key(ix, old, &key)?;
+                    if old_key == new_key {
+                        continue;
+                    }
+                    if let Some(k) = old_key {
+                        map.delete(k);
+                    }
+                }
+                if let Some(k) = new_key {
+                    map.put(k, Vec::new());
+                }
+            }
+        }
+        if old.is_none() {
+            data.count += 1;
+        }
+        if def.int_key() {
+            if let Some(k) = key_int(&key) {
+                let known = if data.next_rowid == 0 { data.top()?.map(|t| t.saturating_add(1)) } else { Some(data.next_rowid) };
+                let after = k.saturating_add(1);
+                data.next_rowid = known.map_or(after, |n| n.max(after)).max(if def.more.autoincrement { 1 } else { i64::MIN });
+            }
+        }
+        match (key, row) {
+            (Cow::Owned(key), Cow::Owned(row)) if data.rows.vectors.is_none() => data.rows.put(key, row),
+            (key, row) => data.rows.put_row(key.into_owned(), &row)?,
+        }
+        Ok(())
+    }
+
     /// Apply one committed change: the same derivation at commit, on replay and on a replica.
     pub fn apply(&mut self, op: &TableOp) -> Result<()> {
         match op {
             TableOp::CreateTable(def) => {
-                let mut data = TableData { rows: DiskMap::new(self.store.clone(), self.keep), indexes: HashMap::new(), count: 0, next_rowid: 1 };
+                let mut data = TableData { rows: DiskMap::new(self.store.clone(), self.keep), indexes: HashMap::new(), count: 0, next_rowid: 0 };
+                if def.has_vectors() && !def.is_temp() && !self.whole_rows {
+                    data.rows.vectors = Some(Arrays::new(self.store.clone(), self.keep));
+                }
                 for ix in &def.indexes {
                     data.indexes.insert(ix.id, DiskMap::new(self.store.clone(), self.keep));
                 }
-                let top = def.indexes.iter().map(|ix| ix.id).max().unwrap_or(0).max(def.id) + 1;
-                self.catalog.next_id = self.catalog.next_id.max(top);
+                self.seen_id(def.indexes.iter().map(|ix| ix.id).max().unwrap_or(0).max(def.id));
                 self.data.insert(def.id, data);
                 self.catalog.replace(def.clone());
             }
@@ -1314,10 +2172,10 @@ impl Tables {
                 let (store, keep) = (self.store.clone(), self.keep);
                 let (def, data) = self.data_mut(*table)?;
                 let mut map = DiskMap::new(store, keep);
-                let want = index.columns.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
+                let want = def.index_width(std::iter::once(index));
                 let mut keys = Vec::new();
                 data.rows.scan(Bound::Unbounded, Bound::Unbounded, &mut |k, r| {
-                    keys.push(def.index_key(index, &def.decode_ref(&r, want)?, k)?);
+                    keys.extend(def.index_key(index, &def.decode_ref(&r, want)?, k)?);
                     Ok(true)
                 })?;
                 for k in keys {
@@ -1326,117 +2184,195 @@ impl Tables {
                 data.indexes.insert(index.id, map);
                 let mut new = (*def).clone();
                 new.indexes.push(index.clone());
-                self.catalog.next_id = self.catalog.next_id.max(index.id + 1);
+                self.seen_id(index.id);
                 self.catalog.replace(new);
             }
             TableOp::DropIndex { table, index } => {
                 let (def, data) = self.data_mut(*table)?;
                 let gone = data.indexes.remove(index);
                 let mut new = (*def).clone();
-                new.indexes.retain(|ix| ix.id != *index);
+                new.forget_index(*index);
                 self.dropped.extend(gone);
                 self.catalog.replace(new);
             }
             TableOp::AddColumn { table, column } => {
-                let (def, _) = self.data_mut(*table)?;
+                let (store, keep, before) = (self.store.clone(), self.keep, self.whole_rows);
+                let (def, data) = self.data_mut(*table)?;
                 let mut new = (*def).clone();
                 new.columns.push(column.clone());
+                if new.has_vectors() && !def.has_vectors() && !def.is_temp() && !before {
+                    // (its rows have no vector yet)
+                    data.rows.vectors.get_or_insert_with(|| Arrays::new(store, keep));
+                }
                 self.catalog.replace(new);
             }
-            TableOp::Put { table, key, row } => {
-                let (def, data) = self.data_mut(*table)?;
-                let old = data.rows.get(key)?;
-                if !def.indexes.is_empty() {
-                    let want = def.index_width();
-                    let new = def.decode(row, want)?;
-                    let old = old.as_deref().map(|o| def.decode(o, want)).transpose()?;
-                    for ix in &def.indexes {
-                        let map = data.indexes.get_mut(&ix.id).ok_or_else(|| corrupt(format!("index {} has no data", ix.name)))?;
-                        let new_key = def.index_key(ix, &new, key)?;
-                        if let Some(old) = &old {
-                            let old_key = def.index_key(ix, old, key)?;
-                            if old_key == new_key {
-                                continue;
-                            }
-                            map.delete(old_key);
-                        }
-                        map.put(new_key, Vec::new());
-                    }
-                }
-                if old.is_none() {
-                    data.count += 1;
-                }
-                if def.int_key() {
-                    if let Some(k) = key_int(key) {
-                        data.next_rowid = data.next_rowid.max(k.saturating_add(1));
-                    }
-                }
-                data.rows.put(key.clone(), row.clone());
-            }
+            TableOp::Put { table, key, row } => self.put_one(*table, Cow::Borrowed(key), Cow::Borrowed(row))?,
             TableOp::Delete { table, key } => {
                 let (def, data) = self.data_mut(*table)?;
-                let Some(old) = data.rows.get(key)? else { return Ok(()) };
+                let want = def.index_width(def.indexes.iter());
+                let Some(old) = data.rows.with(key, |r| if def.indexes.is_empty() { Ok(Vec::new()) } else { def.decode_ref(&r, want) })? else { return Ok(()) };
                 if !def.indexes.is_empty() {
-                    let old = def.decode(&old, def.index_width())?;
                     for ix in &def.indexes {
                         let map = data.indexes.get_mut(&ix.id).ok_or_else(|| corrupt(format!("index {} has no data", ix.name)))?;
-                        map.delete(def.index_key(ix, &old, key)?);
+                        if let Some(k) = def.index_key(ix, &old, key)? {
+                            map.delete(k);
+                        }
                     }
                 }
+                if !def.more.autoincrement && key_int(key).is_some_and(|k| k.saturating_add(1) >= data.next_rowid) {
+                    data.next_rowid = 0;
+                }
                 data.count -= 1;
-                data.rows.delete(key.clone());
+                data.rows.delete_row(key.clone())?;
             }
             TableOp::CreateRetrieval(def) => self.catalog.add_retrieval(def.clone()),
             TableOp::DropRetrieval(id) => self.catalog.forget_retrieval(*id),
             TableOp::CreateGeneration { .. } | TableOp::Filled { .. } | TableOp::SwitchGeneration { .. } | TableOp::DropGeneration { .. } => self.catalog.apply_generation(op),
+            TableOp::Declare { table, text } => self.catalog.declare(*table, text)?,
+            TableOp::Object { kind, name, text } => self.catalog.set_object(*kind, name, text.as_deref(), false)?,
+            TableOp::TempObject { kind, name, text } => self.catalog.set_object(*kind, name, text.as_deref(), true)?,
+            TableOp::NextRow { table, next, at_least } => {
+                let data = self.data_mut(*table)?.1;
+                data.next_rowid = if *at_least { data.next_rowid.max(*next) } else { *next };
+            }
         }
         Ok(())
+    }
+
+    /// The ids up to this one are taken.
+    fn seen_id(&mut self, id: u32) {
+        if id >= TEMP {
+            if self.catalog.temps < id - TEMP + 1 {
+                self.catalog.temps = id - TEMP + 1;
+            }
+        } else if self.catalog.next_id < id + 1 {
+            self.catalog.next_id = id + 1;
+        }
+    }
+
+    /// Write the rows again that still hold values of dropped columns, without them
+    /// (`VACUUM`). What a reader sees stays the same, so nothing of it is logged: it is in
+    /// the file with the checkpoint that follows.
+    pub fn purge(&mut self) -> Result<bool> {
+        let stale: Vec<Arc<TableDef>> = self.catalog.tables.values().filter(|t| t.columns.iter().any(|c| c.more.stale)).cloned().collect();
+        for def in &stale {
+            let data = self.data.get_mut(&def.id).ok_or_else(|| corrupt(format!("table {} has no data", def.name)))?;
+            let mut rows = Vec::new();
+            data.rows.scan(Bound::Unbounded, Bound::Unbounded, &mut |k, r| {
+                let mut row = decode_row_with(&r.stored()?, usize::MAX, r.vectors).ok_or_else(|| r.undecodable(&format!("table {}", def.name)))?;
+                let held = row.iter().zip(&def.columns).any(|(v, c)| c.gone() && !v.is_null());
+                if held {
+                    row.iter_mut().zip(&def.columns).filter(|(_, c)| c.gone()).for_each(|(v, _)| *v = Value::Null);
+                    rows.push((k.to_vec(), encode_row(&row)));
+                }
+                Ok(true)
+            })?;
+            for (k, r) in rows {
+                data.rows.put_row(k, &r)?;
+            }
+            let mut new = (**def).clone();
+            new.columns.iter_mut().for_each(|c| c.more.stale = false);
+            self.catalog.replace(new);
+        }
+        Ok(!stale.is_empty())
     }
 }
 
 // ---- a transaction's uncommitted changes ----
+
+/// What a transaction knows of the number a table's next row gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Next {
+    /// What the committed table says.
+    #[default]
+    Base,
+    /// This, or what the committed table says if that is more.
+    AtLeast(i64),
+    Exactly(i64),
+    /// The highest row may have gone: the rows say it.
+    Unknown,
+}
 
 #[derive(Default)]
 struct OverlayTable {
     rows: Delta,
     /// Per index: entries added (Some) or hidden (None) relative to the committed index.
     indexes: HashMap<u32, Delta>,
-    next_rowid: Option<i64>,
+    next: Next,
     count: i64,
 }
 
 enum Undo {
     Row { table: u32, key: Vec<u8>, prev: Option<Option<Vec<u8>>> },
     Index { table: u32, index: u32, key: Vec<u8>, prev: Option<Option<Vec<u8>>> },
-    Counters { table: u32, next_rowid: Option<i64>, count: i64 },
+    Counters { table: u32, next: Next, count: i64 },
+    /// The changes of a table that was dropped, or of an index.
+    Table { table: u32, prev: Option<OverlayTable> },
+    Entries { table: u32, index: u32, prev: Option<Delta> },
+}
+
+/// A row that refers to another one that has to be there by the end of the transaction: the
+/// table, which of its references, and the values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Owed {
+    pub table: u32,
+    pub reference: usize,
+    pub values: Vec<Value>,
+}
+
+/// A place in a transaction that can be gone back to: the start of a statement, or a
+/// savepoint.
+pub struct Mark {
+    undo: usize,
+    ddl: usize,
+    owed: usize,
+    /// None where the catalog did not change since.
+    catalog: Option<SharedCatalog>,
 }
 
 pub struct Overlay {
     /// The catalog as this transaction sees it.
-    pub catalog: Catalog,
+    pub catalog: SharedCatalog,
     ddl: Vec<TableOp>,
     tables: HashMap<u32, OverlayTable>,
-    /// How to take back the row changes of the statement in progress.
+    /// How to take back the changes since the statement in progress began, or since the
+    /// first savepoint that is open.
     undo: Vec<Undo>,
+    /// Savepoints that are open: what was changed since the first has to be known.
+    pub savepoints: usize,
+    /// The references checked when the transaction ends.
+    pub owed: Vec<Owed>,
+    /// What becomes of a statement that failed, when it is not simply taken back: its rows
+    /// so far stay (`Fail`), or the whole transaction is taken back (`Rollback`).
+    pub after: Option<OnFail>,
 }
 
 impl Overlay {
-    pub fn new(catalog: Catalog) -> Self {
-        Overlay { catalog, ddl: Vec::new(), tables: HashMap::new(), undo: Vec::new() }
+    pub fn new(catalog: SharedCatalog) -> Self {
+        Overlay { catalog, ddl: Vec::new(), tables: HashMap::new(), undo: Vec::new(), savepoints: 0, owed: Vec::new(), after: None }
+    }
+
+    /// This place in the transaction; with the catalog, if what follows may change it.
+    pub fn mark(&mut self, catalog: bool) -> Mark {
+        if self.savepoints == 0 {
+            self.undo.clear();
+        }
+        Mark { undo: self.undo.len(), ddl: self.ddl.len(), owed: self.owed.len(), catalog: catalog.then(|| self.catalog.clone()) }
     }
 
     pub fn is_empty(&self) -> bool {
         self.ddl.is_empty() && self.tables.values().all(|t| t.rows.is_empty())
     }
 
-    /// Start of a statement: its row changes can be taken back with `rollback_statement`.
-    pub fn begin_statement(&mut self) {
-        self.undo.clear();
-    }
-
-    pub fn rollback_statement(&mut self) {
-        while let Some(u) = self.undo.pop() {
-            match u {
+    /// Take back what was changed since `mark`.
+    pub fn back_to(&mut self, mark: &Mark) {
+        if let Some(c) = &mark.catalog {
+            self.catalog = c.clone();
+        }
+        self.ddl.truncate(mark.ddl);
+        self.owed.truncate(mark.owed);
+        while self.undo.len() > mark.undo {
+            match self.undo.pop().expect("counted above") {
                 Undo::Row { table, key, prev } => {
                     if let Some(t) = self.tables.get_mut(&table) {
                         match prev {
@@ -1453,11 +2389,24 @@ impl Overlay {
                         };
                     }
                 }
-                Undo::Counters { table, next_rowid, count } => {
+                Undo::Counters { table, next, count } => {
                     if let Some(t) = self.tables.get_mut(&table) {
-                        t.next_rowid = next_rowid;
+                        t.next = next;
                         t.count = count;
                     }
+                }
+                Undo::Table { table, prev } => {
+                    match prev {
+                        Some(t) => self.tables.insert(table, t),
+                        None => self.tables.remove(&table),
+                    };
+                }
+                Undo::Entries { table, index, prev } => {
+                    let t = self.tables.entry(table).or_default();
+                    match prev {
+                        Some(m) => t.indexes.insert(index, m),
+                        None => t.indexes.remove(&index),
+                    };
                 }
             }
         }
@@ -1468,12 +2417,30 @@ impl Overlay {
         self.undo.push(Undo::Index { table, index, key, prev });
     }
 
-    fn counters(&mut self, table: u32, count: i64, next: Option<i64>) {
-        let t = self.tables.entry(table).or_default();
-        self.undo.push(Undo::Counters { table, next_rowid: t.next_rowid, count: t.count });
+    /// One row more (`count` 1), one less (-1) or the same number, under this row number.
+    fn counters(&mut self, def: &TableDef, count: i64, key: &[u8]) {
+        let t = self.tables.entry(def.id).or_default();
+        self.undo.push(Undo::Counters { table: def.id, next: t.next, count: t.count });
         t.count += count;
-        if let Some(n) = next {
-            t.next_rowid = Some(t.next_rowid.map_or(n, |m| m.max(n)));
+        let Some(after) = def.int_key().then(|| key_int(key)).flatten().map(|k| k.saturating_add(1)) else { return };
+        t.next = match t.next {
+            Next::Base if count >= 0 => Next::AtLeast(after),
+            Next::AtLeast(n) if count >= 0 => Next::AtLeast(n.max(after)),
+            Next::Exactly(n) if count >= 0 => Next::Exactly(n.max(after)),
+            // (with AUTOINCREMENT a number is not given again)
+            next if count >= 0 || def.more.autoincrement => next,
+            Next::AtLeast(n) | Next::Exactly(n) if after < n => t.next,
+            _ => Next::Unknown,
+        };
+    }
+
+    /// The next row's number, as `View::next_rowid` found it. (Nobody else changes the table
+    /// while this transaction is open.)
+    pub fn set_next_rowid(&mut self, table: u32, next: i64) {
+        let t = self.tables.entry(table).or_default();
+        if t.next != Next::Exactly(next) {
+            self.undo.push(Undo::Counters { table, next: t.next, count: t.count });
+            t.next = Next::Exactly(next);
         }
     }
 
@@ -1486,12 +2453,15 @@ impl Overlay {
                 if old_key == new_key {
                     continue;
                 }
-                self.index_change(def.id, ix.id, old_key, None);
+                if let Some(k) = old_key {
+                    self.index_change(def.id, ix.id, k, None);
+                }
             }
-            self.index_change(def.id, ix.id, new_key, Some(Vec::new()));
+            if let Some(k) = new_key {
+                self.index_change(def.id, ix.id, k, Some(Vec::new()));
+            }
         }
-        let next = if def.int_key() { key_int(&key).map(|k| k.saturating_add(1)) } else { None };
-        self.counters(def.id, old.is_none() as i64, next);
+        self.counters(def, old.is_none() as i64, &key);
         let prev = self.tables.entry(def.id).or_default().rows.insert(key.clone(), Some(row));
         self.undo.push(Undo::Row { table: def.id, key, prev });
         Ok(())
@@ -1499,9 +2469,11 @@ impl Overlay {
 
     pub fn delete(&mut self, def: &TableDef, key: Vec<u8>, old: &[Value]) -> Result<()> {
         for ix in &def.indexes {
-            self.index_change(def.id, ix.id, def.index_key(ix, old, &key)?, None);
+            if let Some(k) = def.index_key(ix, old, &key)? {
+                self.index_change(def.id, ix.id, k, None);
+            }
         }
-        self.counters(def.id, -1, None);
+        self.counters(def, -1, &key);
         let prev = self.tables.entry(def.id).or_default().rows.insert(key.clone(), None);
         self.undo.push(Undo::Row { table: def.id, key, prev });
         Ok(())
@@ -1509,24 +2481,62 @@ impl Overlay {
 
     pub fn create_table(&mut self, def: TableDef) {
         self.ddl.push(TableOp::CreateTable(def.clone()));
+        if Declared::is_needed(&def) {
+            self.ddl.push(TableOp::Declare { table: def.id, text: Declared::of(&def).text() });
+        }
         self.catalog.replace(def);
+    }
+
+    /// The table `def.id` declares what `def` does from now on, under that name: everything
+    /// but the number and the types of its columns, its key and which indexes it has.
+    pub fn declare(&mut self, def: TableDef) -> Result<()> {
+        let text = Declared::of(&def).text();
+        self.catalog.declare(def.id, &text)?;
+        self.ddl.push(TableOp::Declare { table: def.id, text });
+        Ok(())
+    }
+
+    /// Set (or with None remove) a view or a trigger.
+    pub fn set_object(&mut self, kind: ObjectKind, name: &str, def: Option<&ObjectDef>, temp: bool) -> Result<()> {
+        let text = def.map(serde_json::to_string).transpose()?;
+        self.catalog.set_object(kind, name, text.as_deref(), temp)?;
+        let name = name.to_string();
+        self.ddl.push(if temp { TableOp::TempObject { kind, name, text } } else { TableOp::Object { kind, name, text } });
+        Ok(())
+    }
+
+    /// Keep a number in the file.
+    pub fn set_setting(&mut self, name: &str, value: i64) -> Result<()> {
+        let text = Some(value.to_string());
+        self.catalog.set_object(ObjectKind::Setting, name, text.as_deref(), false)?;
+        self.ddl.push(TableOp::Object { kind: ObjectKind::Setting, name: name.to_string(), text });
+        Ok(())
+    }
+
+    /// The next row of the table gets the number `next`.
+    pub fn set_next(&mut self, def: &TableDef, next: i64) {
+        self.ddl.push(TableOp::NextRow { table: def.id, next, at_least: false });
+        let t = self.tables.entry(def.id).or_default();
+        self.undo.push(Undo::Counters { table: def.id, next: t.next, count: t.count });
+        t.next = Next::Exactly(next);
     }
 
     pub fn drop_table(&mut self, def: &TableDef) {
         self.ddl.push(TableOp::DropTable(def.id));
         self.catalog.tables.remove(&def.name);
         self.catalog.forget_retrievals_of(def.id);
-        self.tables.remove(&def.id);
+        let prev = self.tables.remove(&def.id);
+        self.undo.push(Undo::Table { table: def.id, prev });
     }
 
     /// `entries` are the index entries of every row the transaction sees, built (and checked
     /// for uniqueness) by the caller.
     pub fn create_index(&mut self, def: &TableDef, index: IndexDef, entries: Vec<Vec<u8>>) {
+        // (what the index declares was declared before: the entries are made by it)
         self.ddl.push(TableOp::CreateIndex { table: def.id, index: index.clone() });
-        let map = self.tables.entry(def.id).or_default().indexes.entry(index.id).or_default();
-        for k in entries {
-            map.insert(k, Some(Vec::new()));
-        }
+        let map: Delta = entries.into_iter().map(|k| (k, Some(Vec::new()))).collect();
+        let prev = self.tables.entry(def.id).or_default().indexes.insert(index.id, map);
+        self.undo.push(Undo::Entries { table: def.id, index: index.id, prev });
         let mut new = def.clone();
         new.indexes.push(index);
         self.catalog.replace(new);
@@ -1535,10 +2545,11 @@ impl Overlay {
     pub fn drop_index(&mut self, def: &TableDef, index: u32) {
         self.ddl.push(TableOp::DropIndex { table: def.id, index });
         if let Some(t) = self.tables.get_mut(&def.id) {
-            t.indexes.remove(&index);
+            let prev = t.indexes.remove(&index);
+            self.undo.push(Undo::Entries { table: def.id, index, prev });
         }
         let mut new = def.clone();
-        new.indexes.retain(|ix| ix.id != index);
+        new.forget_index(index);
         self.catalog.replace(new);
     }
 
@@ -1546,6 +2557,10 @@ impl Overlay {
         self.ddl.push(TableOp::AddColumn { table: def.id, column: column.clone() });
         let mut new = def.clone();
         new.columns.push(column);
+        new.ready = Ready::default();
+        if Declared::is_needed(&new) {
+            self.ddl.push(TableOp::Declare { table: def.id, text: Declared::of(&new).text() });
+        }
         self.catalog.replace(new);
     }
 
@@ -1576,7 +2591,16 @@ impl Overlay {
         let mut ops = self.ddl;
         let mut tables: Vec<(u32, OverlayTable)> = self.tables.into_iter().filter(|(id, _)| self.catalog.by_id(*id).is_some()).collect();
         tables.sort_by_key(|(id, _)| *id);
+        ops.reserve(tables.iter().map(|(_, t)| t.rows.len() + 1).sum());
         for (table, t) in tables {
+            if self.catalog.by_id(table).is_some_and(|d| d.more.autoincrement) {
+                let put = t.rows.iter().rev().find(|(_, v)| v.is_some()).and_then(|(k, _)| key_int(k)).map_or(1, |k| k.saturating_add(1));
+                if let Next::AtLeast(next) | Next::Exactly(next) = t.next {
+                    if next > put && !t.rows.is_empty() {
+                        ops.push(TableOp::NextRow { table, next, at_least: true });
+                    }
+                }
+            }
             for (key, row) in t.rows {
                 ops.push(match row {
                     Some(row) => TableOp::Put { table, key, row },
@@ -1608,6 +2632,14 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Of the catalog: while it stays the same, so does every plan made by it.
+    pub fn version(&self) -> u64 {
+        match self.overlay {
+            Some(o) => o.catalog.version(),
+            None => self.base.catalog.version(),
+        }
+    }
+
     fn over(&self, table: u32) -> Option<&'a OverlayTable> {
         self.overlay.and_then(|o| o.tables.get(&table))
     }
@@ -1619,7 +2651,7 @@ impl<'a> View<'a> {
     /// Call `f` with the row of `key`, if there is one, as a scan would give it.
     pub fn with<T>(&self, table: u32, key: &[u8], f: impl FnOnce(RowRef<'_>) -> Result<T>) -> Result<Option<T>> {
         if let Some(v) = self.over(table).and_then(|t| t.rows.get(key)) {
-            return v.as_ref().map(|v| f(RowRef::Full(v))).transpose();
+            return v.as_ref().map(|v| f(RowRef::of(v))).transpose();
         }
         match self.base.data.get(&table) {
             Some(d) => d.rows.with(key, f),
@@ -1643,9 +2675,9 @@ impl<'a> View<'a> {
             None => Ok(()),
         };
         if rev {
-            merge_scan(base, over.rev(), true, f)
+            merge_scan(base, over.rev(), None, true, f)
         } else {
-            merge_scan(base, over, false, f)
+            merge_scan(base, over, None, false, f)
         }
     }
 
@@ -1666,10 +2698,20 @@ impl<'a> View<'a> {
         };
         let mut each = |k: &[u8], _: RowRef<'_>| f(k);
         if rev {
-            merge_scan(base, over.rev(), true, &mut each)
+            merge_scan(base, over.rev(), None, true, &mut each)
         } else {
-            merge_scan(base, over, false, &mut each)
+            merge_scan(base, over, None, false, &mut each)
         }
+    }
+
+    /// About how many bytes the rows of the table take (an index of it: its entries), without
+    /// what of long rows lies apart.
+    pub fn bytes(&self, table: u32, index: Option<u32>) -> u64 {
+        let map = self.base.data.get(&table).and_then(|d| match index {
+            None => Some(&d.rows),
+            Some(ix) => d.indexes.get(&ix),
+        });
+        map.map_or(0, |m| m.leaves.len() as u64 * PAGE as u64 + m.delta_bytes as u64)
     }
 
     /// Rows in the table (exact: the committed count plus the transaction's own changes).
@@ -1677,10 +2719,54 @@ impl<'a> View<'a> {
         (self.base.rows(table) as i64 + self.over(table).map_or(0, |t| t.count)).max(0) as u64
     }
 
-    /// The key a new row gets when it does not bring one.
-    pub fn next_rowid(&self, table: u32) -> i64 {
-        let base = self.base.data.get(&table).map_or(1, |d| d.next_rowid);
-        self.over(table).and_then(|t| t.next_rowid).map_or(base, |n| n.max(base))
+    /// Whether row number `id` is above every row of the table, as far as that is known
+    /// without reading it: rows that come in the order of their numbers are not looked for
+    /// before they are written. (Not for AUTOINCREMENT, whose count `sqlite_sequence` may
+    /// be set below its rows.)
+    pub fn above_all(&self, def: &TableDef, id: i64) -> bool {
+        let known = self.known_next(def.id);
+        let above = !def.more.autoincrement && known != 0 && id >= known;
+        debug_assert!(!above || !self.with(def.id, &rowid_key(id), |_| Ok(())).is_ok_and(|r| r.is_some()), "row {id} of {} is there, and its next row was to be {known}", def.name);
+        above
+    }
+
+    /// The number the next row gets, where no row has to be read to know it (else 0).
+    fn known_next(&self, table: u32) -> i64 {
+        let base = self.base.data.get(&table).map_or(0, |d| d.next_rowid);
+        match self.over(table).map_or(Next::Base, |t| t.next) {
+            Next::Exactly(n) => n,
+            Next::Base => base,
+            Next::AtLeast(n) if base != 0 => n.max(base),
+            _ => 0,
+        }
+    }
+
+    /// The key a new row gets when it does not bring one: one more than the highest there is
+    /// (with AUTOINCREMENT, than the highest there ever was).
+    pub fn next_rowid(&self, table: u32) -> Result<i64> {
+        let known = self.known_next(table);
+        if known != 0 {
+            return Ok(known);
+        }
+        let next = self.top(table)?.map_or(1, |t| t.saturating_add(1));
+        let never_again = self.catalog().by_id(table).is_some_and(|t| t.more.autoincrement);
+        Ok(if never_again { next.max(1) } else { next })
+    }
+
+    /// The highest row number in the table.
+    pub fn top(&self, table: u32) -> Result<Option<i64>> {
+        let mut top = None;
+        self.scan_dir(table, Bound::Unbounded, Bound::Unbounded, true, &mut |k, _| {
+            top = key_int(k);
+            Ok(false)
+        })?;
+        Ok(top)
+    }
+
+    /// The number the next row of the table gets is counted on from the highest there ever
+    /// was: what `sqlite_sequence` says, for a table that was written to.
+    pub fn sequence(&self, table: u32) -> Result<i64> {
+        Ok(self.next_rowid(table)? - 1)
     }
 }
 

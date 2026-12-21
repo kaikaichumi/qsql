@@ -105,11 +105,11 @@ fn statements_round_trip_through_the_engine() {
 fn bad_shapes_are_errors_with_positions() {
     let db = db();
     for (sql, what) in [
-        ("SELECT nope FROM retrieve()", "unknown column nope"),
+        ("SELECT nope FROM retrieve()", "no such column: nope"),
         ("SELECT chunk_id FROM table1", "no such table: table1"),
         ("SELECT chunk_id FROM retrieve(mode => 'dense', vector => $1)", "parameter $1 is not bound"),
         ("SELECT chunk_id FROM retrieve(mode => 'dense', vector => [1, 2])", "dimensions"),
-        ("SELECT chunk_id FROM retrieve(mode => 'lexical', text => 'x') WHERE nope = 1", "unknown column nope"),
+        ("SELECT chunk_id FROM retrieve(mode => 'lexical', text => 'x') WHERE nope = 1", "no such column: nope"),
         ("SELECT chunk_id FROM retrieve(mode => 'lexical', text => 'x') WHERE year = 'a'", "expected an integer"),
         ("SELECT chunk_id FROM retrieve(mode => 'lexical', text => 'x') FETCH FIRST 3", "expected ROWS"),
         ("PUT DOCUMENT 'd' VERSION 1 TENANT 't'", "needs CHUNKS"),
@@ -120,12 +120,11 @@ fn bad_shapes_are_errors_with_positions() {
         ("SELECT 1 FROM retrieve(mode => 'lexical', text => 'x') WHERE text LIKE '%a%'", "cannot be applied before the top k"),
         ("SELECT count(*) FROM retrieve(mode => 'lexical', text => 'x')", "put it in a subquery"),
         ("SELECT 1 FETCH APPROX FIRST 3 ROWS ONLY", "need retrieve"),
-        ("SELECT a FROM (SELECT 1 AS a)", "needs an alias"),
         ("SELECT 1 +", "expected an expression"),
         ("SELECT select FROM x", "reserved word"),
-        ("CREATE TABLE t (a FANCY)", "unknown type"),
-        ("CREATE TABLE t (a INTEGER REFERENCES u)", "not supported"),
-        ("SELECT * FROM a RIGHT JOIN b ON 1 = 1", "not supported"),
+        ("CREATE TABLE t (a FANCY) STRICT", "unknown datatype for t.a"),
+        ("CREATE TABLE t (a INTEGER REFERENCES)", "expected a name"),
+        ("SELECT * FROM a RIGHT JOIN b ON 1 = 1", "no such table: a"),
     ] {
         fails(&db, sql, what);
     }
@@ -142,19 +141,19 @@ fn tables_hold_typed_rows_under_constraints() {
         q(&db, "SELECT * FROM users ORDER BY id"),
         vec![vec![i(1), t("amy"), i(30), f(1.5), t("a@x")], vec![i(2), t("bob"), i(25), f(1.5), t("b@x")], vec![i(10), t("cat"), N, f(2.0), N], vec![i(11), t("dan"), N, f(1.5), N]]
     );
-    fails(&db, "INSERT INTO users (id, name) VALUES (1, 'x')", "primary key already exists");
-    fails(&db, "INSERT INTO users (name, email) VALUES ('e', 'a@x')", "unique index users_email_key");
-    fails(&db, "INSERT INTO users (age) VALUES (3)", "users.name must not be NULL");
-    fails(&db, "INSERT INTO users (name, age) VALUES ('z', 'old')", "a TEXT value for a INTEGER column");
-    fails(&db, "INSERT INTO users (name, age) VALUES ('z', 1.5)", "a REAL value for a INTEGER column");
-    fails(&db, "INSERT INTO users (name) VALUES ('a', 'b')", "2 value(s) for 1 column(s)");
+    fails(&db, "INSERT INTO users (id, name) VALUES (1, 'x')", "UNIQUE constraint failed: users.id");
+    fails(&db, "INSERT INTO users (name, email) VALUES ('e', 'a@x')", "UNIQUE constraint failed: users.email");
+    fails(&db, "INSERT INTO users (age) VALUES (3)", "NOT NULL constraint failed: users.name");
+    fails(&db, "INSERT INTO users (name, age) VALUES ('z', 'old')", "cannot store TEXT value in INTEGER column users.age");
+    fails(&db, "INSERT INTO users (name, age) VALUES ('z', 1.5)", "cannot store REAL value in INTEGER column users.age");
+    fails(&db, "INSERT INTO users (name) VALUES ('a', 'b')", "2 values for 1 columns");
     assert_eq!(q(&db, "SELECT count(*) FROM users"), vec![vec![i(4)]]);
 
     assert_eq!(q(&db, "UPDATE users SET age = age + 1 WHERE age IS NOT NULL RETURNING id, age"), vec![vec![i(1), i(31)], vec![i(2), i(26)]]);
     // every row moves onto its neighbour's old key: checked at the end of the statement
     assert_eq!(q(&db, "UPDATE users SET id = id + 1"), vec![vec![i(4)]]);
     assert_eq!(q(&db, "SELECT id FROM users ORDER BY id"), vec![vec![i(2)], vec![i(3)], vec![i(11)], vec![i(12)]]);
-    fails(&db, "UPDATE users SET email = 'b@x' WHERE name = 'amy'", "unique index users_email_key");
+    fails(&db, "UPDATE users SET email = 'b@x' WHERE name = 'amy'", "UNIQUE constraint failed: users.email");
     assert_eq!(q(&db, "SELECT email FROM users WHERE name = 'amy'"), vec![vec![t("a@x")]]);
     assert_eq!(q(&db, "DELETE FROM users WHERE name LIKE 'c%' RETURNING name"), vec![vec![t("cat")]]);
 
@@ -178,7 +177,7 @@ fn tables_hold_typed_rows_under_constraints() {
     q(&db, "ALTER TABLE users ADD COLUMN note TEXT DEFAULT 'n/a'");
     q(&db, "INSERT INTO users (name, note) VALUES ('eve', 'hi')");
     assert_eq!(q(&db, "SELECT name, note FROM users ORDER BY id"), vec![vec![t("new"), t("n/a")], vec![t("dan"), t("n/a")], vec![t("eve"), t("hi")]]);
-    fails(&db, "ALTER TABLE users ADD COLUMN must INTEGER NOT NULL", "needs a DEFAULT");
+    fails(&db, "ALTER TABLE users ADD COLUMN must INTEGER NOT NULL", "Cannot add a NOT NULL column with default value NULL");
 
     // a composite key, other types
     q(&db, "CREATE TABLE kv (k1 TEXT, k2 INTEGER, v JSON, ok BOOLEAN, raw BLOB, emb VECTOR(2), PRIMARY KEY (k1, k2))");
@@ -186,7 +185,7 @@ fn tables_hold_typed_rows_under_constraints() {
     assert_eq!(q(&db, "SELECT json_extract(v, '$.x[1]'), ok, raw, vector_distance(emb, [0, 0]) FROM kv WHERE k1 = 'a' AND k2 = 1"), vec![vec![i(2), Value::Bool(true), Value::Blob(vec![0, 255]), f(1.0)]]);
     assert_eq!(q(&db, "SELECT k2 FROM kv WHERE k1 = 'a' AND k2 > 1"), vec![vec![i(2)]]);
     assert_eq!(q(&db, "SELECT k1, k2 FROM kv WHERE ok IS NULL"), vec![vec![t("b"), i(1)]]);
-    fails(&db, "INSERT INTO kv VALUES ('a', 1, NULL, NULL, NULL, NULL)", "primary key already exists");
+    fails(&db, "INSERT INTO kv VALUES ('a', 1, NULL, NULL, NULL, NULL)", "UNIQUE constraint failed: kv.");
     fails(&db, "INSERT INTO kv VALUES ('c', 1, 'not json', NULL, NULL, NULL)", "not JSON");
     fails(&db, "INSERT INTO kv VALUES ('c', 1, NULL, NULL, NULL, [1, 2, 3])", "3 dimensions for VECTOR(2)");
     fails(&db, "CREATE TABLE bad (v JSON PRIMARY KEY)", "cannot be part of the primary key");
@@ -194,12 +193,12 @@ fn tables_hold_typed_rows_under_constraints() {
     // SQLite and PostgreSQL)
     q(&db, "CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE); INSERT INTO c VALUES (1, 10, 100), (2, 20, 200)");
     q(&db, "INSERT INTO c VALUES (1, 11, 200) ON CONFLICT (id) DO UPDATE SET a = excluded.a");
-    fails(&db, "INSERT INTO c VALUES (3, 11, 200) ON CONFLICT (id) DO UPDATE SET a = excluded.a", "unique index c_u_key");
+    fails(&db, "INSERT INTO c VALUES (3, 11, 200) ON CONFLICT (id) DO UPDATE SET a = excluded.a", "UNIQUE constraint failed: c.u");
     q(&db, "INSERT INTO c VALUES (3, 12, 200) ON CONFLICT (u) DO UPDATE SET a = excluded.a");
     assert_eq!(q(&db, "INSERT INTO c VALUES (3, 11, 200) ON CONFLICT DO NOTHING"), vec![vec![i(0)]]);
-    fails(&db, "INSERT INTO c VALUES (3, 11, 200) ON CONFLICT (id) DO NOTHING", "unique index c_u_key");
-    fails(&db, "INSERT INTO c VALUES (1, 11, 300) ON CONFLICT (u) DO NOTHING", "primary key already exists");
-    fails(&db, "INSERT INTO c VALUES (1, 1, 1) ON CONFLICT (a) DO NOTHING", "no primary key or unique index");
+    fails(&db, "INSERT INTO c VALUES (3, 11, 200) ON CONFLICT (id) DO NOTHING", "UNIQUE constraint failed: c.u");
+    fails(&db, "INSERT INTO c VALUES (1, 11, 300) ON CONFLICT (u) DO NOTHING", "UNIQUE constraint failed: c.id");
+    fails(&db, "INSERT INTO c VALUES (1, 1, 1) ON CONFLICT (a) DO NOTHING", "does not match any PRIMARY KEY or UNIQUE constraint");
     assert_eq!(q(&db, "INSERT INTO c VALUES (1, 500, 100) ON CONFLICT (id) DO UPDATE SET a = c.a + excluded.a WHERE excluded.a > 1000"), vec![vec![i(0)]]);
     assert_eq!(q(&db, "SELECT * FROM c ORDER BY id"), vec![vec![i(1), i(11), i(100)], vec![i(2), i(12), i(200)]]);
     q(&db, "DROP TABLE c");
@@ -219,8 +218,8 @@ fn a_transaction_sees_its_own_changes_and_nobody_else_does() {
     assert_eq!(db.sql_committed(all, &[]).unwrap()[0].rows, vec![vec![i(1), t("a")]]);
     assert!(db.sql_committed("INSERT INTO t VALUES (9, 'x')", &[]).is_err());
     // a statement that fails changes nothing, and the transaction goes on
-    fails(&db, "INSERT INTO t VALUES (3, 'c'), (2, 'dup')", "primary key already exists");
-    fails(&db, "UPDATE t SET id = 2", "primary key already exists");
+    fails(&db, "INSERT INTO t VALUES (3, 'c'), (2, 'dup')", "UNIQUE constraint failed: t.id");
+    fails(&db, "UPDATE t SET id = 2", "UNIQUE constraint failed: t.id");
     assert_eq!(q(&db, all), vec![vec![i(1), t("A")], vec![i(2), t("b")]]);
     q(&db, "DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 'again')");
     assert_eq!(q(&db, "SELECT v FROM t WHERE id = 1"), vec![vec![t("again")]]);
@@ -331,20 +330,28 @@ fn queries_join_group_order_and_nest() {
     assert_eq!(r[0].rows, vec![vec![t("bo")], vec![t("di")]]);
     assert_eq!(db.sql("SELECT e.name AS who, salary * 2 FROM emp e LIMIT 0", &[]).unwrap()[0].columns, vec!["who", "salary * 2"]);
 
-    fails(&db, "SELECT nope FROM emp", "unknown column nope");
+    fails(&db, "SELECT nope FROM emp", "no such column: nope");
     fails(&db, "SELECT name FROM emp e JOIN dept d ON d.id = e.dept", "column name is ambiguous");
-    fails(&db, "SELECT name FROM emp WHERE name = 1", "cannot compare TEXT with INTEGER");
+    // (a number beside a column of texts is its text, a text beside a column of numbers the
+    // number it is, as in SQLite; a text that is none is greater than every number)
+    assert!(q(&db, "SELECT name FROM emp WHERE name = 1").is_empty());
+    assert!(q(&db, "SELECT name FROM emp WHERE id = 'x'").is_empty());
+    assert_eq!(q(&db, "SELECT name FROM emp WHERE id = '2'"), vec![vec![t("bo")]]);
     fails(&db, "SELECT name FROM emp WHERE count(*) > 1", "is an aggregate and cannot be used here");
-    fails(&db, "SELECT name, count(*) FROM emp GROUP BY dept", "must appear in GROUP BY");
+    // (a column that is no key: of the first row of the group, or of the one with the extreme)
+    assert_eq!(q(&db, "SELECT name, count(*) FROM emp GROUP BY dept HAVING dept = 1"), vec![vec![t("ann"), i(2)]]);
+    assert_eq!(q(&db, "SELECT name, min(salary) FROM emp"), vec![vec![t("ed"), f(50.0)]]);
     fails(&db, "SELECT sum(count(*)) FROM emp", "cannot be nested");
-    fails(&db, "SELECT 1 / (id - 1) FROM emp", "division by zero");
-    fails(&db, "SELECT (SELECT id FROM emp)", "returned 5 rows");
-    fails(&db, "SELECT name FROM emp WHERE salary", "a condition must be BOOLEAN");
-    fails(&db, "SELECT 9223372036854775807 + 1", "integer overflow");
+    assert_eq!(q(&db, "SELECT 1 / (id - 1) FROM emp WHERE id < 3 ORDER BY id"), vec![vec![Value::Null], vec![i(1)]]);
+    assert_eq!(q(&db, "SELECT (SELECT id FROM emp ORDER BY id)"), vec![vec![i(1)]]);
+    assert!(q(&db, "SELECT name FROM emp WHERE name").is_empty());
+    assert_eq!(q(&db, "SELECT 9223372036854775807 + 1"), vec![vec![f(9.223_372_036_854_775_8e18)]]);
     fails(&db, "SELECT id FROM emp UNION SELECT id, name FROM emp", "1 and 2 columns");
     fails(&db, "SELECT * FROM emp e JOIN emp e ON 1 = 1", "appears twice in FROM");
-    fails(&db, "INSERT INTO emp (nope) VALUES (1)", "no such column nope");
-    fails(&db, "UPDATE emp SET name = 'x', name = 'y'", "set twice");
+    fails(&db, "INSERT INTO emp (nope) VALUES (1)", "table emp has no column named nope");
+    // (as in SQLite, the last value a column is set to is the one it gets)
+    db.sql("UPDATE emp SET name = 'x', name = 'y' WHERE id = 1", &[]).unwrap();
+    assert_eq!(db.sql("SELECT name FROM emp WHERE id = 1", &[]).unwrap()[0].rows, vec![vec![Value::Text("y".into())]]);
 }
 
 #[test]
@@ -386,8 +393,8 @@ fn indexes_change_the_path_not_the_answer() {
     assert!(steps(probes[10]).contains("i: join by index items_cat"), "{}", steps(probes[10]));
     assert!(steps("SELECT id FROM items WHERE price = 7").contains("full scan"));
 
-    fails(&db, "INSERT INTO items VALUES (900, 'c1', 1, 's5')", "unique index items_sku");
-    fails(&db, "CREATE UNIQUE INDEX bad ON items (cat)", "two rows have the same values");
+    fails(&db, "INSERT INTO items VALUES (900, 'c1', 1, 's5')", "UNIQUE constraint failed: items.sku");
+    fails(&db, "CREATE UNIQUE INDEX bad ON items (cat)", "UNIQUE constraint failed: items.cat");
     fails(&db, "CREATE INDEX items_sku ON items (cat)", "already exists");
     q(&db, "UPDATE items SET cat = 'zz' WHERE id = 3; DELETE FROM items WHERE id = 13");
     assert_eq!(q(&db, "SELECT id FROM items WHERE cat = 'zz'"), vec![vec![i(3)]]);
@@ -396,7 +403,7 @@ fn indexes_change_the_path_not_the_answer() {
     q(&db, "BEGIN; INSERT INTO items VALUES (901, 'zz', 5, 's901'); DELETE FROM items WHERE id = 3");
     assert_eq!(q(&db, "SELECT id FROM items WHERE cat = 'zz'"), vec![vec![i(901)]]);
     assert_eq!(q(&db, "SELECT id FROM items WHERE sku = 's901'"), vec![vec![i(901)]]);
-    fails(&db, "INSERT INTO items VALUES (902, 'zz', 5, 's901')", "unique index items_sku");
+    fails(&db, "INSERT INTO items VALUES (902, 'zz', 5, 's901')", "UNIQUE constraint failed: items.sku");
     q(&db, "ROLLBACK");
     assert_eq!(q(&db, "SELECT id FROM items WHERE cat = 'zz'"), vec![vec![i(3)]]);
     q(&db, "CHECKPOINT");
@@ -460,6 +467,11 @@ fn a_retrieval_joins_tables_before_its_top_k() {
     assert_eq!(r.rows, vec![vec![t("d02#1#0"), t("b")], vec![t("d30#1#1"), t("a")]]);
     assert_eq!(r.eligible, Some(2));
 
+    // a condition no missing row passes makes the LEFT JOIN a JOIN: it filters before the top k
+    let joined = |kind: &str| run(&format!("SELECT r.chunk_id, m.cat FROM retrieve(mode => 'dense', vector => $1) r {kind} JOIN meta m ON m.doc = r.doc_id WHERE m.cat = 'x' LIMIT 4"));
+    assert_eq!(joined("LEFT").rows, joined("INNER").rows);
+    assert_eq!(joined("LEFT").rows.len(), 4);
+
     let why = run("WHY NOT 'd00#1#0' SELECT r.doc_id FROM retrieve(mode => 'dense', vector => $1) r JOIN meta m ON m.doc = r.doc_id WHERE m.cat = 'x' LIMIT 4");
     assert_eq!(why.rows[0][0], t("FILTER"));
     let why = run("WHY NOT 'd11#1#0' SELECT r.doc_id FROM retrieve(mode => 'dense', vector => $1) r JOIN meta m ON m.doc = r.doc_id WHERE m.cat = 'x' LIMIT 4");
@@ -468,16 +480,17 @@ fn a_retrieval_joins_tables_before_its_top_k() {
     assert!(format!("{:?}", explain.rows[0][4]).contains("the joined tables allow 9 document(s)"), "{:?}", explain.rows[0][4]);
 
     for (sql, what) in [
-        ("SELECT 1 FROM retrieve(mode => 'dense', vector => $1) r LEFT JOIN meta m ON m.doc = r.doc_id WHERE m.cat = 'x'", "would filter after the top k"),
+        ("SELECT 1 FROM retrieve(mode => 'dense', vector => $1) r LEFT JOIN meta m ON m.doc = r.doc_id WHERE m.cat IS NULL", "would filter after the top k"),
         ("SELECT 1 FROM retrieve(mode => 'dense', vector => $1) r JOIN meta m ON m.owner = r.year", "cannot be applied before the top k"),
         ("SELECT 1 FROM retrieve(mode => 'dense', vector => $1) r WHERE r.version > 0", "cannot be applied before the top k"),
         ("SELECT 1 FROM meta m JOIN retrieve(mode => 'dense', vector => $1) r ON m.doc = r.doc_id", "must be the first item in FROM"),
         ("SELECT m.cat, count(*) FROM retrieve(mode => 'dense', vector => $1) r JOIN meta m ON m.doc = r.doc_id GROUP BY m.cat", "put it in a subquery"),
-        ("SELECT 1 FROM retrieve(mode => 'dense', vector => $1) r WHERE r.doc_id = 5", "doc_id and chunk_id are TEXT"),
     ] {
         let e = db.sql(sql, &query).unwrap_err().to_string();
         assert!(e.contains(what), "{sql}: {e}");
     }
+    // (a number beside doc_id, a text, is compared as its text, as SQLite compares it)
+    assert!(db.sql("SELECT 1 FROM retrieve(mode => 'dense', vector => $1) r WHERE r.doc_id = 5", &query).unwrap()[0].rows.is_empty());
 }
 
 #[test]
@@ -515,7 +528,7 @@ fn tables_survive_checkpoints_replay_and_a_budget() {
         assert_eq!(q(&db, "SELECT count(*) FROM notes WHERE tag = 'tag3'"), vec![vec![i(286)]]);
         assert_eq!(q(&db, "SELECT length(body) FROM notes WHERE id = 300"), vec![vec![i(6000)]]);
         assert_eq!(q(&db, "SELECT k FROM later WHERE v = 1.5"), vec![vec![t("a")]]);
-        fails(&db, "INSERT INTO later VALUES ('b', 1.5)", "unique index later_v");
+        fails(&db, "INSERT INTO later VALUES ('b', 1.5)", "UNIQUE constraint failed: later.v");
         fails(&db, "SELECT * FROM gone", "no such table");
         let names: Vec<Value> = q(&db, "SELECT tables()").into_iter().map(|r| r[0].clone()).collect();
         assert_eq!(names, vec![t("later"), t("notes")]);
@@ -857,8 +870,15 @@ fn order_by_with_a_limit_reads_no_more_than_it_needs() {
     has(rare, &["read in the order of index orders_created", "given up after 1024 entries (only 0 row(s) of 5 found)", "orders: full scan (12000 rows)", "sort: the first 5 of 10 row(s) kept"], &[]);
     assert_eq!(ids(rare), vec![11990, 11991, 11992, 11993, 11994]);
     // more rows than following an index is worth, or no LIMIT at all
-    has("SELECT id FROM orders ORDER BY created LIMIT 5000", &["full scan (12000 rows)", "sort: the first 5000 of 12000 row(s) kept"], &["in the order of"]);
-    has("SELECT id FROM orders ORDER BY created", &["full scan (12000 rows)", "sort: 12000 row(s)"], &["in the order of"]);
+    has("SELECT id, amount FROM orders ORDER BY created LIMIT 5000", &["full scan (12000 rows)", "sort: the first 5000 of 12000 row(s) kept"], &["in the order of"]);
+    has("SELECT id, amount FROM orders ORDER BY created", &["full scan (12000 rows)", "sort: 12000 row(s)"], &["in the order of"]);
+    // ... but where the index holds all that is read, its rows are not looked up
+    has("SELECT id FROM orders ORDER BY created", &["in the order of index orders_created, without the table", "12000 read, nothing to sort"], &["sort:", "full scan"]);
+    has("SELECT customer, created, id FROM orders WHERE customer = 7 AND created > 10", &["read by index orders_customer (1 equal column(s) and a range), without the table"], &["full scan"]);
+    assert_eq!(q(&db, "SELECT customer, created, id FROM orders WHERE customer = 7 AND created BETWEEN 70 AND 110"), vec![vec![i(7), i(78), i(157)], vec![i(7), i(103), i(207)]]);
+    has("SELECT max(customer), count(created) FROM orders", &["orders: full scan of index orders_customer (12000 rows), without the table"], &[]);
+    assert_eq!(q(&db, "SELECT max(customer), count(created) FROM orders"), vec![vec![i(49), i(11_960)]]);
+    has("SELECT count(*) FROM orders", &["the table knows how many rows it has (12000)"], &["scan"]);
     // no key holds the order: every row is read, ten are kept
     has("SELECT id FROM orders ORDER BY amount DESC, id LIMIT 10", &["full scan (12000 rows)", "sort: the first 10 of 12000 row(s) kept"], &[]);
     assert_eq!(ids("SELECT id FROM orders ORDER BY amount DESC, id LIMIT 3"), vec![27, 1027, 2027]);
@@ -880,9 +900,13 @@ fn question_marks_are_parameters_in_order() {
     db.sql("INSERT INTO p VALUES (?, ?); UPDATE p SET b = ? WHERE a = ?", &[i(3), t("z"), t("w"), i(1)]).unwrap();
     assert_eq!(q(&db, "SELECT b FROM p ORDER BY a"), vec![vec![t("w")], vec![t("y")], vec![t("z")]]);
     // one way or the other in a text
-    for sql in ["SELECT ? + $1", "SELECT $1 + ?"] {
-        assert!(db.sql(sql, &[i(1)]).unwrap_err().to_string().contains("not both"), "{sql}");
+    for sql in ["SELECT ? + $1", "SELECT $1 + ?", "SELECT ? + :a"] {
+        assert!(db.sql(sql, &[i(1)]).unwrap_err().to_string().contains("in one way"), "{sql}");
     }
+    // a name is one place wherever it stands
+    assert_eq!(db.sql("SELECT :a + :b + :a", &[i(1), i(5)]).unwrap().pop().unwrap().rows, vec![vec![i(7)]]);
+    assert_eq!(crate::sql::parameters("SELECT :a + @b + $c + :a; SELECT :d").unwrap(), crate::sql::Parameters { names: ["a", "b", "c", "d"].map(String::from).to_vec(), count: 4 });
+    assert_eq!(crate::sql::parameters("SELECT $3").unwrap().count, 3);
     assert!(db.sql("SELECT ?, ?", &[i(1)]).unwrap_err().to_string().contains("parameter $2 is not bound"));
     // inside a string it is a character
     assert_eq!(db.sql("SELECT 'why?' || ?", &[t("!")]).unwrap().pop().unwrap().rows, vec![vec![t("why?!")]]);

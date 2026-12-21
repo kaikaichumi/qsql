@@ -1,0 +1,787 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Constraints and the exact texts of their errors: NOT NULL, UNIQUE, PRIMARY KEY, CHECK, their
+# ON CONFLICT clauses; DEFAULT; generated columns; STRICT and WITHOUT ROWID tables.
+
+## NOT NULL
+CREATE TABLE nn (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b INTEGER NOT NULL DEFAULT 5, c TEXT);
+----
+ok
+
+INSERT INTO nn (a) VALUES ('x');
+----
+changes 1
+
+INSERT INTO nn (a, b) VALUES (NULL, 1);
+----
+error: NOT NULL constraint failed: nn.a
+
+INSERT INTO nn (a, b) VALUES ('y', NULL);
+----
+error: NOT NULL constraint failed: nn.b
+
+INSERT INTO nn (c) VALUES ('z');
+----
+error: NOT NULL constraint failed: nn.a
+
+UPDATE nn SET a = NULL;
+----
+error: NOT NULL constraint failed: nn.a
+
+INSERT OR IGNORE INTO nn (a) VALUES (NULL);
+----
+changes 0
+
+INSERT OR REPLACE INTO nn (a, b) VALUES ('r', NULL);
+----
+changes 1
+
+SELECT id, a, b FROM nn ORDER BY id;
+----
+1 "x" 5
+2 "r" 5
+
+UPDATE OR IGNORE nn SET a = NULL;
+----
+changes 0
+
+SELECT count(*) FROM nn WHERE a IS NULL;
+----
+0
+
+CREATE TABLE nn2 (a TEXT NOT NULL ON CONFLICT IGNORE, b TEXT);
+----
+ok
+
+INSERT INTO nn2 VALUES (NULL, 'skipped'), ('kept', 'k');
+----
+changes 1
+
+SELECT a, b FROM nn2;
+----
+"kept" "k"
+
+CREATE TABLE nn3 (a TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'dflt');
+----
+ok
+
+INSERT INTO nn3 VALUES (NULL);
+----
+changes 1
+
+SELECT a FROM nn3;
+----
+"dflt"
+
+## UNIQUE and PRIMARY KEY
+CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE, a INTEGER, b INTEGER, UNIQUE (a, b));
+----
+ok
+
+INSERT INTO u VALUES (1, 'a@x', 1, 1), (2, 'b@x', 1, 2), (3, NULL, NULL, 1), (4, NULL, NULL, 1);
+----
+changes 4
+
+INSERT INTO u VALUES (5, 'a@x', 9, 9);
+----
+error: UNIQUE constraint failed: u.email
+
+INSERT INTO u VALUES (5, 'c@x', 1, 2);
+----
+error: UNIQUE constraint failed: u.a, u.b
+
+INSERT INTO u VALUES (1, 'd@x', 7, 7);
+----
+error: UNIQUE constraint failed: u.id
+
+UPDATE u SET email = 'b@x' WHERE id = 1;
+----
+error: UNIQUE constraint failed: u.email
+
+UPDATE u SET a = 1, b = 1 WHERE id = 2;
+----
+error: UNIQUE constraint failed: u.a, u.b
+
+UPDATE u SET id = 2 WHERE id = 1;
+----
+error: UNIQUE constraint failed: u.id
+
+SELECT id, email, a, b FROM u ORDER BY id;
+----
+1 "a@x" 1 1
+2 "b@x" 1 2
+3 NULL NULL 1
+4 NULL NULL 1
+
+CREATE TABLE pk2 (x TEXT, y INTEGER, v TEXT, PRIMARY KEY (x, y));
+----
+ok
+
+INSERT INTO pk2 VALUES ('a', 1, 'one'), ('a', 2, 'two'), ('b', 1, 'three');
+----
+changes 3
+
+INSERT INTO pk2 VALUES ('a', 1, 'again');
+----
+error: UNIQUE constraint failed: pk2.x, pk2.y
+
+SELECT x, y, v FROM pk2 ORDER BY x, y;
+----
+"a" 1 "one"
+"a" 2 "two"
+"b" 1 "three"
+
+CREATE TABLE pkt (code TEXT PRIMARY KEY, n INTEGER);
+----
+ok
+
+INSERT INTO pkt VALUES ('k', 1);
+----
+changes 1
+
+INSERT INTO pkt VALUES ('k', 2);
+----
+error: UNIQUE constraint failed: pkt.code
+
+INSERT INTO pkt VALUES ('K', 3);
+----
+changes 1
+
+INSERT INTO pkt VALUES (NULL, 4);
+----
+changes 1
+---- qsql meant: a key column that is no INTEGER PRIMARY KEY takes no NULL (SQLite lets one in, for an old bug of its own)
+error: NOT NULL constraint failed: pkt.code
+
+SELECT code, n FROM pkt WHERE code IS NOT NULL ORDER BY code;
+----
+"K" 3
+"k" 1
+
+CREATE TABLE unc (t TEXT COLLATE NOCASE UNIQUE);
+----
+ok
+
+INSERT INTO unc VALUES ('Abc');
+----
+changes 1
+
+INSERT INTO unc VALUES ('ABC');
+----
+error: UNIQUE constraint failed: unc.t
+
+INSERT INTO unc VALUES ('abd');
+----
+changes 1
+
+SELECT t FROM unc ORDER BY t;
+----
+"Abc"
+"abd"
+
+CREATE TABLE uidx (a INTEGER, b TEXT);
+----
+ok
+
+CREATE UNIQUE INDEX uidx_ab ON uidx (a, b);
+----
+ok
+
+INSERT INTO uidx VALUES (1, 'x'), (1, 'y');
+----
+changes 2
+
+INSERT INTO uidx VALUES (1, 'x');
+----
+error: UNIQUE constraint failed: uidx.a, uidx.b
+
+CREATE UNIQUE INDEX uidx_lower ON uidx (lower(b));
+----
+ok
+
+INSERT INTO uidx VALUES (2, 'X');
+----
+error: UNIQUE constraint failed: index 'uidx_lower'
+
+CREATE TABLE dupes (a INTEGER);
+----
+ok
+
+INSERT INTO dupes VALUES (1), (1);
+----
+changes 2
+
+CREATE UNIQUE INDEX dupes_a ON dupes (a);
+----
+error: UNIQUE constraint failed: dupes.a
+
+SELECT count(*) FROM dupes;
+----
+2
+
+## ON CONFLICT of the constraints
+CREATE TABLE oc (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, u TEXT UNIQUE ON CONFLICT IGNORE, v TEXT);
+----
+ok
+
+INSERT INTO oc VALUES (1, 'a', 'first');
+----
+changes 1
+
+INSERT INTO oc VALUES (1, 'b', 'replaced');
+----
+changes 1
+
+INSERT INTO oc VALUES (2, 'b', 'ignored');
+----
+changes 0
+
+INSERT INTO oc VALUES (3, 'c', 'third');
+----
+changes 1
+
+SELECT id, u, v FROM oc ORDER BY id;
+----
+1 "b" "replaced"
+3 "c" "third"
+
+INSERT OR ABORT INTO oc VALUES (4, 'c', 'aborted');
+----
+error: UNIQUE constraint failed: oc.u
+
+INSERT OR FAIL INTO oc VALUES (1, 'z', 'fail');
+----
+error: UNIQUE constraint failed: oc.id
+
+SELECT id, u, v FROM oc ORDER BY id;
+----
+1 "b" "replaced"
+3 "c" "third"
+
+CREATE TABLE ocf (a INTEGER UNIQUE ON CONFLICT FAIL);
+----
+ok
+
+INSERT INTO ocf VALUES (1), (2);
+----
+changes 2
+
+INSERT INTO ocf VALUES (3), (1), (4);
+----
+error: UNIQUE constraint failed: ocf.a
+
+SELECT a FROM ocf ORDER BY a;
+----
+1
+2
+3
+
+CREATE TABLE ocr (a INTEGER UNIQUE ON CONFLICT ROLLBACK);
+----
+ok
+
+INSERT INTO ocr VALUES (1);
+----
+changes 1
+
+BEGIN;
+----
+ok
+
+INSERT INTO ocr VALUES (2);
+----
+changes 1
+
+INSERT INTO ocr VALUES (1);
+----
+error: UNIQUE constraint failed: ocr.a
+
+COMMIT;
+----
+error: cannot commit - no transaction is active
+
+SELECT a FROM ocr ORDER BY a;
+----
+1
+
+## CHECK
+CREATE TABLE ck (id INTEGER PRIMARY KEY, n INTEGER CHECK (n > 0), m INTEGER, CONSTRAINT ordered CHECK (m IS NULL OR m > n), CHECK (n < 100));
+----
+ok
+
+INSERT INTO ck VALUES (1, 5, 6);
+----
+changes 1
+
+INSERT INTO ck VALUES (2, -1, NULL);
+----
+error: CHECK constraint failed: n > 0
+
+INSERT INTO ck VALUES (3, 5, 4);
+----
+error: CHECK constraint failed: ordered
+
+INSERT INTO ck VALUES (4, 150, 200);
+----
+error: CHECK constraint failed: n < 100
+
+INSERT INTO ck VALUES (5, NULL, NULL);
+----
+changes 1
+
+UPDATE ck SET n = 0 WHERE id = 1;
+----
+error: CHECK constraint failed: n > 0
+
+UPDATE ck SET m = 1 WHERE id = 1;
+----
+error: CHECK constraint failed: ordered
+
+INSERT OR IGNORE INTO ck VALUES (6, -5, NULL), (7, 7, 8);
+----
+changes 1
+
+INSERT OR REPLACE INTO ck VALUES (8, -5, NULL);
+----
+error: CHECK constraint failed: n > 0
+
+SELECT id, n, m FROM ck ORDER BY id;
+----
+1 5 6
+5 NULL NULL
+7 7 8
+
+CREATE TABLE ck2 (a TEXT CHECK (length(a) <= 3), b TEXT CHECK (b IN ('x', 'y')));
+----
+ok
+
+INSERT INTO ck2 VALUES ('abcd', 'x');
+----
+error: CHECK constraint failed: length(a) <= 3
+
+INSERT INTO ck2 VALUES ('abc', 'z');
+----
+error: CHECK constraint failed: b IN ('x', 'y')
+
+INSERT INTO ck2 VALUES ('ab', 'y');
+----
+changes 1
+
+CREATE TABLE ck3 (a INTEGER, CONSTRAINT "positive a" CHECK (a > 0));
+----
+ok
+
+INSERT INTO ck3 VALUES (0);
+----
+error: CHECK constraint failed: positive a
+
+CREATE TABLE ck4 (a INTEGER CONSTRAINT small CHECK (a < 10) CONSTRAINT big CHECK (a > 5));
+----
+ok
+
+INSERT INTO ck4 VALUES (3);
+----
+error: CHECK constraint failed: big
+
+INSERT INTO ck4 VALUES (30);
+----
+error: CHECK constraint failed: small
+
+INSERT INTO ck4 VALUES (7);
+----
+changes 1
+
+SELECT a FROM ck4;
+----
+7
+
+## DEFAULT
+CREATE TABLE df (id INTEGER PRIMARY KEY, a TEXT DEFAULT 'x', b INTEGER DEFAULT (1 + 2), c REAL DEFAULT -1.5, d TEXT DEFAULT NULL, e BLOB DEFAULT x'00ff', f INTEGER DEFAULT +7, g TEXT DEFAULT 'it''s');
+----
+ok
+
+INSERT INTO df (id) VALUES (1);
+----
+changes 1
+
+INSERT INTO df DEFAULT VALUES;
+----
+changes 1
+
+INSERT INTO df (id, a, b) VALUES (3, DEFAULT, 9);
+----
+error: near "DEFAULT": syntax error
+
+SELECT id, a, b, c, d, e, f, g FROM df ORDER BY id;
+----
+1 "x" 3 -1.5 NULL x'00ff' 7 "it's"
+2 "x" 3 -1.5 NULL x'00ff' 7 "it's"
+
+CREATE TABLE df2 (a TEXT DEFAULT CURRENT_DATE, b TEXT DEFAULT CURRENT_TIME, c TEXT DEFAULT CURRENT_TIMESTAMP, n INTEGER);
+----
+ok
+
+INSERT INTO df2 (n) VALUES (1);
+----
+changes 1
+
+SELECT length(a), length(b), length(c), a = date(c), b = time(c) FROM df2;
+----
+10 8 19 1 1
+
+CREATE TABLE df3 (a INTEGER DEFAULT (abs(-4)), b TEXT DEFAULT ('a' || 'b'), c INTEGER DEFAULT TRUE);
+----
+ok
+
+INSERT INTO df3 DEFAULT VALUES;
+----
+changes 1
+
+SELECT a, b, c FROM df3;
+----
+4 "ab" 1
+
+CREATE TABLE df4 (a INTEGER DEFAULT (random()));
+----
+ok
+
+CREATE TABLE df5 (a INTEGER DEFAULT b);
+----
+ok
+---- qsql known: a constant DEFAULT that the column's type does not take is refused; SQLite keeps the text in a column of INTEGER (sql/schema.rs, column_def; value.rs, Type::store)
+error: df5.a: the default is cannot store TEXT value in INTEGER column
+
+CREATE TABLE df6 (a TEXT DEFAULT b, b DEFAULT "q" NOT NULL, c DEFAULT yes, d DEFAULT true, e DEFAULT ((2)), f DEFAULT ( 1 + 1 ));
+----
+ok
+
+INSERT INTO df6 DEFAULT VALUES;
+----
+changes 1
+
+SELECT a, b, c, d, typeof(d), e, f FROM df6;
+----
+"b" "q" "yes" 1 "integer" 2 2
+
+PRAGMA table_info(df6);
+----
+0 "a" "TEXT" 0 "b" 0
+1 "b" "" 1 "\"q\"" 0
+2 "c" "" 0 "yes" 0
+3 "d" "" 0 "true" 0
+4 "e" "" 0 "(2)" 0
+5 "f" "" 0 "1 + 1" 0
+
+## generated columns
+CREATE TABLE gc (id INTEGER PRIMARY KEY, w INTEGER, h INTEGER, area INTEGER GENERATED ALWAYS AS (w * h) STORED, half AS (area / 2), label TEXT AS ('#' || id) VIRTUAL);
+----
+ok
+
+INSERT INTO gc (id, w, h) VALUES (1, 2, 3), (2, 4, 5), (3, NULL, 1);
+----
+changes 3
+
+SELECT id, area, half, label FROM gc ORDER BY id;
+----
+1 6 3 "#1"
+2 20 10 "#2"
+3 NULL NULL "#3"
+
+UPDATE gc SET w = 10 WHERE id = 1;
+----
+changes 1
+
+SELECT id, area, half FROM gc ORDER BY id;
+----
+1 30 15
+2 20 10
+3 NULL NULL
+
+SELECT id FROM gc WHERE area > 10 ORDER BY id;
+----
+1
+2
+
+INSERT INTO gc (id, w, h, area) VALUES (4, 1, 1, 1);
+----
+error: cannot INSERT into generated column "area"
+
+UPDATE gc SET area = 5;
+----
+error: cannot UPDATE generated column "area"
+
+INSERT INTO gc VALUES (5, 1, 1);
+----
+changes 1
+
+SELECT * FROM gc WHERE id = 2;
+----
+2 4 5 20 10 "#2"
+
+CREATE INDEX gc_area ON gc (area);
+----
+ok
+
+SELECT id FROM gc WHERE area = 20;
+----
+2
+
+CREATE TABLE gc2 (a INTEGER, b INTEGER AS (a + 1) CHECK (b < 10), c TEXT AS (upper(d)), d TEXT);
+----
+ok
+
+INSERT INTO gc2 (a, d) VALUES (1, 'x');
+----
+changes 1
+
+INSERT INTO gc2 (a, d) VALUES (9, 'y');
+----
+error: CHECK constraint failed: b < 10
+
+SELECT a, b, c, d FROM gc2;
+----
+1 2 "X" "x"
+
+CREATE TABLE gc3 (a INTEGER, b INTEGER AS (a * 2) UNIQUE);
+----
+ok
+
+INSERT INTO gc3 (a) VALUES (1), (2);
+----
+changes 2
+
+INSERT INTO gc3 (a) VALUES (1);
+----
+error: UNIQUE constraint failed: gc3.b
+
+CREATE TABLE gc4 (a INTEGER, b AS (a) NOT NULL);
+----
+ok
+
+INSERT INTO gc4 (a) VALUES (NULL);
+----
+error: NOT NULL constraint failed: gc4.b
+
+CREATE TABLE gc5 (a INTEGER, b AS (c), c AS (b));
+----
+error: generated column loop on "c"
+
+CREATE TABLE gc6 (a INTEGER PRIMARY KEY AS (1));
+----
+error: generated columns cannot be part of the PRIMARY KEY
+
+CREATE TABLE gc7 (a INTEGER, b AS (random()));
+----
+error: non-deterministic functions prohibited in generated columns
+
+## STRICT
+CREATE TABLE st (id INTEGER PRIMARY KEY, i INTEGER, r REAL, t TEXT, b BLOB, a ANY) STRICT;
+----
+ok
+
+INSERT INTO st VALUES (1, 1, 1.5, 'x', x'00', 'any');
+----
+changes 1
+
+INSERT INTO st VALUES (2, '2', 2, 'y', NULL, 3);
+----
+changes 1
+
+INSERT INTO st VALUES (3, 'x', 1.0, 'z', NULL, NULL);
+----
+error: cannot store TEXT value in INTEGER column st.i
+
+INSERT INTO st VALUES (4, 1.5, 1.0, 'z', NULL, NULL);
+----
+error: cannot store REAL value in INTEGER column st.i
+
+INSERT INTO st VALUES (5, 1, 'r', 'z', NULL, NULL);
+----
+error: cannot store TEXT value in REAL column st.r
+
+INSERT INTO st VALUES (6, 1, 1.0, 5, NULL, NULL);
+----
+changes 1
+
+INSERT INTO st VALUES (7, 1, 1.0, 'z', 'b', NULL);
+----
+error: cannot store TEXT value in BLOB column st.b
+
+INSERT INTO st VALUES (8, 3.0, '2.5', 'z', NULL, 1.5);
+----
+changes 1
+
+SELECT id, typeof(i), typeof(r), typeof(t), typeof(b), typeof(a) FROM st ORDER BY id;
+----
+1 "integer" "real" "text" "blob" "text"
+2 "integer" "real" "text" "null" "integer"
+6 "integer" "real" "text" "null" "null"
+8 "integer" "real" "text" "null" "real"
+
+UPDATE st SET i = 'q' WHERE id = 1;
+----
+error: cannot store TEXT value in INTEGER column st.i
+
+CREATE TABLE st2 (a FLOAT) STRICT;
+----
+error: unknown datatype for st2.a: "FLOAT"
+
+CREATE TABLE st3 (a) STRICT;
+----
+error: missing datatype for st3.a
+
+CREATE TABLE st4 (k TEXT PRIMARY KEY, v INT) STRICT, WITHOUT ROWID;
+----
+ok
+
+INSERT INTO st4 VALUES ('a', 1);
+----
+changes 1
+
+INSERT INTO st4 VALUES (NULL, 1);
+----
+error: NOT NULL constraint failed: st4.k
+
+SELECT k, v FROM st4;
+----
+"a" 1
+
+## WITHOUT ROWID
+CREATE TABLE wr (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
+----
+ok
+
+INSERT INTO wr VALUES ('b', 2), ('a', 1), ('c', 3);
+----
+changes 3
+
+INSERT INTO wr VALUES ('a', 9);
+----
+error: UNIQUE constraint failed: wr.k
+
+INSERT INTO wr VALUES (NULL, 9);
+----
+error: NOT NULL constraint failed: wr.k
+
+INSERT OR REPLACE INTO wr VALUES ('a', 10);
+----
+changes 1
+
+SELECT k, v FROM wr;
+----
+"a" 10
+"b" 2
+"c" 3
+
+SELECT k, v FROM wr ORDER BY k DESC;
+----
+"c" 3
+"b" 2
+"a" 10
+
+UPDATE wr SET k = 'z' WHERE k = 'b';
+----
+changes 1
+
+DELETE FROM wr WHERE v > 5;
+----
+changes 1
+
+SELECT k, v FROM wr ORDER BY k;
+----
+"c" 3
+"z" 2
+
+SELECT rowid FROM wr;
+----
+error: no such column: rowid
+
+CREATE TABLE wr2 (a INTEGER, b INTEGER, c TEXT, PRIMARY KEY (b, a)) WITHOUT ROWID;
+----
+ok
+
+INSERT INTO wr2 VALUES (1, 2, 'x'), (2, 1, 'y'), (1, 1, 'z');
+----
+changes 3
+
+SELECT a, b, c FROM wr2 ORDER BY b, a;
+----
+1 1 "z"
+2 1 "y"
+1 2 "x"
+
+INSERT INTO wr2 VALUES (1, 2, 'dup');
+----
+error: UNIQUE constraint failed: wr2.b, wr2.a
+
+CREATE TABLE wr3 (a INTEGER) WITHOUT ROWID;
+----
+error: PRIMARY KEY missing on table wr3
+
+CREATE TABLE wr4 (a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID;
+----
+ok
+
+INSERT INTO wr4 (b) VALUES ('no key');
+----
+error: NOT NULL constraint failed: wr4.a
+
+INSERT INTO wr4 VALUES (1, 'one');
+----
+changes 1
+
+SELECT a, b FROM wr4;
+----
+1 "one"
+
+## errors that name the table and column
+CREATE TABLE "my table" ("my col" INTEGER UNIQUE, other TEXT NOT NULL);
+----
+ok
+
+INSERT INTO "my table" VALUES (1, 'a');
+----
+changes 1
+
+INSERT INTO "my table" VALUES (1, 'b');
+----
+error: UNIQUE constraint failed: my table.my col
+
+INSERT INTO "my table" VALUES (2, NULL);
+----
+error: NOT NULL constraint failed: my table.other
+
+CREATE TABLE multi (a INTEGER, b INTEGER, c INTEGER, UNIQUE (a, b, c));
+----
+ok
+
+INSERT INTO multi VALUES (1, 2, 3);
+----
+changes 1
+
+INSERT INTO multi VALUES (1, 2, 3);
+----
+error: UNIQUE constraint failed: multi.a, multi.b, multi.c
+
+CREATE TABLE twoerr (a INTEGER NOT NULL, b INTEGER CHECK (b > 0));
+----
+ok
+
+INSERT INTO twoerr VALUES (NULL, 1);
+----
+error: NOT NULL constraint failed: twoerr.a
+
+INSERT INTO twoerr VALUES (1, 0);
+----
+error: CHECK constraint failed: b > 0
+
+CREATE TABLE t_main (a INTEGER UNIQUE);
+----
+ok
+
+INSERT INTO main.t_main VALUES (1);
+----
+changes 1
+
+INSERT INTO main.t_main VALUES (1);
+----
+error: UNIQUE constraint failed: t_main.a

@@ -1,0 +1,1569 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The schema: CREATE and DROP with IF [NOT] EXISTS, CREATE TABLE AS, temporary tables, ALTER
+# TABLE in all its forms (also renames that reach into views, triggers and indexes), indexes
+# (unique, partial, on expressions), sqlite_master and the PRAGMAs that describe tables.
+
+## CREATE and DROP
+CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'x', c REAL, UNIQUE (b, c));
+----
+ok
+
+CREATE TABLE t1 (z INTEGER);
+----
+error: table t1 already exists
+
+CREATE TABLE IF NOT EXISTS t1 (z INTEGER);
+----
+ok
+
+CREATE TABLE IF NOT EXISTS t2 (z INTEGER);
+----
+ok
+
+DROP TABLE t2;
+----
+ok
+
+DROP TABLE t2;
+----
+error: no such table: t2
+
+DROP TABLE IF EXISTS t2;
+----
+ok
+
+CREATE TABLE T1 (z INTEGER);
+----
+error: table T1 already exists
+
+CREATE TABLE sqlite_x (a INTEGER);
+----
+error: object name reserved for internal use: sqlite_x
+
+CREATE TABLE dup (a INTEGER, A TEXT);
+----
+error: duplicate column name: A
+
+CREATE TABLE nocols ();
+----
+error: near ")": syntax error
+
+CREATE TABLE twokeys (a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY);
+----
+error: table "twokeys" has more than one primary key
+
+CREATE TABLE main.t3 (a INTEGER);
+----
+ok
+
+SELECT type, name, tbl_name FROM sqlite_master WHERE name = 't3';
+----
+"table" "t3" "t3"
+
+DROP TABLE main.t3;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 't1';
+----
+"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'x', c REAL, UNIQUE (b, c))"
+
+SELECT type, name, tbl_name FROM sqlite_master ORDER BY name;
+----
+"index" "sqlite_autoindex_t1_1" "t1"
+"table" "t1" "t1"
+
+SELECT type, name, tbl_name FROM sqlite_schema ORDER BY name;
+----
+"index" "sqlite_autoindex_t1_1" "t1"
+"table" "t1" "t1"
+
+## CREATE TABLE AS
+CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT, score REAL, born TEXT);
+----
+ok
+
+INSERT INTO src VALUES (1, 'a', 1.5, '2000-01-01'), (2, 'b', NULL, NULL), (3, 'c', 3.0, '2001-02-03');
+----
+changes 3
+
+CREATE TABLE copy AS SELECT * FROM src;
+----
+ok
+
+SELECT id, name, score, born FROM copy ORDER BY id;
+----
+1 "a" 1.5 "2000-01-01"
+2 "b" NULL NULL
+3 "c" 3.0 "2001-02-03"
+
+SELECT sql FROM sqlite_master WHERE name = 'copy';
+----
+"CREATE TABLE copy(id INT,name TEXT,score REAL,born TEXT)"
+
+PRAGMA table_info(copy);
+----
+0 "id" "INT" 0 NULL 0
+1 "name" "TEXT" 0 NULL 0
+2 "score" "REAL" 0 NULL 0
+3 "born" "TEXT" 0 NULL 0
+
+CREATE TABLE agg AS SELECT count(*) AS n, max(score) AS top, group_concat(name) AS names, 1 + 1 AS two FROM src;
+----
+ok
+
+SELECT n, top, names, two FROM agg;
+----
+3 3.0 "a,b,c" 2
+
+PRAGMA table_info(agg);
+----
+0 "n" "" 0 NULL 0
+1 "top" "" 0 NULL 0
+2 "names" "" 0 NULL 0
+3 "two" "" 0 NULL 0
+
+CREATE TABLE empty_copy AS SELECT * FROM src WHERE 0;
+----
+ok
+
+SELECT count(*) FROM empty_copy;
+----
+0
+
+CREATE TABLE copy AS SELECT 1;
+----
+error: table copy already exists
+
+CREATE TABLE IF NOT EXISTS copy AS SELECT 1;
+----
+ok
+
+CREATE TABLE expr_copy AS SELECT id * 2, upper(name) FROM src;
+----
+ok
+
+PRAGMA table_info(expr_copy);
+----
+0 "id * 2" "" 0 NULL 0
+1 "upper(name)" "" 0 NULL 0
+
+SELECT sql FROM sqlite_master WHERE name IN ('agg', 'expr_copy', 'empty_copy') ORDER BY name;
+----
+"CREATE TABLE agg(n,top,names,two)"
+"CREATE TABLE empty_copy(\n  id INT,\n  name TEXT,\n  score REAL,\n  born TEXT\n)"
+"CREATE TABLE expr_copy(\"id * 2\",\"upper(name)\")"
+
+CREATE TABLE "cast copy" AS SELECT CAST(id AS TEXT) AS "key", CAST(score AS INTEGER) AS s, src.id, name AS Name, born AS name, id AS "select", CAST(score AS NUMERIC) AS n FROM src;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 'cast copy';
+----
+"CREATE TABLE \"cast copy\"(\n  \"key\" TEXT,\n  s INT,\n  id INT,\n  Name TEXT,\n  \"name:1\" TEXT,\n  \"select\" INT,\n  n NUM\n)"
+
+PRAGMA table_info("cast copy");
+----
+0 "key" "TEXT" 0 NULL 0
+1 "s" "INT" 0 NULL 0
+2 "id" "INT" 0 NULL 0
+3 "Name" "TEXT" 0 NULL 0
+4 "name:1" "TEXT" 0 NULL 0
+5 "select" "INT" 0 NULL 0
+6 "n" "NUM" 0 NULL 0
+
+SELECT "key", typeof("key"), s, id, Name, "name:1", "select" FROM "cast copy" ORDER BY "select";
+----
+"1" "text" 1 1 "a" "2000-01-01" 1
+"2" "text" NULL 2 "b" NULL 2
+"3" "text" 3 3 "c" "2001-02-03" 3
+
+DROP TABLE "cast copy";
+----
+ok
+
+## temporary tables
+CREATE TEMP TABLE tmp (a INTEGER PRIMARY KEY, b TEXT);
+----
+ok
+
+INSERT INTO tmp VALUES (1, 'x'), (2, 'y');
+----
+changes 2
+
+SELECT a, b FROM tmp ORDER BY a;
+----
+1 "x"
+2 "y"
+
+CREATE TEMPORARY TABLE tmp2 AS SELECT b FROM tmp;
+----
+ok
+
+SELECT b FROM tmp2 ORDER BY b;
+----
+"x"
+"y"
+
+SELECT name FROM sqlite_temp_master ORDER BY name;
+----
+"tmp"
+"tmp2"
+
+SELECT count(*) FROM sqlite_master WHERE name IN ('tmp', 'tmp2');
+----
+0
+
+DROP TABLE tmp;
+----
+ok
+
+DROP TABLE tmp2;
+----
+ok
+
+SELECT count(*) FROM sqlite_temp_master;
+----
+0
+
+CREATE TABLE temp.tq (id INTEGER PRIMARY KEY, v TEXT);
+----
+ok
+
+CREATE INDEX temp.tq_v ON tq (v);
+----
+ok
+
+CREATE VIEW temp.tqv AS SELECT v FROM temp.tq;
+----
+ok
+
+CREATE TRIGGER temp.tq_ai AFTER INSERT ON temp.tq BEGIN UPDATE "temp"."tq" SET v = upper(v) WHERE id = NEW.id; END;
+----
+error: qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers
+
+CREATE TRIGGER temp.tq_ai AFTER INSERT ON "temp"."tq" BEGIN UPDATE tq SET v = upper(v) WHERE id = NEW.id; END;
+----
+ok
+
+INSERT INTO temp.tq VALUES (1, 'a'), (2, 'b');
+----
+changes 2
+
+UPDATE temp.tq SET v = v || '!' WHERE temp.tq.id = 2;
+----
+changes 1
+
+SELECT temp.tq.id, tq.v FROM temp.tq ORDER BY 1;
+----
+1 "A"
+2 "B!"
+
+SELECT v FROM tqv ORDER BY v;
+----
+"A"
+"B!"
+
+ALTER TABLE temp.tq ADD COLUMN w INTEGER DEFAULT 3;
+----
+ok
+
+ALTER TABLE main.tq ADD COLUMN x;
+----
+error: no such table: main.tq
+
+SELECT type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY type, name;
+----
+"index" "tq_v" "tq" "CREATE INDEX tq_v ON tq (v)"
+"table" "tq" "tq" "CREATE TABLE tq (id INTEGER PRIMARY KEY, v TEXT, w INTEGER DEFAULT 3)"
+"trigger" "tq_ai" "tq" "CREATE TRIGGER tq_ai AFTER INSERT ON \"temp\".\"tq\" BEGIN UPDATE tq SET v = upper(v) WHERE id = NEW.id; END"
+"view" "tqv" "tqv" "CREATE VIEW tqv AS SELECT v FROM temp.tq"
+
+SELECT type, name FROM temp.sqlite_master ORDER BY type, name;
+----
+"index" "tq_v"
+"table" "tq"
+"trigger" "tq_ai"
+"view" "tqv"
+
+SELECT count(*) FROM sqlite_master WHERE tbl_name = 'tq';
+----
+0
+
+PRAGMA table_info(sqlite_temp_master);
+----
+0 "type" "TEXT" 0 NULL 0
+1 "name" "TEXT" 0 NULL 0
+2 "tbl_name" "TEXT" 0 NULL 0
+3 "rootpage" "INT" 0 NULL 0
+4 "sql" "TEXT" 0 NULL 0
+
+DROP TABLE main.tq;
+----
+error: no such table: main.tq
+
+DROP TABLE IF EXISTS main.tq;
+----
+ok
+
+DROP VIEW main.tqv;
+----
+error: no such view: main.tqv
+
+DROP INDEX temp.tq_v;
+----
+ok
+
+DROP TRIGGER temp.tq_ai;
+----
+ok
+
+DROP VIEW temp.tqv;
+----
+ok
+
+DROP TABLE temp.tq;
+----
+ok
+
+SELECT count(*) FROM sqlite_temp_master;
+----
+0
+
+## ALTER TABLE RENAME TO
+CREATE TABLE pets (id INTEGER PRIMARY KEY, name TEXT, kind TEXT);
+----
+ok
+
+INSERT INTO pets VALUES (1, 'rex', 'dog'), (2, 'tom', 'cat');
+----
+changes 2
+
+CREATE INDEX pets_kind ON pets (kind);
+----
+ok
+
+CREATE VIEW dogs AS SELECT name FROM pets WHERE kind = 'dog';
+----
+ok
+
+CREATE TABLE petlog (what TEXT);
+----
+ok
+
+CREATE TRIGGER pets_ai AFTER INSERT ON pets BEGIN INSERT INTO petlog VALUES (NEW.name); END;
+----
+ok
+
+ALTER TABLE pets RENAME TO animals;
+----
+ok
+
+SELECT name FROM animals ORDER BY id;
+----
+"rex"
+"tom"
+
+SELECT * FROM pets;
+----
+error: no such table: pets
+
+SELECT name FROM dogs;
+----
+"rex"
+
+INSERT INTO animals VALUES (3, 'fido', 'dog');
+----
+changes 1
+
+SELECT what FROM petlog;
+----
+"fido"
+
+SELECT type, name, tbl_name FROM sqlite_master WHERE tbl_name IN ('animals', 'pets', 'dogs') ORDER BY type, name;
+----
+"index" "pets_kind" "animals"
+"table" "animals" "animals"
+"trigger" "pets_ai" "animals"
+"view" "dogs" "dogs"
+
+SELECT sql FROM sqlite_master WHERE name = 'dogs';
+----
+"CREATE VIEW dogs AS SELECT name FROM \"animals\" WHERE kind = 'dog'"
+
+SELECT sql FROM sqlite_master WHERE name = 'pets_ai';
+----
+"CREATE TRIGGER pets_ai AFTER INSERT ON \"animals\" BEGIN INSERT INTO petlog VALUES (NEW.name); END"
+
+SELECT sql FROM sqlite_master WHERE name = 'pets_kind';
+----
+"CREATE INDEX pets_kind ON \"animals\" (kind)"
+
+SELECT sql FROM sqlite_master WHERE name = 'animals';
+----
+"CREATE TABLE \"animals\" (id INTEGER PRIMARY KEY, name TEXT, kind TEXT)"
+
+ALTER TABLE animals RENAME TO petlog;
+----
+error: there is already another table or index with this name: petlog
+
+ALTER TABLE nope RENAME TO x;
+----
+error: no such table: nope
+
+ALTER TABLE animals RENAME TO "Animals 2";
+----
+ok
+
+SELECT count(*) FROM "Animals 2";
+----
+3
+
+ALTER TABLE "Animals 2" RENAME TO animals;
+----
+ok
+
+## ALTER TABLE RENAME COLUMN
+ALTER TABLE animals RENAME COLUMN kind TO species;
+----
+ok
+
+SELECT id, name, species FROM animals ORDER BY id;
+----
+1 "rex" "dog"
+2 "tom" "cat"
+3 "fido" "dog"
+
+SELECT name FROM dogs ORDER BY name;
+----
+"fido"
+"rex"
+
+SELECT sql FROM sqlite_master WHERE name = 'dogs';
+----
+"CREATE VIEW dogs AS SELECT name FROM \"animals\" WHERE species = 'dog'"
+
+SELECT sql FROM sqlite_master WHERE name = 'pets_kind';
+----
+"CREATE INDEX pets_kind ON \"animals\" (species)"
+
+SELECT sql FROM sqlite_master WHERE name = 'animals';
+----
+"CREATE TABLE \"animals\" (id INTEGER PRIMARY KEY, name TEXT, species TEXT)"
+
+ALTER TABLE animals RENAME COLUMN name TO label;
+----
+ok
+
+INSERT INTO animals VALUES (4, 'kit', 'cat');
+----
+changes 1
+
+SELECT what FROM petlog ORDER BY rowid;
+----
+"fido"
+"kit"
+
+SELECT sql FROM sqlite_master WHERE name = 'pets_ai';
+----
+"CREATE TRIGGER pets_ai AFTER INSERT ON \"animals\" BEGIN INSERT INTO petlog VALUES (NEW.label); END"
+
+ALTER TABLE animals RENAME COLUMN nope TO x;
+----
+error: no such column: "nope"
+
+ALTER TABLE animals RENAME COLUMN label TO species;
+----
+error: error in table animals after rename: duplicate column name: species
+
+ALTER TABLE animals RENAME label TO name;
+----
+ok
+
+PRAGMA table_info(animals);
+----
+0 "id" "INTEGER" 0 NULL 1
+1 "name" "TEXT" 0 NULL 0
+2 "species" "TEXT" 0 NULL 0
+
+CREATE TABLE parent (pid INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent (pid));
+----
+ok
+
+ALTER TABLE parent RENAME COLUMN pid TO key;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 'child';
+----
+"CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent (key))"
+
+ALTER TABLE parent RENAME TO parent2;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 'child';
+----
+"CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES \"parent2\" (key))"
+
+PRAGMA foreign_key_list(child);
+----
+0 0 "parent2" "p" "key" "NO ACTION" "NO ACTION" "NONE"
+
+CREATE TABLE chk (a INTEGER CHECK (a > 0), b INTEGER, CHECK (b > a));
+----
+ok
+
+ALTER TABLE chk RENAME COLUMN a TO first;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 'chk';
+----
+"CREATE TABLE chk (first INTEGER CHECK (first > 0), b INTEGER, CHECK (b > first))"
+
+INSERT INTO chk VALUES (0, 5);
+----
+error: CHECK constraint failed: first > 0
+
+INSERT INTO chk VALUES (2, 1);
+----
+error: CHECK constraint failed: b > first
+
+CREATE TABLE gen (a INTEGER, b AS (a * 2));
+----
+ok
+
+ALTER TABLE gen RENAME COLUMN a TO base;
+----
+ok
+
+INSERT INTO gen (base) VALUES (21);
+----
+changes 1
+
+SELECT base, b FROM gen;
+----
+21 42
+
+## renames that reach into the bodies of triggers and views
+CREATE TABLE src2 (id INTEGER PRIMARY KEY, v INTEGER, w TEXT);
+----
+ok
+
+CREATE TABLE dst2 (id INTEGER, v INTEGER);
+----
+ok
+
+CREATE TRIGGER src2_ai AFTER INSERT ON src2 WHEN NEW.v > 0 BEGIN INSERT INTO dst2 (id, v) SELECT NEW.id, NEW.v FROM src2 WHERE src2.id = NEW.id; UPDATE dst2 SET v = v + 1 WHERE dst2.id = NEW.id; END;
+----
+ok
+
+CREATE VIEW both2 AS SELECT s.id, s.w, d.v FROM src2 s JOIN dst2 d ON d.id = s.id;
+----
+ok
+
+ALTER TABLE dst2 RENAME TO target2;
+----
+ok
+
+ALTER TABLE src2 RENAME COLUMN v TO amount;
+----
+ok
+
+ALTER TABLE target2 RENAME COLUMN v TO total;
+----
+ok
+
+INSERT INTO src2 VALUES (1, 5, 'a'), (2, -1, 'b');
+----
+changes 2
+
+SELECT id, total FROM target2 ORDER BY id;
+----
+1 6
+
+SELECT id, w, total FROM both2 ORDER BY id;
+----
+1 "a" 6
+
+SELECT sql FROM sqlite_master WHERE name = 'src2_ai';
+----
+"CREATE TRIGGER src2_ai AFTER INSERT ON src2 WHEN NEW.amount > 0 BEGIN INSERT INTO \"target2\" (id, total) SELECT NEW.id, NEW.amount FROM src2 WHERE src2.id = NEW.id; UPDATE \"target2\" SET total = total + 1 WHERE \"target2\".id = NEW.id; END"
+
+SELECT sql FROM sqlite_master WHERE name = 'both2';
+----
+"CREATE VIEW both2 AS SELECT s.id, s.w, d.total FROM src2 s JOIN \"target2\" d ON d.id = s.id"
+
+ALTER TABLE src2 RENAME TO source2;
+----
+ok
+
+INSERT INTO source2 VALUES (3, 7, 'c');
+----
+changes 1
+
+SELECT id, total FROM target2 ORDER BY id;
+----
+1 6
+3 8
+
+SELECT id, w, total FROM both2 ORDER BY id;
+----
+1 "a" 6
+3 "c" 8
+
+SELECT name, tbl_name FROM sqlite_master WHERE name IN ('src2_ai', 'both2') ORDER BY name;
+----
+"both2" "both2"
+"src2_ai" "source2"
+
+DROP TABLE target2;
+----
+ok
+
+INSERT INTO source2 VALUES (4, 1, 'd');
+----
+error: no such table: main.target2
+
+SELECT * FROM both2;
+----
+error: no such table: main.target2
+
+DROP VIEW both2;
+----
+ok
+
+DROP TABLE source2;
+----
+ok
+
+## ALTER TABLE ADD COLUMN
+CREATE TABLE grow (id INTEGER PRIMARY KEY, a TEXT);
+----
+ok
+
+INSERT INTO grow VALUES (1, 'x'), (2, 'y');
+----
+changes 2
+
+ALTER TABLE grow ADD COLUMN b INTEGER;
+----
+ok
+
+ALTER TABLE grow ADD COLUMN c TEXT DEFAULT 'dflt';
+----
+ok
+
+ALTER TABLE grow ADD d REAL DEFAULT 1.5 NOT NULL;
+----
+ok
+
+ALTER TABLE grow ADD COLUMN e INTEGER CHECK (e IS NULL OR e > 0);
+----
+ok
+
+ALTER TABLE grow ADD COLUMN f TEXT COLLATE NOCASE;
+----
+ok
+
+ALTER TABLE grow ADD COLUMN g AS (a || '!');
+----
+ok
+
+SELECT id, a, b, c, d, e, f, g FROM grow ORDER BY id;
+----
+1 "x" NULL "dflt" 1.5 NULL NULL "x!"
+2 "y" NULL "dflt" 1.5 NULL NULL "y!"
+
+INSERT INTO grow (id, a, e, f) VALUES (3, 'z', 5, 'Q');
+----
+changes 1
+
+INSERT INTO grow (id, a, e) VALUES (4, 'w', -1);
+----
+error: CHECK constraint failed: e IS NULL OR e > 0
+
+SELECT id FROM grow WHERE f = 'q';
+----
+3
+
+ALTER TABLE grow ADD COLUMN h INTEGER NOT NULL;
+----
+error: Cannot add a NOT NULL column with default value NULL
+
+ALTER TABLE grow ADD COLUMN i INTEGER PRIMARY KEY;
+----
+error: Cannot add a PRIMARY KEY column
+
+ALTER TABLE grow ADD COLUMN j INTEGER UNIQUE;
+----
+error: Cannot add a UNIQUE column
+
+ALTER TABLE grow ADD COLUMN k TEXT DEFAULT CURRENT_TIMESTAMP;
+----
+error: Cannot add a column with non-constant default
+
+ALTER TABLE grow ADD COLUMN a TEXT;
+----
+error: duplicate column name: a
+
+ALTER TABLE grow ADD COLUMN m INTEGER REFERENCES src (id);
+----
+ok
+
+PRAGMA table_info(grow);
+----
+0 "id" "INTEGER" 0 NULL 1
+1 "a" "TEXT" 0 NULL 0
+2 "b" "INTEGER" 0 NULL 0
+3 "c" "TEXT" 0 "'dflt'" 0
+4 "d" "REAL" 1 "1.5" 0
+5 "e" "INTEGER" 0 NULL 0
+6 "f" "TEXT" 0 NULL 0
+7 "m" "INTEGER" 0 NULL 0
+
+SELECT sql FROM sqlite_master WHERE name = 'grow';
+----
+"CREATE TABLE grow (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c TEXT DEFAULT 'dflt', d REAL DEFAULT 1.5 NOT NULL, e INTEGER CHECK (e IS NULL OR e > 0), f TEXT COLLATE NOCASE, g AS (a || '!'), m INTEGER REFERENCES src (id))"
+
+## ALTER TABLE DROP COLUMN
+CREATE TABLE shrink (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c TEXT UNIQUE, d INTEGER, e INTEGER, CHECK (e > 0 AND d > 0));
+----
+ok
+
+INSERT INTO shrink VALUES (1, 'x', 1, 'c1', 4, 5), (2, 'y', 2, 'c2', 5, 6);
+----
+changes 2
+
+CREATE INDEX shrink_d ON shrink (d);
+----
+ok
+
+CREATE VIEW shrink_v AS SELECT a FROM shrink;
+----
+ok
+
+ALTER TABLE shrink DROP COLUMN b;
+----
+ok
+
+SELECT * FROM shrink ORDER BY id;
+----
+1 "x" "c1" 4 5
+2 "y" "c2" 5 6
+
+ALTER TABLE shrink DROP COLUMN id;
+----
+error: cannot drop PRIMARY KEY column: "id"
+
+ALTER TABLE shrink DROP COLUMN c;
+----
+error: cannot drop UNIQUE column: "c"
+
+ALTER TABLE shrink DROP COLUMN d;
+----
+error: error in table shrink after drop column: no such column: d
+---- qsql meant: which of several things an error names: Qsql names the index on the column before the CHECK of the table
+error: error in index shrink_d after drop column: no such column: d
+
+ALTER TABLE shrink DROP COLUMN e;
+----
+error: error in table shrink after drop column: no such column: e
+
+CREATE TABLE shrink2 (a INTEGER, e INTEGER, CHECK (e > 0));
+----
+ok
+
+ALTER TABLE shrink2 DROP COLUMN e;
+----
+error: error in table shrink2 after drop column: no such column: e
+---- qsql meant: DROP COLUMN takes away a CHECK that reads only that column; SQLite refuses the DROP
+1
+
+ALTER TABLE shrink DROP COLUMN a;
+----
+error: error in view shrink_v after drop column: no such column: a
+
+ALTER TABLE shrink DROP COLUMN nope;
+----
+error: no such column: "nope"
+
+DROP VIEW shrink_v;
+----
+ok
+
+ALTER TABLE shrink DROP a;
+----
+ok
+
+SELECT * FROM shrink ORDER BY id;
+----
+1 "c1" 4 5
+2 "c2" 5 6
+
+SELECT sql FROM sqlite_master WHERE name = 'shrink';
+----
+"CREATE TABLE shrink (id INTEGER PRIMARY KEY, c TEXT UNIQUE, d INTEGER, e INTEGER, CHECK (e > 0 AND d > 0))"
+
+CREATE TABLE single (a INTEGER);
+----
+ok
+
+ALTER TABLE single DROP COLUMN a;
+----
+error: cannot drop column "a": no other columns exist
+
+CREATE TABLE fkd (id INTEGER PRIMARY KEY, p INTEGER REFERENCES src (id), q INTEGER);
+----
+ok
+
+ALTER TABLE fkd DROP COLUMN p;
+----
+ok
+
+ALTER TABLE fkd DROP COLUMN q;
+----
+ok
+
+CREATE TABLE gdrop (a INTEGER, b AS (a + 1), c INTEGER);
+----
+ok
+
+ALTER TABLE gdrop DROP COLUMN a;
+----
+error: error in table gdrop after drop column: no such column: a
+---- qsql meant: Qsql words this error its own way: it names the generated column that reads the dropped one
+error: error in table gdrop after drop column: the generated column b reads a
+
+ALTER TABLE gdrop DROP COLUMN b;
+----
+ok
+
+ALTER TABLE gdrop DROP COLUMN c;
+----
+ok
+
+PRAGMA table_xinfo(gdrop);
+----
+0 "a" "INTEGER" 0 NULL 0 0
+
+## indexes
+CREATE TABLE ix (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c TEXT);
+----
+ok
+
+INSERT INTO ix VALUES (1, 'Apple', 3, 'x'), (2, 'banana', NULL, 'y'), (3, 'APPLE', 1, NULL), (4, 'cherry', 3, 'x');
+----
+changes 4
+
+CREATE INDEX ix_a ON ix (a);
+----
+ok
+
+CREATE INDEX ix_a ON ix (b);
+----
+error: index ix_a already exists
+
+CREATE INDEX IF NOT EXISTS ix_a ON ix (b);
+----
+ok
+
+CREATE INDEX ix_bad ON ix (nope);
+----
+error: no such column: nope
+
+CREATE INDEX ix_bad ON nope (a);
+----
+error: no such table: main.nope
+
+CREATE UNIQUE INDEX ix_b ON ix (b);
+----
+error: UNIQUE constraint failed: ix.b
+
+CREATE INDEX ix_lower ON ix (lower(a));
+----
+ok
+
+CREATE INDEX ix_desc ON ix (b DESC, a ASC);
+----
+ok
+
+CREATE INDEX ix_coll ON ix (a COLLATE NOCASE, c);
+----
+ok
+
+CREATE UNIQUE INDEX ix_partial ON ix (c) WHERE b IS NOT NULL AND b > 1;
+----
+error: UNIQUE constraint failed: ix.c
+
+INSERT INTO ix VALUES (5, 'date', 7, 'x');
+----
+changes 1
+
+INSERT INTO ix VALUES (6, 'elder', 1, 'x');
+----
+changes 1
+
+INSERT INTO ix VALUES (7, 'fig', 2, 'z');
+----
+changes 1
+
+UPDATE ix SET b = 9 WHERE id = 6;
+----
+changes 1
+
+SELECT id FROM ix WHERE lower(a) = 'apple' ORDER BY id;
+----
+1
+3
+
+SELECT id FROM ix WHERE c = 'x' AND b > 1 ORDER BY id;
+----
+1
+4
+5
+6
+
+SELECT id FROM ix WHERE b IS NULL;
+----
+2
+
+SELECT id, b FROM ix ORDER BY b DESC, id;
+----
+6 9
+5 7
+1 3
+4 3
+7 2
+3 1
+2 NULL
+
+CREATE UNIQUE INDEX ix_expr_u ON ix (lower(a));
+----
+error: UNIQUE constraint failed: index 'ix_expr_u'
+
+CREATE UNIQUE INDEX ix_ab ON ix (a, b);
+----
+ok
+
+INSERT INTO ix VALUES (8, 'Apple', 3, 'w');
+----
+error: UNIQUE constraint failed: ix.a, ix.b
+
+CREATE INDEX ix_random ON ix (random());
+----
+error: non-deterministic functions prohibited in index expressions
+
+CREATE INDEX ix_partial_bad ON ix (a) WHERE nope > 1;
+----
+error: no such column: nope
+
+CREATE INDEX ix_on_rowid ON ix (rowid);
+----
+error: no such column: rowid
+
+DROP INDEX IF EXISTS ix_on_rowid;
+----
+ok
+
+DROP INDEX ix_lower;
+----
+ok
+
+DROP INDEX ix_lower;
+----
+error: no such index: ix_lower
+
+DROP INDEX IF EXISTS ix_lower;
+----
+ok
+
+SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ix' ORDER BY name;
+----
+"ix_a" "ix"
+"ix_ab" "ix"
+"ix_coll" "ix"
+"ix_desc" "ix"
+
+SELECT sql FROM sqlite_master WHERE name = 'ix_partial';
+----
+
+SELECT sql FROM sqlite_master WHERE name = 'ix_desc';
+----
+"CREATE INDEX ix_desc ON ix (b DESC, a ASC)"
+
+SELECT sql FROM sqlite_master WHERE name = 'ix_coll';
+----
+"CREATE INDEX ix_coll ON ix (a COLLATE NOCASE, c)"
+
+SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 't1';
+----
+"sqlite_autoindex_t1_1" NULL
+
+REINDEX;
+----
+ok
+
+REINDEX ix;
+----
+ok
+
+ANALYZE;
+----
+ok
+
+## PRAGMA table_info and table_xinfo
+CREATE TABLE info (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'none', score REAL DEFAULT 0.5, tags, k1 TEXT, k2 INTEGER, g INTEGER AS (id * 2), h TEXT GENERATED ALWAYS AS (upper(name)) STORED, n NUMERIC DEFAULT 3, UNIQUE (k1, k2));
+----
+ok
+
+PRAGMA table_info(info);
+----
+0 "id" "INTEGER" 0 NULL 1
+1 "name" "TEXT" 1 "'none'" 0
+2 "score" "REAL" 0 "0.5" 0
+3 "tags" "" 0 NULL 0
+4 "k1" "TEXT" 0 NULL 0
+5 "k2" "INTEGER" 0 NULL 0
+6 "n" "NUMERIC" 0 "3" 0
+
+PRAGMA table_xinfo(info);
+----
+0 "id" "INTEGER" 0 NULL 1 0
+1 "name" "TEXT" 1 "'none'" 0 0
+2 "score" "REAL" 0 "0.5" 0 0
+3 "tags" "" 0 NULL 0 0
+4 "k1" "TEXT" 0 NULL 0 0
+5 "k2" "INTEGER" 0 NULL 0 0
+6 "g" "INTEGER" 0 NULL 0 2
+7 "h" "TEXT" 0 NULL 0 3
+8 "n" "NUMERIC" 0 "3" 0 0
+
+PRAGMA table_info('info');
+----
+0 "id" "INTEGER" 0 NULL 1
+1 "name" "TEXT" 1 "'none'" 0
+2 "score" "REAL" 0 "0.5" 0
+3 "tags" "" 0 NULL 0
+4 "k1" "TEXT" 0 NULL 0
+5 "k2" "INTEGER" 0 NULL 0
+6 "n" "NUMERIC" 0 "3" 0
+
+PRAGMA main.table_info(info);
+----
+0 "id" "INTEGER" 0 NULL 1
+1 "name" "TEXT" 1 "'none'" 0
+2 "score" "REAL" 0 "0.5" 0
+3 "tags" "" 0 NULL 0
+4 "k1" "TEXT" 0 NULL 0
+5 "k2" "INTEGER" 0 NULL 0
+6 "n" "NUMERIC" 0 "3" 0
+
+SELECT cid, name, type, "notnull", dflt_value, pk FROM pragma_table_info('info') ORDER BY cid;
+----
+0 "id" "INTEGER" 0 NULL 1
+1 "name" "TEXT" 1 "'none'" 0
+2 "score" "REAL" 0 "0.5" 0
+3 "tags" "" 0 NULL 0
+4 "k1" "TEXT" 0 NULL 0
+5 "k2" "INTEGER" 0 NULL 0
+6 "n" "NUMERIC" 0 "3" 0
+
+SELECT name FROM pragma_table_info('info') WHERE pk > 0;
+----
+"id"
+
+PRAGMA table_info(nope);
+----
+
+CREATE TABLE info4 (a INTEGER, b INTEGER DEFAULT (1 + 1), c TEXT DEFAULT ('x' || 'y'), d INTEGER DEFAULT -1, e TEXT DEFAULT CURRENT_TIMESTAMP);
+----
+ok
+
+PRAGMA table_info(info4);
+----
+0 "a" "INTEGER" 0 NULL 0
+1 "b" "INTEGER" 0 "1 + 1" 0
+2 "c" "TEXT" 0 "'x' || 'y'" 0
+3 "d" "INTEGER" 0 "-1" 0
+4 "e" "TEXT" 0 "CURRENT_TIMESTAMP" 0
+
+CREATE TABLE info2 (b TEXT, a INTEGER, c, PRIMARY KEY (a, b)) WITHOUT ROWID;
+----
+ok
+
+PRAGMA table_info(info2);
+----
+0 "b" "TEXT" 1 NULL 2
+1 "a" "INTEGER" 1 NULL 1
+2 "c" "" 0 NULL 0
+
+CREATE TABLE info3 ("weird name" VARCHAR(20), [x y] DECIMAL(10, 2), "Mixed" TEXT);
+----
+ok
+
+PRAGMA table_info(info3);
+----
+0 "weird name" "VARCHAR(20)" 0 NULL 0
+1 "x y" "DECIMAL(10, 2)" 0 NULL 0
+2 "Mixed" "TEXT" 0 NULL 0
+
+PRAGMA table_info(dogs);
+----
+0 "name" "TEXT" 0 NULL 0
+
+## PRAGMA index_list, index_info and index_xinfo
+PRAGMA index_list(ix);
+----
+0 "ix_ab" 1 "c" 0
+1 "ix_coll" 0 "c" 0
+2 "ix_desc" 0 "c" 0
+3 "ix_a" 0 "c" 0
+
+PRAGMA index_list(info);
+----
+0 "sqlite_autoindex_info_1" 1 "u" 0
+
+PRAGMA index_list(info2);
+----
+0 "sqlite_autoindex_info2_1" 1 "pk" 0
+
+PRAGMA index_info(ix_desc);
+----
+0 2 "b"
+1 1 "a"
+
+PRAGMA index_xinfo(ix_desc);
+----
+0 2 "b" 1 "BINARY" 1
+1 1 "a" 0 "BINARY" 1
+2 -1 NULL 0 "BINARY" 0
+
+PRAGMA index_info(ix_coll);
+----
+0 1 "a"
+1 3 "c"
+
+PRAGMA index_xinfo(ix_coll);
+----
+0 1 "a" 0 "NOCASE" 1
+1 3 "c" 0 "BINARY" 1
+2 -1 NULL 0 "BINARY" 0
+
+PRAGMA index_info(ix_partial);
+----
+
+PRAGMA index_xinfo(ix_partial);
+----
+
+PRAGMA index_info(ix_a);
+----
+0 1 "a"
+
+PRAGMA index_xinfo(ix_a);
+----
+0 1 "a" 0 "BINARY" 1
+1 -1 NULL 0 "BINARY" 0
+
+PRAGMA index_info(sqlite_autoindex_info_1);
+----
+0 4 "k1"
+1 5 "k2"
+
+PRAGMA index_xinfo(sqlite_autoindex_info_1);
+----
+0 4 "k1" 0 "BINARY" 1
+1 5 "k2" 0 "BINARY" 1
+2 -1 NULL 0 "BINARY" 0
+
+SELECT name, "unique", origin, partial FROM pragma_index_list('ix') ORDER BY name;
+----
+"ix_a" 0 "c" 0
+"ix_ab" 1 "c" 0
+"ix_coll" 0 "c" 0
+"ix_desc" 0 "c" 0
+
+SELECT seqno, cid, name FROM pragma_index_info('ix_desc') ORDER BY seqno;
+----
+0 2 "b"
+1 1 "a"
+
+PRAGMA index_info(nope);
+----
+
+## other PRAGMAs
+PRAGMA user_version;
+----
+0
+
+PRAGMA user_version = 7;
+----
+ok
+
+PRAGMA user_version;
+----
+7
+
+PRAGMA user_version = -3;
+----
+ok
+
+PRAGMA user_version;
+----
+-3
+
+PRAGMA application_id = 42;
+----
+ok
+
+PRAGMA application_id;
+----
+42
+
+PRAGMA foreign_keys;
+----
+0
+
+PRAGMA recursive_triggers;
+----
+0
+
+PRAGMA synchronous = NORMAL;
+----
+ok
+
+PRAGMA nope;
+----
+ok
+
+PRAGMA table_list(ix);
+----
+"main" "ix" "table" 4 0 0
+
+## a temporary table beside a table of the file with the same name
+CREATE TABLE shadowed (id INTEGER PRIMARY KEY, name TEXT);
+----
+ok
+
+INSERT INTO shadowed VALUES (1, 'main row');
+----
+changes 1
+
+CREATE TEMP TABLE shadowed (other TEXT);
+----
+ok
+---- qsql known: a temporary table cannot have the name of a table of the file (a name is one table: table.rs, Catalog), and temp.name finds the table of the file then (sql/parse.rs, table_name)
+error: table shadowed already exists
+
+SELECT * FROM shadowed;
+----
+---- qsql known: a temporary table cannot have the name of a table of the file (a name is one table: table.rs, Catalog), and temp.name finds the table of the file then (sql/parse.rs, table_name)
+1 "main row"
+
+SELECT name FROM main.shadowed;
+----
+"main row"
+
+SELECT * FROM temp.shadowed;
+----
+---- qsql known: a temporary table cannot have the name of a table of the file (a name is one table: table.rs, Catalog), and temp.name finds the table of the file then (sql/parse.rs, table_name)
+1 "main row"
+
+DROP TABLE temp.shadowed;
+----
+ok
+---- qsql known: a temporary table cannot have the name of a table of the file (a name is one table: table.rs, Catalog), and temp.name finds the table of the file then (sql/parse.rs, table_name)
+error: no such table: temp.shadowed
+
+## a STORED column cannot be added
+CREATE TABLE grow2 (a INTEGER);
+----
+ok
+
+ALTER TABLE grow2 ADD COLUMN l AS (a) STORED;
+----
+ok
+
+## the text of a CREATE as SQLite keeps it, and as ALTER TABLE edits it
+CREATE TABLE IF NOT EXISTS main."Q t" ( a  INT PRIMARY KEY, b TEXT CHECK (length(b) <> a), "c" REAL, [d] AS (a + "c"), e REFERENCES "Q t" (a), UNIQUE (a, "c"), CHECK ("Q t".a > 0), FOREIGN KEY (b, e) REFERENCES "Q t" (b, a), CONSTRAINT k CHECK (`c` > 0) ) WITHOUT ROWID;
+----
+ok
+
+CREATE INDEX qi ON "Q t" (b COLLATE NOCASE, "c" + 1) WHERE "Q t".b IS NOT NULL;
+----
+ok
+
+CREATE TABLE qchild (id INTEGER PRIMARY KEY, qa REFERENCES "Q t" (a), qb, FOREIGN KEY (qb, qa) REFERENCES "Q t"(b,a));
+----
+ok
+
+SELECT name, sql FROM sqlite_master WHERE tbl_name IN ('Q t', 'qchild') ORDER BY name;
+----
+"Q t" "CREATE TABLE \"Q t\" ( a  INT PRIMARY KEY, b TEXT CHECK (length(b) <> a), \"c\" REAL, [d] AS (a + \"c\"), e REFERENCES \"Q t\" (a), UNIQUE (a, \"c\"), CHECK (\"Q t\".a > 0), FOREIGN KEY (b, e) REFERENCES \"Q t\" (b, a), CONSTRAINT k CHECK (`c` > 0) ) WITHOUT ROWID"
+"qchild" "CREATE TABLE qchild (id INTEGER PRIMARY KEY, qa REFERENCES \"Q t\" (a), qb, FOREIGN KEY (qb, qa) REFERENCES \"Q t\"(b,a))"
+"qi" "CREATE INDEX qi ON \"Q t\" (b COLLATE NOCASE, \"c\" + 1) WHERE \"Q t\".b IS NOT NULL"
+"sqlite_autoindex_Q t_2" NULL
+
+ALTER TABLE "Q t" RENAME COLUMN "c" TO cc;
+----
+ok
+
+ALTER TABLE "Q t" RENAME COLUMN a TO "aa";
+----
+ok
+
+ALTER TABLE "Q t" RENAME COLUMN b TO [b b];
+----
+ok
+
+SELECT name, sql FROM sqlite_master WHERE tbl_name IN ('Q t', 'qchild') ORDER BY name;
+----
+"Q t" "CREATE TABLE \"Q t\" ( \"aa\"  INT PRIMARY KEY, \"b b\" TEXT CHECK (length(\"b b\") <> \"aa\"), \"cc\" REAL, [d] AS (\"aa\" + \"cc\"), e REFERENCES \"Q t\" (\"aa\"), UNIQUE (\"aa\", \"cc\"), CHECK (\"Q t\".\"aa\" > 0), FOREIGN KEY (\"b b\", e) REFERENCES \"Q t\" (\"b b\", \"aa\"), CONSTRAINT k CHECK (\"cc\" > 0) ) WITHOUT ROWID"
+"qchild" "CREATE TABLE qchild (id INTEGER PRIMARY KEY, qa REFERENCES \"Q t\" (\"aa\"), qb, FOREIGN KEY (qb, qa) REFERENCES \"Q t\"(\"b b\",\"aa\"))"
+"qi" "CREATE INDEX qi ON \"Q t\" (\"b b\" COLLATE NOCASE, \"cc\" + 1) WHERE \"Q t\".\"b b\" IS NOT NULL"
+"sqlite_autoindex_Q t_2" NULL
+
+ALTER TABLE "Q t" RENAME TO qt;
+----
+ok
+
+SELECT name, sql FROM sqlite_master WHERE tbl_name IN ('qt', 'qchild') ORDER BY name;
+----
+"qchild" "CREATE TABLE qchild (id INTEGER PRIMARY KEY, qa REFERENCES \"qt\" (\"aa\"), qb, FOREIGN KEY (qb, qa) REFERENCES \"qt\"(\"b b\",\"aa\"))"
+"qi" "CREATE INDEX qi ON \"qt\" (\"b b\" COLLATE NOCASE, \"cc\" + 1) WHERE \"qt\".\"b b\" IS NOT NULL"
+"qt" "CREATE TABLE \"qt\" ( \"aa\"  INT PRIMARY KEY, \"b b\" TEXT CHECK (length(\"b b\") <> \"aa\"), \"cc\" REAL, [d] AS (\"aa\" + \"cc\"), e REFERENCES \"qt\" (\"aa\"), UNIQUE (\"aa\", \"cc\"), CHECK (\"qt\".\"aa\" > 0), FOREIGN KEY (\"b b\", e) REFERENCES \"qt\" (\"b b\", \"aa\"), CONSTRAINT k CHECK (\"cc\" > 0) ) WITHOUT ROWID"
+"sqlite_autoindex_qt_2" NULL
+
+INSERT INTO qt ("aa", "b b", cc, e) VALUES (1, 'x', 2.5, NULL);
+----
+error: CHECK constraint failed: length("b b") <> "aa"
+
+INSERT INTO qt ("aa", "b b", cc, e) VALUES (2, 'y', -1, 1);
+----
+error: CHECK constraint failed: k
+
+SELECT "aa", "b b", cc, d, e FROM qt ORDER BY 1;
+----
+
+PRAGMA index_xinfo(qi);
+----
+0 1 "b b" 0 "NOCASE" 1
+1 -2 NULL 0 "BINARY" 1
+2 0 "aa" 0 "BINARY" 0
+
+DROP TABLE qchild;
+----
+ok
+
+DROP TABLE qt;
+----
+ok
+
+CREATE TABLE s9 (id INTEGER PRIMARY KEY, a TEXT, b INTEGER DEFAULT 0, c TEXT UNIQUE, d INTEGER, e INTEGER, CHECK (e > 0 AND d > 0));
+----
+ok
+
+ALTER TABLE s9 DROP COLUMN a;
+----
+ok
+
+ALTER TABLE s9 ADD COLUMN f TEXT DEFAULT 'x' ;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 's9';
+----
+"CREATE TABLE s9 (id INTEGER PRIMARY KEY, b INTEGER DEFAULT 0, c TEXT UNIQUE, d INTEGER, e INTEGER, f TEXT DEFAULT 'x', CHECK (e > 0 AND d > 0))"
+
+ALTER TABLE s9 DROP COLUMN f;
+----
+ok
+
+ALTER TABLE s9 DROP COLUMN b;
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 's9';
+----
+"CREATE TABLE s9 (id INTEGER PRIMARY KEY, c TEXT UNIQUE, d INTEGER, e INTEGER, CHECK (e > 0 AND d > 0))"
+
+CREATE TABLE s10(id INTEGER PRIMARY KEY,x,y)WITHOUT ROWID;
+----
+ok
+
+ALTER TABLE s10 ADD COLUMN "z z";
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 's10';
+----
+"CREATE TABLE s10(id INTEGER PRIMARY KEY,x,y, \"z z\")WITHOUT ROWID"
+
+ALTER TABLE s10 DROP COLUMN x;
+----
+ok
+
+ALTER TABLE s10 DROP COLUMN "z z";
+----
+ok
+
+ALTER TABLE s10 RENAME COLUMN y TO "select";
+----
+ok
+
+SELECT sql FROM sqlite_master WHERE name = 's10';
+----
+"CREATE TABLE s10(id INTEGER PRIMARY KEY,\"select\")WITHOUT ROWID"
+
+PRAGMA table_info(s10);
+----
+0 "id" "INTEGER" 1 NULL 1
+1 "select" "" 0 NULL 0
+
+CREATE TEMP TABLE IF NOT EXISTS temp.tt9 (a);
+----
+ok
+
+SELECT sql FROM sqlite_temp_master WHERE name = 'tt9';
+----
+"CREATE TABLE tt9 (a)"
+
+CREATE VIEW IF NOT EXISTS main.v9 AS SELECT 1 AS one;
+----
+ok
+
+CREATE TRIGGER IF NOT EXISTS main.g9 AFTER INSERT ON s10 BEGIN SELECT NEW.id; END;
+----
+ok
+
+CREATE UNIQUE INDEX IF NOT EXISTS main.i9 ON s10 ("select");
+----
+ok
+
+SELECT type, name, sql FROM sqlite_master WHERE name IN ('v9', 'g9', 'i9') ORDER BY name;
+----
+"trigger" "g9" "CREATE TRIGGER g9 AFTER INSERT ON s10 BEGIN SELECT NEW.id; END"
+"index" "i9" "CREATE UNIQUE INDEX i9 ON s10 (\"select\")"
+"view" "v9" "CREATE VIEW v9 AS SELECT 1 AS one"
+
+DROP TABLE tt9;
+----
+ok
+
+DROP VIEW v9;
+----
+ok
+
+DROP TABLE s10;
+----
+ok
+
+DROP TABLE s9;
+----
+ok
+
+CREATE INDEX ix_oid ON t1 (oid);
+----
+error: no such column: oid
+
+CREATE INDEX ix_rowid_expr ON t1 (rowid + 1);
+----
+error: no such column: rowid
+
+## the order of index_list, the key of index_xinfo, sqlite_sequence once made
+CREATE TABLE il (a TEXT UNIQUE ON CONFLICT REPLACE, b TEXT PRIMARY KEY, c UNIQUE, d, UNIQUE (c, d) ON CONFLICT REPLACE);
+----
+ok
+
+CREATE INDEX il_d ON il (d);
+----
+ok
+
+CREATE UNIQUE INDEX il_cd ON il (d, c);
+----
+ok
+
+PRAGMA index_list(il);
+----
+0 "il_cd" 1 "c" 0
+1 "il_d" 0 "c" 0
+2 "sqlite_autoindex_il_3" 1 "u" 0
+3 "sqlite_autoindex_il_2" 1 "pk" 0
+4 "sqlite_autoindex_il_4" 1 "u" 0
+5 "sqlite_autoindex_il_1" 1 "u" 0
+
+PRAGMA index_xinfo(il_d);
+----
+0 3 "d" 0 "BINARY" 1
+1 -1 NULL 0 "BINARY" 0
+
+PRAGMA index_xinfo(sqlite_autoindex_il_2);
+----
+0 1 "b" 0 "BINARY" 1
+1 -1 NULL 0 "BINARY" 0
+
+CREATE TABLE ilw (a TEXT, b INTEGER, c, PRIMARY KEY (b, a), UNIQUE (c)) WITHOUT ROWID;
+----
+ok
+
+CREATE INDEX ilw_c ON ilw (c);
+----
+ok
+
+PRAGMA index_list(ilw);
+----
+0 "ilw_c" 0 "c" 0
+1 "sqlite_autoindex_ilw_2" 1 "u" 0
+2 "sqlite_autoindex_ilw_1" 1 "pk" 0
+
+PRAGMA index_xinfo(ilw_c);
+----
+0 2 "c" 0 "BINARY" 1
+1 1 "b" 0 "BINARY" 0
+2 0 "a" 0 "BINARY" 0
+
+DROP TABLE il;
+----
+ok
+
+DROP TABLE ilw;
+----
+ok
+
+CREATE TABLE seq1 (id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+----
+ok
+
+INSERT INTO seq1 (v) VALUES ('a');
+----
+changes 1
+
+DROP TABLE seq1;
+----
+ok
+
+SELECT type, name, sql FROM sqlite_master WHERE name = 'sqlite_sequence';
+----
+"table" "sqlite_sequence" "CREATE TABLE sqlite_sequence(name,seq)"
+
+SELECT count(*) FROM sqlite_sequence;
+----
+0
+
+## what the lists of tables and collations hold of their own
+PRAGMA collation_list;
+----
+0 "RTRIM"
+1 "NOCASE"
+2 "BINARY"
+
+SELECT "schema", name, type, ncol FROM pragma_table_list WHERE name IN ('sqlite_schema', 'sqlite_temp_schema') ORDER BY 1, 2;
+----
+"main" "sqlite_schema" "table" 5
+"temp" "sqlite_temp_schema" "table" 5
+

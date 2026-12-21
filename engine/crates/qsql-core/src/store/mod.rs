@@ -13,6 +13,7 @@
 //! Pages are read through a bounded pool (the memory budget); a page written by a checkpoint
 //! is verified against its expected checksum when it is read, a frame against its own.
 
+pub mod coord;
 pub mod io;
 
 use std::collections::HashMap;
@@ -263,6 +264,16 @@ struct Inner {
     retain_bytes: u64,
     /// Where the current segment can be read from.
     seg_start: Start,
+    /// The csn of the last commit the log holds as far as this store has read or written
+    /// it (the checkpoint's at first).
+    tip: u64,
+    /// Pages no allocation may take although this epoch's directory shows them free: other
+    /// processes still read them, in the checkpoints they pinned (see `coord`). One bit per
+    /// page; empty for none.
+    excluded: Vec<u64>,
+    /// What `excluded` was worked out for (see `Store::set_excluded`); None: it is to be
+    /// worked out again before anything is allocated.
+    excluded_for: Option<(u64, u64)>,
 }
 
 /// Where the frames of a log segment can be read from again, for a replica: its first frame,
@@ -292,6 +303,15 @@ struct Stretch {
 impl Inner {
     fn used(&self, p: u32) -> bool {
         self.used[(p / 64) as usize] >> (p % 64) & 1 == 1
+    }
+
+    /// Taken for an allocation: in use, or excluded.
+    fn busy(&self, p: u32) -> bool {
+        self.busy_word((p / 64) as usize) >> (p % 64) & 1 == 1
+    }
+
+    fn busy_word(&self, w: usize) -> u64 {
+        self.used[w] | self.excluded.get(w).copied().unwrap_or(0)
     }
 
     fn set_used(&mut self, p: u32, v: bool) {
@@ -329,14 +349,14 @@ impl Inner {
                 start = p;
                 continue;
             }
-            if p % 64 == 0 && self.used[(p / 64) as usize] == u64::MAX {
+            if p % 64 == 0 && self.busy_word((p / 64) as usize) == u64::MAX {
                 // a full word: skip it
                 run = 0;
                 p += 64;
                 start = p;
                 continue;
             }
-            if self.used(p) {
+            if self.busy(p) {
                 run = 0;
                 start = p + 1;
             } else {
@@ -367,12 +387,12 @@ impl Inner {
         let (mut start, mut run) = (from, 0u32);
         let mut p = from.max(1);
         while p < end {
-            if p % 64 == 0 && self.used[(p / 64) as usize] == u64::MAX {
+            if p % 64 == 0 && self.busy_word((p / 64) as usize) == u64::MAX {
                 run = 0;
                 p += 64;
                 continue;
             }
-            if self.used(p) {
+            if self.busy(p) {
                 run = 0;
             } else {
                 if run == 0 {
@@ -478,6 +498,30 @@ impl Inner {
     }
 
     fn load_directory(&mut self, b: &[u8]) -> Result<()> {
+        self.install(Directory::parse(b)?);
+        Ok(())
+    }
+
+    fn install(&mut self, d: Directory) {
+        self.pages = d.pages;
+        self.used = d.used;
+        self.crc = d.crc;
+        self.live = d.live;
+        self.cursor = 1;
+    }
+}
+
+/// A checkpoint's page directory: which pages are in use, their checksums, the live bytes
+/// of the shared ones.
+pub struct Directory {
+    pages: u32,
+    used: Vec<u64>,
+    crc: Vec<u32>,
+    live: Vec<u32>,
+}
+
+impl Directory {
+    fn parse(b: &[u8]) -> Result<Directory> {
         let corrupt = || Error::Corrupt("page directory".into(), "truncated".into());
         if b.len() < 4 {
             return Err(corrupt());
@@ -487,14 +531,40 @@ impl Inner {
         if b.len() != 4 + words * 8 + pages * 8 {
             return Err(corrupt());
         }
-        self.pages = pages as u32;
-        self.used = (0..words).map(|i| get_u64(b, 4 + i * 8)).collect();
         let at = 4 + words * 8;
-        self.crc = (0..pages).map(|i| get_u32(b, at + i * 4)).collect();
-        let at = at + pages * 4;
-        self.live = (0..pages).map(|i| get_u32(b, at + i * 4)).collect();
-        self.cursor = 1;
-        Ok(())
+        Ok(Directory {
+            pages: pages as u32,
+            used: (0..words).map(|i| get_u64(b, 4 + i * 8)).collect(),
+            crc: (0..pages).map(|i| get_u32(b, at + i * 4)).collect(),
+            live: (0..pages).map(|i| get_u32(b, at + pages * 4 + i * 4)).collect(),
+        })
+    }
+
+    /// The pages in use, one bit per page.
+    pub fn used(&self) -> &[u64] {
+        &self.used
+    }
+}
+
+/// A place in the log, and the segments passed on the way there (see `Store::follow_from`).
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    wal: WalPos,
+    start: Start,
+    tip: u64,
+    passed: Vec<Stretch>,
+    bytes: u64,
+}
+
+impl Cursor {
+    /// Where the replay of checkpoint `sb` begins.
+    pub fn at(sb: &Superblock) -> Cursor {
+        Cursor { wal: sb.wal, start: Start { off: sb.wal.off, prev: sb.wal.prev_crc, csn: sb.csn + 1 }, tip: sb.csn, passed: Vec::new(), bytes: 0 }
+    }
+
+    /// The csn of the last commit read.
+    pub fn tip(&self) -> u64 {
+        self.tip
     }
 }
 
@@ -663,7 +733,7 @@ impl Store {
         let store = Store {
             io,
             uuid,
-            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb: Superblock::default(), wal: WalPos::default(), wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: Start::default() }),
+            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb: Superblock::default(), wal: WalPos::default(), wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: Start::default(), tip: 0, excluded: Vec::new(), excluded_for: None }),
             pool: Pool::new(pool_budget_pages),
             poisoned: AtomicBool::new(false),
             checkpoints: AtomicU64::new(0),
@@ -719,7 +789,7 @@ impl Store {
         let store = Store {
             io,
             uuid,
-            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb, wal: sb.wal, wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: Start { off: sb.wal.off, prev: sb.wal.prev_crc, csn: sb.csn + 1 } }),
+            inner: Mutex::new(Inner { used: Vec::new(), pages: 0, cursor: 1, crc: Vec::new(), live: Vec::new(), sb, wal: sb.wal, wal_since: 0, old_segments: Vec::new(), retained: Vec::new(), retain_bytes: 0, seg_start: Start { off: sb.wal.off, prev: sb.wal.prev_crc, csn: sb.csn + 1 }, tip: sb.csn, excluded: Vec::new(), excluded_for: None }),
             pool: Pool::new(pool_budget_pages),
             poisoned: AtomicBool::new(false),
             checkpoints: AtomicU64::new(0),
@@ -747,6 +817,15 @@ impl Store {
     /// `wal_frames_from` (for replication); the default 0 frees them at the checkpoint.
     pub fn set_log_retention(&self, bytes: u64) {
         self.inner.lock().unwrap().retain_bytes = bytes;
+    }
+
+    pub fn log_retention(&self) -> u64 {
+        self.inner.lock().unwrap().retain_bytes
+    }
+
+    /// The completed log segments kept readable, as (first page, pages).
+    pub fn kept_segments(&self) -> Vec<(u32, u32)> {
+        self.inner.lock().unwrap().retained.iter().map(|s| (s.page, s.pages)).collect()
     }
 
     /// Every commit frame with a csn above `after`, from the retained segments and the
@@ -875,6 +954,32 @@ impl Store {
     /// need not be a whole page).
     pub fn file_len(&self) -> Result<u64> {
         self.io.len().map_err(|e| self.io_err(e))
+    }
+
+    /// Whether the file is an image in memory (`MemIo`).
+    pub fn in_memory(&self) -> bool {
+        self.io.in_memory()
+    }
+
+    /// Whether the file can be written (not one opened read-only).
+    pub fn writable(&self) -> bool {
+        self.io.writable()
+    }
+
+    /// Write the whole file, as it is now, to `out`; returns its length. The caller keeps
+    /// every writer of the file away meanwhile (`Core::backup`): what lies between two
+    /// commits is a file that opens as it was, as after a crash at that moment.
+    pub fn copy_to(&self, out: &mut dyn std::io::Write) -> Result<u64> {
+        let len = self.file_len()?;
+        let mut buf = vec![0u8; (1 << 20).min(len as usize)];
+        let mut at = 0u64;
+        while at < len {
+            let n = buf.len().min((len - at) as usize);
+            self.read(at, &mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            at += n as u64;
+        }
+        Ok(len)
     }
 
     pub fn stats(&self) -> StoreStats {
@@ -1085,6 +1190,11 @@ impl Store {
         let need = frame.len();
         let (writes, since) = {
             let mut g = self.inner.lock().unwrap();
+            if csn != g.tip + 1 {
+                // the log is not where this commit was made: another process has appended
+                // since, and this one has not read it (or a commit was made twice)
+                return Err(Error::Storage(format!("commit {csn} would follow commit {} in the log", g.tip)));
+            }
             let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
             let remaining = g.wal.seg_pages as usize * PAGE - g.wal.off as usize;
             if remaining < need + LINK_LEN {
@@ -1111,6 +1221,7 @@ impl Store {
             g.wal.off += need as u32;
             g.wal.prev_crc = crc;
             g.wal_since += need as u64;
+            g.tip = csn;
             (writes, g.wal_since)
         };
         for (off, data) in &writes {
@@ -1127,16 +1238,78 @@ impl Store {
     /// behind: what is replayed here is what a replica of this file may still lack.
     /// Returns the number of commits replayed.
     pub fn wal_replay(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<usize> {
-        let (mut pos, mut start) = {
-            let g = self.inner.lock().unwrap();
-            (g.sb.wal, Start { off: g.sb.wal.off, prev: g.sb.wal.prev_crc, csn: g.sb.csn + 1 })
-        };
-        // the csn of the next commit: a segment begins with it
-        let mut next = start.csn;
         let mut n = 0usize;
-        let mut bytes = 0u64;
+        self.follow(None, |csn, payload| {
+            n += 1;
+            f(csn, payload)
+        })?;
+        Ok(n)
+    }
+
+    /// Read the log on from where this store is (the checkpoint it opened, then the last
+    /// commit it read or wrote), calling `f` for every commit in order, up to commit `upto`
+    /// or, with None, to the end of the chain. A commit is the one after the last only if
+    /// its frame continues the checksum chain and carries the next number.
+    ///
+    /// The log another process writes is read so, up to the commit it has published (it is
+    /// durable then; what lies beyond may be a frame being written). `Broken`: the chain
+    /// ends before `upto`. The segment this store was in has been freed by a checkpoint and
+    /// taken again since, by the log or by another checkpoint: the commits after it are to
+    /// be had from that checkpoint (`load_epoch`).
+    pub fn follow(&self, upto: Option<u64>, f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<Followed> {
+        let mut cur = {
+            let g = self.inner.lock().unwrap();
+            Cursor { wal: g.wal, start: g.seg_start, tip: g.tip, passed: Vec::new(), bytes: 0 }
+        };
+        let out = self.follow_from(&mut cur, upto, f);
+        // what was read is in no checkpoint: it counts like what this session logs (as 0, a
+        // database opened with a log and closed without a commit left the log to be
+        // replayed by every open after it, and a compaction took the file for checkpointed)
+        let mut g = self.inner.lock().unwrap();
+        g.wal = cur.wal;
+        g.seg_start = cur.start;
+        g.tip = cur.tip;
+        g.wal_since += cur.bytes;
+        for s in cur.passed {
+            g.old_segments.push((s.page, s.pages));
+            g.retained.push(s);
+        }
+        out
+    }
+
+    /// `follow` from a place of the caller's own (a state being built from a newer
+    /// checkpoint, while the one it replaces goes on from this store's place). The segments
+    /// it finds are marked used here, as they are.
+    ///
+    /// A link is part of the log once a commit follows it. One that none follows was left by
+    /// a process that did not live to write the commit (or the checkpoint that moved the
+    /// log): the cursor stays before it and its segment stays free, so that the next commit
+    /// is written over it by whichever process comes first. Were it followed, a process that
+    /// read to the end of the chain would wait in that segment for a commit which another
+    /// process, reading only what is published, writes in place of the link; and the
+    /// segment, which no checkpoint knows, may be a page some checkpoint has taken since.
+    pub fn follow_from(&self, cur: &mut Cursor, upto: Option<u64>, f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<Followed> {
+        // where the cursor was before the first link no commit has followed yet, and the
+        // segments such links name
+        let mut before: Option<(WalPos, Start, usize)> = None;
+        let mut named: Vec<(u32, u32)> = Vec::new();
+        let out = self.follow_on(cur, upto, f, &mut before, &mut named);
+        if let Some((wal, start, passed)) = before {
+            cur.wal = wal;
+            cur.start = start;
+            cur.passed.truncate(passed);
+        }
+        out?;
+        Ok(if upto.is_none_or(|u| cur.tip >= u) { Followed::Reached } else { Followed::Broken })
+    }
+
+    fn follow_on(&self, cur: &mut Cursor, upto: Option<u64>, mut f: impl FnMut(u64, &[u8]) -> Result<()>, before: &mut Option<(WalPos, Start, usize)>, named: &mut Vec<(u32, u32)>) -> Result<()> {
         let mut hdr = [0u8; FRAME_HDR];
         loop {
+            if upto.is_some_and(|u| cur.tip >= u) {
+                break;
+            }
+            let pos = cur.wal;
             let remaining = pos.seg_pages as usize * PAGE - pos.off as usize;
             if remaining < LINK_LEN {
                 break;
@@ -1148,6 +1321,11 @@ impl Store {
             let csn = get_u64(&hdr, 12);
             let crc = get_u32(&hdr, 20);
             if get_u32(&hdr, 0) != WAL_MAGIC || (kind != KIND_COMMIT && kind != KIND_LINK) || len > remaining - FRAME_HDR {
+                break;
+            }
+            // a commit carries the next number; a link the number of the commit after it,
+            // or, from a checkpoint that moved the log (`move_log`), of the one before it
+            if csn != cur.tip + 1 && !(kind == KIND_LINK && csn == cur.tip) {
                 break;
             }
             let mut payload = vec![0u8; len];
@@ -1163,32 +1341,221 @@ impl Store {
                 if seg == 0 || pages == 0 {
                     break;
                 }
-                let mut g = self.inner.lock().unwrap();
-                g.grow_to(seg + pages);
-                for q in seg..seg + pages {
-                    g.set_used(q, true);
+                if before.is_none() {
+                    *before = Some((cur.wal, cur.start, cur.passed.len()));
                 }
-                g.old_segments.push((pos.page, pos.seg_pages));
-                g.retained.push(Stretch { page: pos.page, pages: pos.seg_pages, start });
-                pos = WalPos { page: seg, off: 0, seg_pages: pages, prev_crc: crc };
-                start = Start { off: 0, prev: crc, csn: next };
+                named.push((seg, pages));
+                cur.passed.push(Stretch { page: pos.page, pages: pos.seg_pages, start: cur.start });
+                cur.wal = WalPos { page: seg, off: 0, seg_pages: pages, prev_crc: crc };
+                cur.start = Start { off: 0, prev: crc, csn: cur.tip + 1 };
                 continue;
             }
+            // a commit: the links before it belong to the log, and their segments are in use
+            if before.take().is_some() {
+                let mut g = self.inner.lock().unwrap();
+                for (seg, pages) in named.drain(..) {
+                    g.grow_to(seg + pages);
+                    for q in seg..seg + pages {
+                        g.set_used(q, true);
+                    }
+                }
+            }
             f(csn, &payload)?;
-            next = csn + 1;
-            n += 1;
-            bytes += (FRAME_HDR + len) as u64;
-            pos.off += (FRAME_HDR + len) as u32;
-            pos.prev_crc = crc;
+            cur.tip = csn;
+            cur.wal.off += (FRAME_HDR + len) as u32;
+            cur.wal.prev_crc = crc;
+            cur.bytes += (FRAME_HDR + len) as u64;
         }
+        Ok(())
+    }
+
+    /// Whether the log goes on after the last commit this store has read or written: a
+    /// frame that continues the chain with the next commit (after a link, perhaps).
+    pub fn more_after_tip(&self) -> Result<bool> {
+        let mut cur = {
+            let g = self.inner.lock().unwrap();
+            Cursor { wal: g.wal, start: g.seg_start, tip: g.tip, passed: Vec::new(), bytes: 0 }
+        };
+        let next = cur.tip + 1;
+        Ok(self.follow_from(&mut cur, Some(next), |_, _| Ok(()))? == Followed::Reached)
+    }
+
+    /// The csn of the last commit this store has read or written.
+    pub fn tip(&self) -> u64 {
+        self.inner.lock().unwrap().tip
+    }
+
+    /// The sequence number of the checkpoint this store reads (its epoch).
+    pub fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap().sb.seq
+    }
+
+    /// The superblock of the checkpoint this store reads.
+    pub fn superblock(&self) -> Superblock {
+        self.inner.lock().unwrap().sb
+    }
+
+    /// The superblocks in the file now, intact ones only.
+    pub fn superblocks(&self) -> Result<Vec<Superblock>> {
+        let mut sbs = [0u8; 2 * BLOCK];
+        self.read(BLOCK as u64, &mut sbs)?;
+        Ok([Superblock::decode(&sbs[..BLOCK], &self.uuid), Superblock::decode(&sbs[BLOCK..], &self.uuid)].into_iter().flatten().collect())
+    }
+
+    /// The superblock of checkpoint `seq`, if it is intact in the file (the next but one
+    /// checkpoint writes over it).
+    pub fn superblock_at(&self, seq: u64) -> Result<Option<Superblock>> {
+        let mut b = [0u8; BLOCK];
+        self.read((1 + seq % 2) * BLOCK as u64, &mut b)?;
+        Ok(Superblock::decode(&b, &self.uuid).filter(|sb| sb.seq == seq))
+    }
+
+    /// The directory of checkpoint `sb` (another process's, perhaps), read past the pool.
+    pub fn read_directory(&self, sb: &Superblock) -> Result<Directory> {
+        Directory::parse(&self.read_blob_direct(sb.directory)?)
+    }
+
+    /// While a state is built from a newer checkpoint and the one it replaces still reads
+    /// the checkpoint before: the newer one's pages are checked against their checksums as
+    /// well. A page in use in both holds the same in both (nobody writes over a page while
+    /// a process pins a checkpoint that uses it), and a page of one only is read only by the
+    /// state of that one.
+    pub fn merge_epoch(&self, d: &Directory) {
         let mut g = self.inner.lock().unwrap();
-        g.wal = pos;
-        g.seg_start = start;
-        // what was replayed is in no checkpoint: it counts like what this session logs (as
-        // 0, a database opened with a log and closed without a commit left the log to be
-        // replayed by every open after it, and a compaction took the file for checkpointed)
-        g.wal_since = bytes;
-        Ok(n)
+        g.grow_to(d.pages);
+        for p in 0..d.pages {
+            if d.used[(p / 64) as usize] >> (p % 64) & 1 == 1 {
+                g.crc[p as usize] = d.crc[p as usize];
+            }
+        }
+    }
+
+    /// Read from checkpoint `sb` on, from the place `cur` in the log after it: the state
+    /// built from it replaces the one before (see `merge_epoch`).
+    ///
+    /// `kept`: the completed segments the processes keep for replicas (the checkpoint shows
+    /// them free); those of them this store had found stay readable here.
+    pub fn install_epoch(&self, sb: Superblock, d: Directory, mut cur: Cursor, kept: &[(u32, u32)]) {
+        let mut g = self.inner.lock().unwrap();
+        let still: Vec<Stretch> = g.retained.iter().filter(|s| kept.contains(&(s.page, s.pages))).copied().collect();
+        // a segment this store has read from an earlier frame than the checkpoint's place
+        // in it stays readable from there (for replicas); were it taken again meanwhile,
+        // its frames would not continue the chain, and nothing is handed out from it
+        let known: Vec<Stretch> = g.retained.iter().copied().chain([Stretch { page: g.wal.page, pages: g.wal.seg_pages, start: g.seg_start }]).collect();
+        let earlier = |page: u32, pages: u32, start: Start| known.iter().find(|k| k.page == page && k.pages == pages && k.start.csn < start.csn).map_or(start, |k| k.start);
+        for s in &mut cur.passed {
+            s.start = earlier(s.page, s.pages, s.start);
+        }
+        cur.start = earlier(cur.wal.page, cur.wal.seg_pages, cur.start);
+        g.install(d);
+        for &(page, n) in kept {
+            g.grow_to(page + n);
+            for q in page..page + n {
+                g.set_used(q, true);
+            }
+        }
+        // the segments the log has gone on in since the checkpoint
+        for s in cur.passed.iter().map(|s| (s.page, s.pages)).chain([(cur.wal.page, cur.wal.seg_pages)]) {
+            g.grow_to(s.0 + s.1);
+            for q in s.0..s.0 + s.1 {
+                g.set_used(q, true);
+            }
+        }
+        g.sb = sb;
+        g.wal = cur.wal;
+        g.seg_start = cur.start;
+        g.tip = cur.tip;
+        g.wal_since = cur.bytes;
+        g.old_segments = cur.passed.iter().map(|s| (s.page, s.pages)).collect();
+        g.retained = still;
+        g.retained.extend(cur.passed);
+        g.excluded.clear();
+        g.excluded_for = None;
+    }
+
+    /// `install_epoch` from the checkpoint's own place in the log.
+    pub fn load_epoch(&self, sb: Superblock) -> Result<()> {
+        let d = self.read_directory(&sb)?;
+        self.install_epoch(sb, d, Cursor::at(&sb), &[]);
+        Ok(())
+    }
+
+    /// The pages in use in a checkpoint's directory, one bit per page: what another process
+    /// that pinned that checkpoint may read. Read past the pool: the directory is another
+    /// epoch's.
+    pub fn directory_used(&self, dir: BlobRef) -> Result<Vec<u64>> {
+        let b = self.read_blob_direct(dir)?;
+        let corrupt = || Error::Corrupt("page directory".into(), "truncated".into());
+        if b.len() < 4 {
+            return Err(corrupt());
+        }
+        let pages = get_u32(&b, 0) as usize;
+        let words = pages.div_ceil(64);
+        if b.len() != 4 + words * 8 + pages * 8 {
+            return Err(corrupt());
+        }
+        Ok((0..words).map(|i| get_u64(&b, 4 + i * 8)).collect())
+    }
+
+    /// No allocation takes these pages (one bit per page) until the next call: other
+    /// processes read them. `key` says what they were worked out for (`excluded_for`).
+    pub fn set_excluded(&self, mut bits: Vec<u64>, key: Option<(u64, u64)>) {
+        let mut g = self.inner.lock().unwrap();
+        g.excluded_for = key;
+        while bits.last() == Some(&0) {
+            bits.pop();
+        }
+        // the file is not to grow into them either
+        if let Some(last) = (0..bits.len() * 64).rev().find(|&p| bits[p / 64] >> (p % 64) & 1 == 1) {
+            g.grow_to(last as u32 + 1);
+        }
+        g.excluded = bits;
+    }
+
+    /// What the pages excluded now were worked out for; None after a re-base.
+    pub fn excluded_for(&self) -> Option<(u64, u64)> {
+        self.inner.lock().unwrap().excluded_for
+    }
+
+    /// Drop from the pool what the checkpoint this store reads has no use for: after a
+    /// re-base, once no state of the checkpoint before reads its pages any more, which
+    /// other processes may then write over.
+    pub fn sweep_pool(&self) {
+        let used: Vec<u64> = self.inner.lock().unwrap().used.clone();
+        let in_use = |p: u32| used.get((p / 64) as usize).is_some_and(|w| w >> (p % 64) & 1 == 1);
+        let mut g = self.pool.inner.lock().unwrap();
+        let gone: Vec<u32> = g.map.keys().copied().filter(|&p| !in_use(p)).collect();
+        for p in gone {
+            if let Some(i) = g.map.remove(&p) {
+                g.frames[i].referenced = false;
+                g.frames[i].page = u32::MAX;
+            }
+        }
+    }
+
+    /// Drop everything from the pool: the checkpoint its pages came from may be another
+    /// process's to write over now.
+    pub fn clear_pool(&self) {
+        let mut g = self.pool.inner.lock().unwrap();
+        g.map.clear();
+        g.frames.clear();
+        g.hand = 0;
+    }
+
+    /// Make everything written durable: a commit or a checkpoint that a process wrote and
+    /// did not live to publish is published by the next one, after this.
+    pub fn sync_now(&self) -> Result<()> {
+        self.sync()
+    }
+
+    /// A blob read from the file itself, not through the pool, and checked.
+    fn read_blob_direct(&self, r: BlobRef) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; r.len as usize];
+        self.read(r.page as u64 * PAGE as u64 + r.off as u64, &mut out)?;
+        if crc32fast::hash(&out) != r.crc {
+            return Err(Error::Corrupt(format!("blob at page {} offset {}", r.page, r.off), "checksum mismatch".into()));
+        }
+        Ok(out)
     }
 
     /// Start a checkpoint: pages and blobs written through it become visible to future opens
@@ -1280,7 +1647,7 @@ impl Store {
                 let (page, n) = (g.retained[i].page, g.retained[i].pages);
                 let to = g.find_run(1, n, page).unwrap_or_else(|| {
                     let mut p = page;
-                    while p > 1 && !g.used(p - 1) {
+                    while p > 1 && !g.busy(p - 1) {
                         p -= 1;
                     }
                     p
@@ -1312,13 +1679,15 @@ impl Store {
         let (last, gone) = {
             let mut g = self.inner.lock().unwrap();
             let mut last = g.pages;
-            while last > 1 && !g.used(last - 1) {
+            // (not below a page another process still reads)
+            while last > 1 && !g.busy(last - 1) {
                 last -= 1;
             }
             let gone = g.pages - last;
             if gone > 0 {
                 g.pages = last;
                 g.used.truncate((last as usize).div_ceil(64));
+                g.excluded.truncate((last as usize).div_ceil(64));
                 g.crc.truncate(last as usize);
                 g.live.truncate(last as usize);
                 g.cursor = g.cursor.min(last);
@@ -1391,6 +1760,15 @@ impl Store {
             }
         }
     }
+}
+
+/// How far `Store::follow` got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Followed {
+    /// To the commit asked for, or to the end of the chain.
+    Reached,
+    /// The chain ends before the commit asked for.
+    Broken,
 }
 
 /// Shared pages a compaction empties by writing their blobs again (`Store::sparse_pages`).
@@ -1696,6 +2074,16 @@ impl Checkpoint<'_> {
             self.live_updates.push((p + i as u32, PAGE as u32));
         }
         Ok(BlobRef { page: p, off: 0, len: data.len() as u32, crc: crc32fast::hash(data) })
+    }
+
+    /// Write the shared pages that still take small blobs, so that the blobs this checkpoint
+    /// has written so far can be read: for whoever converts one part of the file from what
+    /// another has become. They are closed with it, full or not.
+    pub fn close_slabs(&mut self) -> Result<()> {
+        while !self.slabs.is_empty() {
+            self.flush_slab(self.slabs.len() - 1)?;
+        }
+        Ok(())
     }
 
     /// Write one of the open shared pages to the file and close it.
@@ -2508,5 +2896,215 @@ mod tests {
             reopened.release(rel);
         }
         assert!(outcomes.0 > 0 && outcomes.1 > 0, "{outcomes:?}");
+    }
+
+    /// The bytes of blob `seed` of a checkpoint in the simulation below.
+    fn sim_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len).map(|_| (splitmix_test(&mut x) & 0xFF) as u8).collect()
+    }
+
+    fn splitmix_test(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn sim_snapshot(blobs: &[(BlobRef, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (r, seed) in blobs {
+            for v in [r.page, r.off, r.len, r.crc] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&seed.to_le_bytes());
+        }
+        out
+    }
+
+    fn sim_blobs(snapshot: &[u8]) -> Vec<(BlobRef, u64)> {
+        snapshot.chunks_exact(24).map(|c| (BlobRef { page: get_u32(c, 0), off: get_u32(c, 4), len: get_u32(c, 8), crc: get_u32(c, 12) }, get_u64(c, 16))).collect()
+    }
+
+    /// One process writes (commits, checkpoints, compactions that cut the file), another
+    /// follows its log and reads the blobs of the checkpoint it has pinned, which the writer
+    /// keeps out of its allocations. The follower never reads a wrong byte or a checksum
+    /// that fails, reads every commit as it was written, and finds out by itself when the
+    /// log it was reading has been written over (then it starts from the newest checkpoint).
+    #[test]
+    fn a_follower_reads_what_it_pinned_and_every_commit() {
+        let mut totals = (0, 0);
+        for seed in 0..24u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1;
+            let (_sim, io) = sim();
+            let writer = Store::create(io.clone(), 64).unwrap();
+            let follower = Store::open(io.clone(), 16).unwrap();
+            let mut payloads: HashMap<u64, Vec<u8>> = HashMap::new();
+            // the blobs of the writer's newest checkpoint
+            let mut live: Vec<(BlobRef, u64)> = Vec::new();
+            let mut next_seed = 1u64;
+            let (mut breaks, mut rebases, mut compactions, mut followed) = (0, 0, 0, 0u64);
+            for _ in 0..300 {
+                match splitmix_test(&mut rng) % 10 {
+                    0..=4 => {
+                        // a commit; now and then one that takes more than a segment
+                        let csn = writer.tip() + 1;
+                        let len = if splitmix_test(&mut rng) % 8 == 0 { 70_000 + (splitmix_test(&mut rng) % 200_000) as usize } else { 1 + (splitmix_test(&mut rng) % 3000) as usize };
+                        let p = sim_bytes(csn ^ seed << 32, len);
+                        writer.wal_append(csn, &p).unwrap();
+                        payloads.insert(csn, p);
+                    }
+                    5..=6 => {
+                        // a checkpoint (or a compaction): some blobs written again, some given
+                        // back, some new
+                        let compact = splitmix_test(&mut rng) % 3 == 0;
+                        let mut cp = if compact { writer.compaction(None, 0, false, SparsePages::default()) } else { writer.checkpoint() };
+                        let mut next: Vec<(BlobRef, u64)> = Vec::new();
+                        for (r, s) in std::mem::take(&mut live) {
+                            match splitmix_test(&mut rng) % 4 {
+                                0 => cp.release_blob(r),
+                                1 => {
+                                    cp.release_blob(r);
+                                    let r = cp.blob(&sim_bytes(s, r.len as usize)).unwrap();
+                                    next.push((r, s));
+                                }
+                                _ => next.push((cp.settle_blob(r).unwrap(), s)),
+                            }
+                        }
+                        for _ in 0..splitmix_test(&mut rng) % 6 {
+                            let len = 1 + (splitmix_test(&mut rng) % (3 * PAGE as u64)) as usize;
+                            let s = next_seed;
+                            next_seed += 1;
+                            next.push((cp.blob(&sim_bytes(s, len)).unwrap(), s));
+                        }
+                        let rel = cp.finish(&sim_snapshot(&next), writer.tip()).unwrap();
+                        live = next;
+                        // the follower's checkpoint is excluded while it reads it
+                        let pinned = follower.superblock();
+                        if pinned.seq != writer.epoch() {
+                            writer.set_excluded(writer.directory_used(pinned.directory).unwrap(), None);
+                        } else {
+                            writer.set_excluded(Vec::new(), None);
+                        }
+                        writer.release(rel);
+                        if compact {
+                            writer.truncate_tail().unwrap();
+                            compactions += 1;
+                        }
+                    }
+                    _ => {
+                        // the follower reads the commits published so far and its blobs
+                        let upto = writer.tip();
+                        let mut got = Vec::new();
+                        if follower.follow(Some(upto), |csn, p| {
+                            got.push(csn);
+                            assert_eq!(p, &payloads[&csn][..], "seed {seed}: commit {csn} read wrong");
+                            Ok(())
+                        }).unwrap() == Followed::Broken {
+                            breaks += 1;
+                            // from the newest checkpoint, as a process re-bases
+                            let sb = writer.superblock();
+                            follower.load_epoch(sb).unwrap();
+                            follower.sweep_pool();
+                            rebases += 1;
+                            assert_eq!(follower.follow(Some(upto), |csn, p| {
+                                assert_eq!(p, &payloads[&csn][..], "seed {seed}: commit {csn} read wrong after a re-base");
+                                Ok(())
+                            }).unwrap(), Followed::Reached, "seed {seed}");
+                        } else if splitmix_test(&mut rng) % 3 == 0 && follower.epoch() != writer.epoch() {
+                            // a re-base of its own accord
+                            follower.load_epoch(writer.superblock()).unwrap();
+                            follower.sweep_pool();
+                            follower.follow(Some(upto), |_, _| Ok(())).unwrap();
+                            rebases += 1;
+                        }
+                        followed += got.len() as u64;
+                        assert_eq!(follower.tip(), upto, "seed {seed}");
+                        let sb = follower.superblock();
+                        if !sb.snapshot.is_none() {
+                            for (r, s) in sim_blobs(&follower.read_blob(sb.snapshot).unwrap()) {
+                                assert_eq!(follower.read_blob(r).unwrap(), sim_bytes(s, r.len as usize), "seed {seed}: a blob of checkpoint {}", sb.seq);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(followed > 0 && rebases > 0, "seed {seed}: followed {followed}, re-based {rebases}, broke {breaks}, compacted {compactions}");
+            totals.0 += breaks;
+            totals.1 += compactions;
+        }
+        // the log was written over under the follower, and files were cut short
+        assert!(totals.0 > 10 && totals.1 > 50, "{totals:?}");
+    }
+
+    /// A process wrote the link to a new segment and died before the commit that was to go
+    /// there. One process reads to the end of the chain (it opens the file alone), another
+    /// only what is published; whichever writes next writes over the link, and the other
+    /// reads that commit. (The first used to follow the link and wait in the new segment
+    /// for a commit the second wrote in the link's place: `the log ends before commit N,
+    /// which another process published`. And the segment, which no checkpoint knew, was
+    /// marked used by the one and free for the other.)
+    #[test]
+    fn a_link_no_commit_follows_is_not_part_of_the_log() {
+        for links in 1..=2u32 {
+            let (_sim, io) = sim();
+            let writer = Store::create(io.clone(), 64).unwrap();
+            writer.wal_append(1, b"first").unwrap();
+            writer.wal_append(2, b"second").unwrap();
+            // the link, and with `links` 2 the link a first commit of a new segment leaves
+            // when it does not fit there either
+            let at = writer.inner.lock().unwrap().wal;
+            let pages = writer.inner.lock().unwrap().pages;
+            let (seg, far) = (pages + 3, pages + 9);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&seg.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            let f = Store::frame(at.prev_crc, KIND_LINK, 3, &payload);
+            let crc = get_u32(&f, 20);
+            io.write_at(at.page as u64 * PAGE as u64 + at.off as u64, &f).unwrap();
+            if links == 2 {
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&far.to_le_bytes());
+                payload.extend_from_slice(&2u32.to_le_bytes());
+                io.write_at(seg as u64 * PAGE as u64, &Store::frame(crc, KIND_LINK, 3, &payload)).unwrap();
+            }
+            io.sync().unwrap();
+            // read to the end of the chain, as at open
+            let reader = Store::open(io.clone(), 64).unwrap();
+            let mut got = Vec::new();
+            assert_eq!(reader.wal_replay(|csn, p| {
+                got.push((csn, p.to_vec()));
+                Ok(())
+            }).unwrap(), 2);
+            {
+                let g = reader.inner.lock().unwrap();
+                assert_eq!((g.wal, g.tip), (at, 2), "{links} link(s): the reader stays before them");
+                assert!(g.pages <= seg || !g.used(seg), "{links} link(s): the segment a link named is free");
+                assert!(g.old_segments.is_empty() && g.retained.is_empty(), "{links} link(s): no segment was left behind");
+            }
+            assert!(!reader.more_after_tip().unwrap());
+            // the next commit goes where the link was, and is read from there
+            writer.wal_append(3, b"third").unwrap();
+            assert_eq!(writer.inner.lock().unwrap().wal.page, at.page);
+            assert_eq!(reader.follow(Some(3), |csn, p| {
+                got.push((csn, p.to_vec()));
+                Ok(())
+            }).unwrap(), Followed::Reached, "{links} link(s)");
+            assert_eq!(got, vec![(1, b"first".to_vec()), (2, b"second".to_vec()), (3, b"third".to_vec())]);
+            // and a link a commit does follow is followed, its segment in use
+            let large = vec![5u8; 3 * PAGE];
+            reader.wal_append(4, &large).unwrap();
+            let next = reader.inner.lock().unwrap().wal;
+            assert_ne!(next.page, at.page);
+            assert_eq!(writer.follow(Some(4), |csn, p| {
+                assert_eq!((csn, p), (4, &large[..]));
+                Ok(())
+            }).unwrap(), Followed::Reached, "{links} link(s)");
+            let g = writer.inner.lock().unwrap();
+            assert_eq!((g.wal, g.tip), (next, 4));
+            assert!((next.page..next.page + next.seg_pages).all(|q| g.used(q)));
+            assert_eq!(g.old_segments, vec![(at.page, at.seg_pages)]);
+        }
     }
 }

@@ -1,0 +1,535 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Collations: BINARY, NOCASE and RTRIM wherever SQLite compares by one: comparisons, BETWEEN,
+# IN, IS, CASE, nullif(), min() and max(), ORDER BY, GROUP BY, DISTINCT, set operations,
+# aggregates, windows, views; the names of collations, and what a column or an index can be
+# declared with.
+
+## the table
+CREATE TABLE w (id INTEGER PRIMARY KEY, t TEXT, n TEXT COLLATE NOCASE, x);
+----
+ok
+
+INSERT INTO w VALUES (1, 'a', 'a', 'a'), (2, 'a ', 'A', 'A '), (3, 'b', 'b', 1), (4, 'B  ', 'B', NULL), (5, NULL, NULL, 'b'), (6, ' a', 'a ', x'61'), (7, 'A', 'c', 2.5);
+----
+changes 7
+
+CREATE INDEX w_t ON w (t);
+----
+ok
+
+## comparisons
+SELECT id FROM w WHERE t = 'a' COLLATE RTRIM ORDER BY id;
+----
+1
+2
+
+SELECT id FROM w WHERE t COLLATE RTRIM = 'B' ORDER BY id;
+----
+4
+
+SELECT id FROM w WHERE t COLLATE RTRIM > 'a' ORDER BY id;
+----
+3
+
+SELECT id FROM w WHERE t <= 'B ' COLLATE RTRIM ORDER BY id;
+----
+4
+6
+7
+
+SELECT id FROM w WHERE t COLLATE RTRIM BETWEEN 'a' AND 'b' ORDER BY id;
+----
+1
+2
+3
+
+SELECT id FROM w WHERE t BETWEEN 'A' AND 'a' COLLATE RTRIM ORDER BY id;
+----
+1
+2
+4
+7
+
+SELECT id FROM w WHERE t COLLATE RTRIM <> 'a' ORDER BY id;
+----
+3
+4
+6
+7
+
+SELECT id, t IS 'a' COLLATE RTRIM, t IS NOT 'a' COLLATE RTRIM FROM w ORDER BY id;
+----
+1 1 0
+2 1 0
+3 0 1
+4 0 1
+5 0 1
+6 0 1
+7 0 1
+
+SELECT id FROM w WHERE x = 'a' COLLATE RTRIM ORDER BY id;
+----
+1
+
+SELECT id FROM w WHERE x COLLATE RTRIM < 'b' ORDER BY id;
+----
+1
+2
+3
+7
+
+SELECT id FROM w WHERE n = 'a ' COLLATE RTRIM ORDER BY id;
+----
+1
+6
+
+SELECT id FROM w WHERE n COLLATE BINARY = 'a' ORDER BY id;
+----
+1
+
+SELECT id FROM w WHERE n = 'A' ORDER BY id;
+----
+1
+2
+
+SELECT 'a' = 'A' COLLATE nocase, 'a ' = 'a' COLLATE rtrim, 'a' = 'A' COLLATE "NOCASE", 'a' = 'A' COLLATE Binary;
+----
+1 1 1 0
+
+## IN
+SELECT id FROM w WHERE t COLLATE RTRIM IN ('a', 'B') ORDER BY id;
+----
+1
+2
+4
+
+SELECT id FROM w WHERE t IN ('a' COLLATE RTRIM, 'b') ORDER BY id;
+----
+1
+3
+
+SELECT id FROM w WHERE t COLLATE RTRIM NOT IN ('a', 'b') ORDER BY id;
+----
+4
+6
+7
+
+SELECT id FROM w WHERE t COLLATE RTRIM IN (SELECT t FROM w WHERE id = 1) ORDER BY id;
+----
+1
+2
+
+SELECT id FROM w WHERE x IN (SELECT t COLLATE RTRIM FROM w WHERE id IN (1, 7)) ORDER BY id;
+----
+1
+2
+
+SELECT id FROM w WHERE t NOT IN (SELECT t COLLATE RTRIM FROM w WHERE id IN (1, 3)) ORDER BY id;
+----
+4
+6
+7
+
+SELECT id FROM w WHERE t IN (SELECT n FROM w WHERE id = 2) ORDER BY id;
+----
+7
+
+SELECT 'b' IN ('A', 'B' COLLATE NOCASE), 'b ' IN ('A', 'B', 'b' COLLATE RTRIM), 'A' IN (SELECT 'a' COLLATE NOCASE);
+----
+0 0 1
+
+## CASE and functions
+SELECT id, CASE t COLLATE RTRIM WHEN 'a' THEN 'one' WHEN 'b' THEN 'two' ELSE 'other' END FROM w ORDER BY id;
+----
+1 "one"
+2 "one"
+3 "two"
+4 "other"
+5 "other"
+6 "other"
+7 "other"
+
+SELECT id, CASE t WHEN 'a' COLLATE RTRIM THEN 1 ELSE 0 END FROM w ORDER BY id;
+----
+1 1
+2 1
+3 0
+4 0
+5 0
+6 0
+7 0
+
+SELECT CASE 'A' WHEN 'a' COLLATE NOCASE THEN 1 ELSE 0 END, CASE 'a ' WHEN 'a' COLLATE RTRIM THEN 1 ELSE 0 END;
+----
+1 1
+
+SELECT id, nullif(t COLLATE RTRIM, 'a') FROM w ORDER BY id;
+----
+1 NULL
+2 NULL
+3 "b"
+4 "B  "
+5 NULL
+6 " a"
+7 "A"
+
+SELECT nullif('A', 'a' COLLATE NOCASE), nullif('a', 'a  ' COLLATE RTRIM);
+----
+NULL NULL
+
+SELECT max('a ', 'a' COLLATE RTRIM), min('a', 'a ' COLLATE RTRIM), max('b', 'a  ' COLLATE RTRIM), min('b ' COLLATE RTRIM, 'b', 'c');
+----
+"a " "a " "b" "b"
+
+## ORDER BY
+SELECT id FROM w ORDER BY t COLLATE RTRIM, id;
+----
+5
+6
+7
+4
+1
+2
+3
+
+SELECT id FROM w ORDER BY t COLLATE RTRIM DESC, id;
+----
+3
+1
+2
+4
+7
+6
+5
+
+SELECT id, t COLLATE RTRIM AS k FROM w ORDER BY k, id;
+----
+5 NULL
+6 " a"
+7 "A"
+4 "B  "
+1 "a"
+2 "a "
+3 "b"
+
+SELECT id FROM w ORDER BY n, id;
+----
+5
+1
+2
+6
+3
+4
+7
+
+SELECT id FROM w ORDER BY n COLLATE BINARY, id;
+----
+5
+2
+4
+1
+6
+3
+7
+
+SELECT id FROM w WHERE t > '' ORDER BY t COLLATE RTRIM, id DESC;
+----
+6
+7
+4
+2
+1
+3
+
+SELECT t, id FROM w UNION ALL SELECT 'a  ', 0 ORDER BY 1 COLLATE RTRIM, 2;
+----
+NULL 5
+" a" 6
+"A" 7
+"B  " 4
+"a  " 0
+"a" 1
+"a " 2
+"b" 3
+
+## GROUP BY, DISTINCT and set operations
+SELECT count(*), min(id), max(id) FROM w GROUP BY t COLLATE RTRIM ORDER BY 2;
+----
+2 1 2
+1 3 3
+1 4 4
+1 5 5
+1 6 6
+1 7 7
+
+SELECT count(*), min(id) FROM w GROUP BY n ORDER BY 2;
+----
+2 1
+2 3
+1 5
+1 6
+1 7
+
+SELECT count(*), min(id) FROM w GROUP BY n COLLATE RTRIM ORDER BY 2;
+----
+2 1
+1 2
+1 3
+1 4
+1 5
+1 7
+
+SELECT count(*) FROM (SELECT DISTINCT t COLLATE RTRIM FROM w);
+----
+6
+
+SELECT count(*) FROM (SELECT DISTINCT n FROM w);
+----
+5
+
+SELECT count(*) FROM (SELECT t COLLATE RTRIM FROM w UNION SELECT 'a   ');
+----
+6
+
+SELECT count(*) FROM (SELECT t COLLATE RTRIM FROM w INTERSECT SELECT 'b');
+----
+1
+
+SELECT count(*) FROM (SELECT t COLLATE RTRIM FROM w EXCEPT SELECT 'a');
+----
+5
+
+SELECT count(*) FROM (SELECT n FROM w UNION SELECT 'C');
+----
+5
+
+## aggregates
+SELECT min(t COLLATE RTRIM), max(t COLLATE RTRIM), min(t), max(t) FROM w;
+----
+" a" "b" " a" "b"
+
+SELECT count(DISTINCT t COLLATE RTRIM), count(DISTINCT t), count(DISTINCT n), count(DISTINCT n COLLATE BINARY) FROM w;
+----
+5 6 4 6
+
+SELECT group_concat(id, ',' ORDER BY t COLLATE RTRIM, id) FROM w;
+----
+"5,6,7,4,1,2,3"
+
+SELECT group_concat(id, ',' ORDER BY n, id DESC) FROM w;
+----
+"5,2,1,6,4,3,7"
+
+SELECT count(*), min(id) FROM w GROUP BY t COLLATE RTRIM HAVING count(*) > 1 ORDER BY 2;
+----
+2 1
+
+## windows
+SELECT id, count(*) OVER (PARTITION BY t COLLATE RTRIM) FROM w ORDER BY id;
+----
+1 2
+2 2
+3 1
+4 1
+5 1
+6 1
+7 1
+
+SELECT id, row_number() OVER (ORDER BY t COLLATE RTRIM, id) FROM w ORDER BY id;
+----
+1 5
+2 6
+3 7
+4 4
+5 1
+6 2
+7 3
+
+SELECT id, rank() OVER (ORDER BY t COLLATE RTRIM) FROM w ORDER BY id;
+----
+1 5
+2 5
+3 7
+4 4
+5 1
+6 2
+7 3
+
+SELECT id, count(*) OVER (PARTITION BY n) FROM w ORDER BY id;
+----
+1 2
+2 2
+3 2
+4 2
+5 1
+6 1
+7 1
+
+SELECT id, max(t COLLATE RTRIM) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id;
+----
+1 "a "
+2 "b"
+3 "b"
+4 "b"
+5 "B  "
+6 "A"
+7 "A"
+
+## views and subqueries
+CREATE VIEW wv AS SELECT id, t COLLATE RTRIM AS r FROM w;
+----
+ok
+
+SELECT id FROM wv WHERE r = 'a' ORDER BY id;
+----
+1
+2
+
+SELECT id FROM wv ORDER BY r, id;
+----
+5
+6
+7
+4
+1
+2
+3
+
+SELECT id FROM (SELECT id, t COLLATE RTRIM AS r FROM w) WHERE r = 'b' ORDER BY id;
+----
+3
+
+SELECT (SELECT count(*) FROM w AS v WHERE v.t = w.t COLLATE RTRIM) FROM w ORDER BY id;
+----
+2
+2
+1
+1
+0
+1
+1
+
+## a column's collation through + and CAST
+SELECT id, +n = 'A', CAST(n AS TEXT) = 'A', n || '' = 'A' FROM w ORDER BY id;
+----
+1 1 1 0
+2 1 1 1
+3 0 0 0
+4 0 0 0
+5 NULL NULL NULL
+6 0 0 0
+7 0 0 0
+
+SELECT id FROM w WHERE +n = 'b' ORDER BY id;
+----
+3
+4
+
+SELECT id FROM w WHERE + + n IN ('C', 'a') ORDER BY id;
+----
+1
+2
+7
+
+SELECT id FROM w WHERE CAST(n AS BLOB) = 'A' ORDER BY id;
+----
+
+SELECT id, (+n) COLLATE BINARY = 'A', +(n COLLATE BINARY) = 'A' FROM w ORDER BY id;
+----
+1 0 0
+2 1 1
+3 0 0
+4 0 0
+5 NULL NULL
+6 0 0
+7 0 0
+
+SELECT id FROM w ORDER BY +n, id;
+----
+5
+1
+2
+6
+3
+4
+7
+
+SELECT id FROM w ORDER BY CAST(n AS TEXT) DESC, id;
+----
+7
+3
+4
+6
+1
+2
+5
+
+SELECT min(+n), max(CAST(n AS TEXT)) FROM w;
+----
+"a" "c"
+
+SELECT count(DISTINCT +n) FROM w;
+----
+4
+
+SELECT +n AS k, count(*) FROM w GROUP BY k ORDER BY count(*), min(id);
+----
+NULL 1
+"a " 1
+"c" 1
+"a" 2
+"b" 2
+
+SELECT count(*) FROM w a JOIN w b ON +a.n = b.t;
+----
+7
+
+SELECT count(*) FROM w a JOIN w b ON b.t = +a.n;
+----
+4
+
+SELECT count(*) FROM w a JOIN w b ON CAST(a.n AS TEXT) = b.t AND a.id < b.id;
+----
+2
+
+## names
+SELECT 1 WHERE 'a' = 'a' COLLATE nope;
+----
+error: no such collation sequence: nope
+
+SELECT 1 ORDER BY 1 COLLATE nope;
+----
+error: no such collation sequence: nope
+
+SELECT count(*) FROM w GROUP BY t COLLATE nope;
+----
+error: no such collation sequence: nope
+
+CREATE TABLE bad1 (a TEXT COLLATE RTRIM);
+----
+ok
+---- qsql meant: the file keeps whether a column is NOCASE, and no other collation
+error: a column can be declared COLLATE BINARY or NOCASE only: COLLATE RTRIM would need another file format; a query compares by it without one (a COLLATE RTRIM)
+
+CREATE TABLE bad2 (a TEXT COLLATE nope);
+----
+error: no such collation sequence: nope
+
+CREATE INDEX w_r ON w (t COLLATE RTRIM);
+----
+ok
+---- qsql meant: the file keeps an index's keys as BINARY or NOCASE ones, and no other collation
+error: an index can be declared COLLATE BINARY or NOCASE only: COLLATE RTRIM would need another file format; a query compares by it without one (ORDER BY t COLLATE RTRIM)
+
+CREATE INDEX w_n ON w (t COLLATE nope);
+----
+error: no such collation sequence: nope
+
+CREATE INDEX w_nocase ON w (t COLLATE NOCASE);
+----
+ok
+
+SELECT id FROM w WHERE t = 'A' COLLATE NOCASE ORDER BY id;
+----
+1
+7

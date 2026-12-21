@@ -73,6 +73,7 @@ def vec(i):
 
 QUERIES = [
     ("SELECT count(*), sum(length(body)), sum(id) FROM t", None),
+    ("SELECT id, note FROM from_python", None),
     ("SELECT id, score FROM retrieve(t_ri, mode => 'lexical', text => '颱風 公告') LIMIT 10", None),
     ("SELECT id, score FROM retrieve(t_ri, mode => 'dense', vector => ?) WHERE kind = 'k1' LIMIT 10", [vec(5)]),
     ("SELECT id, score FROM retrieve(t_ri, text => '捷運', vector => ?) LIMIT 10", [vec(9)]),
@@ -122,11 +123,18 @@ try:
         bad.append(("probes", probes))
     st = call(P, "GET", "/db/kb/status")[1]
     notes.append(f"primary's database: memory_budget {st['storage']['memory_budget']}, commit {st['csn']}")
-    try:
-        qsql.connect(os.path.join(pdir, "kb.qsql")).close()
-        bad.append("Python opened the file the server holds")
-    except qsql.BusyError:
-        notes.append("Python opening the server's file: BusyError")
+    # another process beside the server (since 0.14.0; before, it got BusyError): it reads
+    # what the server committed and writes, and the server answers with its row
+    in_server = rows(P, "SELECT count(*) FROM t")
+    beside = qsql.connect(os.path.join(pdir, "kb.qsql"))
+    in_python = beside.execute("SELECT count(*) FROM t").scalar()
+    beside.execute("CREATE TABLE from_python (id INTEGER PRIMARY KEY, note TEXT)")
+    beside.execute("INSERT INTO from_python VALUES (1, 'written beside the server')")
+    beside.close()
+    its_row = rows(P, "SELECT note FROM from_python")
+    notes.append(f"Python beside the server: it reads {in_python} rows of t (the server {in_server}); the server reads its row {its_row}")
+    if in_server != [[in_python]] or its_row != [["written beside the server"]]:
+        bad.append("Python beside the server")
     # a replica from a copy of the primary's file
     sql(P, "CHECKPOINT")
     shutil.copyfile(os.path.join(pdir, "kb.qsql"), os.path.join(rdir, "kb.qsql"))

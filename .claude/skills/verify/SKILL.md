@@ -5,8 +5,13 @@ description: How to verify a Qsql change at its real surfaces (the installed Pyt
 
 # Verifying a Qsql change
 
-Surfaces: the Python package as a user installs it (`import qsql`, `qsql.connect`), and
-`qsql-server` over HTTP. Internal Rust functions are reached through one of these.
+Surfaces: the Python package as a user installs it (`import qsql`, `qsql.connect`,
+`qsql.dbapi2`, the `qsql` command), and `qsql-server` over HTTP. Internal Rust functions
+are reached through one of these. Since 0.14.0 there are two more that a change to them
+has to be driven through: the C interface (`engine/crates/qsql-c`, `docs/c.md`) and the
+Node.js package (`bindings/node`, `docs/node.md`). `docs/check_examples.py` runs the
+examples of docs/node.md when `QSQL_NODE_ADDON` names the built addon (it says so when it
+skipped them); the C programs of docs/c.md are compiled and run by `cargo test -p qsql-c`.
 
 ## Build from what will be committed (not from the working tree)
 
@@ -39,14 +44,65 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   transaction is written. A thread that lives on (one of a `ThreadPoolExecutor`) keeps its
   transaction, and the others get `BusyError` as before. A build without this gives
   `BusyError` to every write after the thread has ended.
-- One opener per file: a second process gets `BusyError`; killing the holder (even mid
-  transaction) releases the lock, leaves no lock file and loses the uncommitted rows.
-  Keep a reference to the holder's connection: a discarded `qsql.connect(...)` is closed.
+- Several processes on one file (0.14.0; `flows/processes.py DIR [ROUNDS] [SEED]` drives
+  all of this and ends in `BAD: []`): a second process opens it, reads what the first
+  committed and writes; its commit is seen by the first one's next statement; a writer
+  waits for another process's transaction up to `busy_timeout` and then gets `BusyError`;
+  killing a process (even mid transaction or mid commit) leaves the others going at once
+  and loses only its uncommitted rows; no lock file is left. A second open in the same
+  process gets `BusyError`. A 0.13.0 build and this one refuse each other's file while one
+  has it. Keep a reference to the holder's connection: a discarded `qsql.connect(...)` is
+  closed. The script also kills ROUNDS writers at random moments while three write, then
+  wants `check()` to pass, the count of chunks to be the count of rows, no file beside
+  the database, and two read-only openers at once. What it cannot reach is a process
+  killed between two particular writes: `cargo test -p qsql-core --test processes` has a
+  simulation for that (`QSQL_SEED`; one seed in some thousand found a commit written
+  over a log link that no commit followed, which no flow at the surface ever met).
+- Queries against SQLite: what a query answers is SQLite's answer, so a change to the SQL
+  layer is checked against SQLite itself, not against expectations written by hand.
+  `cargo test -p qsql-core --test sql_golden` (answers written by SQLite 3.49.1 through
+  `harness/scripts/sql_golden.py`; its last line counts what is the same, what differs
+  on purpose and what is known), `qsql-at sqlfuzz --keys --joins`, `writefuzz.py`,
+  `funcfuzz.py`. SQLite differs between its own versions (REAL to text, `concat_ws`,
+  `quote()` since 3.53): before calling a difference a defect, ask both; ROADMAP.md
+  lists them. So run the fuzzers with an interpreter whose `sqlite3` is 3.49 (the
+  harness's own environment has 3.53, and `sqlfuzz` then shows some two differences in
+  60 seeds, all of them a REAL written as text; `qsql_at/sqlfuzz.py` loaded by its path
+  runs without the harness's other packages). `sqlfuzz` takes numbers: `--keys 20
+  --joins 20`. `writefuzz.py` is at no difference in most ranges of seeds and shows one
+  database in some 400 in others, always `outcome: None | 'no such table: main.t1'`:
+  an UPDATE of a table whose foreign key names a table that was dropped, which also has
+  a `UNIQUE ... ON CONFLICT REPLACE` column and another unique index the UPDATE
+  changes. Qsql refuses it, SQLite (3.49 and 3.53) lets it through; ROADMAP.md has it
+  as a known difference. Anything else it shows is new.
+- `qsql.dbapi2` beside `sqlite3`: the same script run with each module prints the same
+  (rows, `description`, `rowcount`, `lastrowid`, the class and words of every exception,
+  and since 0.14.0 `sqlite_errorcode`/`sqlite_errorname` of a violated constraint: 2067,
+  1555, 2579, 1299, 275, 787). `tests/test_dbapi2.py` holds some hundred such
+  comparisons; a new one goes there.
+- A file of 0.13.0 under what 0.14.0 added: `flows/upgrade.py FIXTURE DIR` with
+  `e11_clean.qsql` and with `e11_log.qsql` (queries 0.13.0 had no words for, a view, a
+  trigger, a foreign key, ALTER TABLE, another process beside, `qsql.dbapi2`, `VACUUM`):
+  `BAD: []`, and the sizes it prints (4,194,304 to 2,424,832 bytes; 3,702,784 to
+  2,850,816).
+- Bulk inserts (0.14.0: rows that come in the order of their keys are not looked for
+  before they are written, a commit hands its rows to the table without copying them):
+  100,000 rows of four columns through `executemany` into a table without an index, some
+  560,000 rows a second where the build before gave 430,000 (sqlite3: 1.3 million); with
+  two indexes 250,000 (sqlite3: 210,000) when the indexed values come scattered; when they
+  come nearly in order (`a = i * 3 % 1000`, `b = 'name' || i`) 290,000 against sqlite3's
+  430,000 to 490,000, so say which data a figure is of. Rows that do not come in order, rows that are
+  there already (`INSERT OR REPLACE`, `ON CONFLICT`), rows after a `DELETE` of the last
+  ones, and AUTOINCREMENT after `sqlite_sequence` was set back must answer as before:
+  `writefuzz.py` against SQLite with a build that has debug assertions on
+  (`RUSTFLAGS="-C debug-assertions=on"`) asserts that no row was there where none was
+  looked for.
 - qsql-server: `GET /health`, `POST /db/NAME`, SQL with `?` params, sessions
   (`X-Qsql-Session`: other session's write -> 409), `--embedder NAME=MODEL,DIM,URL` with
   `QSQL_EMBEDDER_KEY` (endpoint sees `Bearer <key>`; the key must not appear in the server's
   output), probes (malformed JSON, missing `sql`, unknown db, bad name, existing db), a
-  second server or Python opening a file the server holds -> busy.
+  Python opening a file the server holds reads and writes it, and the server sees those
+  commits.
 - A session that is gone: start the server with `--session-timeout 3`, let one session
   send `BEGIN; INSERT ...` and nothing more. Before 3 s another session's write is
   answered 409 as ever; after it the write goes through and the first session's row is
@@ -157,7 +213,8 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
 - The log does not keep a file large (0.14.0: its segment is one page in a new file and
   after every compaction, twice as long each time one is full, a megabyte at most; until
   then every segment was a megabyte). A new database is 64 KiB right after
-  `qsql.connect` (1,072 KiB before), fifty short rows closed 96 KiB (1,104), a retrieval
+  `qsql.connect` (65,588 bytes: four pages and the head of the log's page, a file ends
+  where its last page was written to; 1,072 KiB before), fifty short rows closed 96 KiB (1,104), a retrieval
   index over three rows 240 KiB (1,248). 6,000 single-row updates of 700 bytes into the
   file of fifty rows: 4.4 MB while it is open, 128 KiB once it is closed (1,136 before),
   and `vacuum()` then gives 0. The defect this came from: fill a table (200, 2,000,
@@ -307,6 +364,11 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   --test memory_text` holds the engine's part: a commit of 3.6 MB of text takes 79.4 MB
   at the most and leaves 62.1 until the checkpoint, the same in every run (116.0 and
   77.2 before, which fails it).
+  Since a database that pauses is checkpointed (`src/db/idle.rs`: a second without a
+  commit or a statement, and more than 4 MiB waiting), the script's own pauses change
+  what it prints: two checkpoints by the end of the first transaction, the first commit
+  134 MiB over the level before it, 192 at the most, `resident` 7.2 MiB once the load
+  has settled, the file 84.6 MiB open and 67.1 closed, the load in 1.05 s (2026-12-21).
 - The budget a database has when none is named (0.14.0: a gibibyte, a quarter of the
   machine's memory where that is less; before, none at all). `qsql.connect(path)` and
   `status()["storage"]["memory_budget"]`: `qsql.default_memory_budget()`, 1073741824 on a
@@ -354,7 +416,9 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   index, for the database, and `NONE`; deletes; an index and its table dropped. Both
   directions between this build and the one before, and this build with itself: the
   number of the commit (51), the bytes of log replayed (1,543,423, equal on both
-  builds), `retrieval_indexes()` (chunks, with vectors, waiting, failed: 186, 181, 0, 5)
+  builds; 1,462,601 since a table's vectors lie apart from its rows, and a build before
+  that, d68be44, opens no file this one wrote: `this file holds chunks written by a
+  newer Qsql`. This build replays the 1,543,423 of that one with the same answers), `retrieval_indexes()` (chunks, with vectors, waiting, failed: 186, 181, 0, 5)
   and every answer are what the writer printed, `check()` passes, a row written after
   the replay is found, and the same after closing and opening. The files two killed
   writers leave have the same length and differ in some 180 bytes in 40 places, between
@@ -435,6 +499,10 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 
 | Script | What it drives |
 |---|---|
+| `readme_quickstart.py DIR` | README "五分鐘上手" with a stand-in embedding endpoint, and what the endpoint receives |
+| `python_surface.py DIR` | threads and their transactions, ORDER BY along a key, `VACUUM`, a session that only read, bulk inserts beside `sqlite3` (it prints the speeds; measure them with nothing else running) |
+| `model_fails.py DIR` | a model that gives no answer, rejects texts, fails a query or a commit; the texts a chunked index sends |
+| `server_surface.py EXE DIR` | probes, `:name` parameters, violated constraints (400), settings of a session (foreign keys are on until a session turns them off), the embedder's key, a Python process beside the server |
 | `budget_python.py` | every way of naming a memory budget in `qsql.connect`, and what is refused |
 | `budget_server.py EXE DIR` | `--memory-budget`: the first line, `status`, the exit code of a bad size |
 | `same_answers.py FILE VECTORS.npy ROWS OUT.json BUDGET`, `same_answers_diff.py` | some hundred queries on the file `harness/scripts/budget_compare.py load` made, written to JSON; then compared between budgets and builds |
@@ -443,7 +511,9 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `small_load.py FILE PASSAGES.jsonl VECTORS.npy ROWS DIM ROWS_A_TRANSACTION [BUDGET] [novec]` | a load far below the budget, transaction by transaction: what each commit takes, what stays until a checkpoint, and what `checkpoint()` gives back (needs numpy and psutil) |
 | `lexical_edges.py DIR FIXTURES OUT.json` | commits of more chunks than a batch holds, one row of 68,000 chunks, very frequent terms, rows without a term, files of 0.13.0 written to and vacuumed; run it with two builds and `cmp` what they wrote |
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
-| `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a replica that follows, `VACUUM`, both killed and started |
+| `processes.py DIR [ROUNDS] [SEED]` | several processes on one file: reads and writes across them, a held transaction, writers killed at random |
+| `upgrade.py FIXTURE DIR` | a file of 0.13.0 under what this version added, then `VACUUM` |
+| `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a Python process that reads and writes beside the server, a replica that follows, `VACUUM`, both killed and started |
 | `log_after_restart.py EXE DIR STEPS` | what a primary hands out of its log around a kill |
 | `restart_under_load.py PRIMARY REPLICA DIR [ROUNDS] [SEED] [CHECKPOINT_BYTES]` | a primary ended while clients write, round after round, and what becomes of its replica |
 | `log_beside_background.py PRIMARY REPLICA DIR [SECONDS]` | the answers about the log, and a replica, while the background thread commits |

@@ -1,0 +1,325 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Date and time functions: the forms of time values, every modifier, strftime's conversions,
+# timediff, and the values of a table. The current time is left out: it is never the same.
+
+## forms of a time value
+SELECT date('2024-03-15'), time('2024-03-15'), datetime('2024-03-15'), julianday('2024-03-15'), unixepoch('2024-03-15');
+----
+"2024-03-15" "00:00:00" "2024-03-15 00:00:00" 2460384.5 1710460800
+
+SELECT datetime('2024-03-15 10:20'), datetime('2024-03-15 10:20:30'), datetime('2024-03-15 10:20:30.5'), datetime('2024-03-15T10:20:30');
+----
+"2024-03-15 10:20:00" "2024-03-15 10:20:30" "2024-03-15 10:20:30" "2024-03-15 10:20:30"
+
+SELECT time('10:20'), time('10:20:30'), time('10:20:30.123'), datetime('10:20'), date('10:20');
+----
+"10:20:00" "10:20:30" "10:20:30" "2000-01-01 10:20:00" "2000-01-01"
+
+SELECT datetime('2024-03-15 10:20:30Z'), datetime('2024-03-15 10:20:30+02:00'), datetime('2024-03-15 10:20:30-05:30'), datetime('2024-03-15T23:00:00-02:00');
+----
+"2024-03-15 10:20:30" "2024-03-15 08:20:30" "2024-03-15 15:50:30" "2024-03-16 01:00:00"
+
+SELECT datetime(2460000.5), date(2460000.5), datetime(0.0), datetime(2451545), julianday(2451545);
+----
+"2023-02-25 00:00:00" "2023-02-25" "-4713-11-24 12:00:00" "2000-01-01 12:00:00" 2451545.0
+
+SELECT datetime(1700000000, 'unixepoch'), datetime(1700000000.5, 'unixepoch'), datetime(-86400, 'unixepoch'), date(0, 'unixepoch');
+----
+"2023-11-14 22:13:20" "2023-11-14 22:13:20" "1969-12-31 00:00:00" "1970-01-01"
+
+SELECT datetime(2460000.5, 'julianday'), datetime(1700000000, 'auto'), datetime(2460000.5, 'auto'), datetime('1700000000', 'unixepoch');
+----
+"2023-02-25 00:00:00" "2023-11-14 22:13:20" "2023-02-25 00:00:00" "2023-11-14 22:13:20"
+
+SELECT date('2024-02-30'), date('2024-13-01'), date('2024-1-1'), date('hello'), date(''), date(NULL);
+----
+"2024-03-01" NULL NULL NULL NULL NULL
+
+SELECT date('2023-02-29'), date('2024-02-29'), date('2024-04-31'), time('25:00'), time('23:60'), datetime('2024-03-15 23:59:60');
+----
+"2023-03-01" "2024-02-29" "2024-05-01" NULL NULL NULL
+
+SELECT datetime('2024-03-15 24:00:00');
+----
+"2024-03-15 24:00:00"
+
+SELECT datetime(' 2024-03-15 '), date('0000-01-01'), date('9999-12-31'), time('10:20:30.4'), strftime('%f', '10:20:30.5');
+----
+NULL "0000-01-01" "9999-12-31" "10:20:30" "30.500"
+
+SELECT datetime('2024-03-15 10:20:30.999999'), time('10:20:30.9999'), strftime('%f', '10:20:30.9999');
+----
+"2024-03-15 10:20:30" "10:20:30" "30.999"
+
+SELECT julianday('2000-01-01 12:00:00'), julianday('-4713-11-24 12:00:00'), julianday('1970-01-01');
+----
+2451545.0 0.0 2440587.5
+
+SELECT unixepoch('1970-01-01'), unixepoch('2024-01-01 00:00:01'), unixepoch('1969-12-31 23:59:59'), unixepoch('2024-01-01 12:00:00.75');
+----
+0 1704067201 -1 1704110400
+
+## arithmetic modifiers
+SELECT date('2024-01-31', '+1 day'), date('2024-01-31', '-1 day'), date('2024-12-31', '+1 day'), date('2024-03-01', '-1 day');
+----
+"2024-02-01" "2024-01-30" "2025-01-01" "2024-02-29"
+
+SELECT date('2024-01-31', '+1 month'), date('2024-03-31', '-1 month'), date('2024-01-31', '+13 months'), date('2024-05-31', '-25 months');
+----
+"2024-03-02" "2024-03-02" "2025-03-03" "2022-05-01"
+
+SELECT date('2024-02-29', '+1 year'), date('2024-02-29', '-4 years'), date('2023-03-01', '-1 year'), date('2000-01-01', '+100 years');
+----
+"2025-03-01" "2020-02-29" "2022-03-01" "2100-01-01"
+
+SELECT datetime('2024-03-15 10:00', '+90 minutes'), datetime('2024-03-15 10:00', '-30 seconds'), datetime('2024-03-15 23:30', '+2 hours');
+----
+"2024-03-15 11:30:00" "2024-03-15 09:59:30" "2024-03-16 01:30:00"
+
+SELECT datetime('2024-03-15 10:00', '+1.5 days'), datetime('2024-03-15 10:00', '+0.5 hours'), datetime('2024-03-15 10:00', '+1.25 minutes'), datetime('2024-03-15 10:00', '-0.5 seconds');
+----
+"2024-03-16 22:00:00" "2024-03-15 10:30:00" "2024-03-15 10:01:15" "2024-03-15 09:59:59"
+
+SELECT datetime('2024-03-15 10:00', '+1 DAY'), datetime('2024-03-15 10:00', '+2 Hours'), date('2024-03-15', '1 day');
+----
+"2024-03-16 10:00:00" "2024-03-15 12:00:00" "2024-03-16"
+
+SELECT date('2024-03-15', ' +1 day'), date('2024-03-15', '+1 day ');
+----
+NULL NULL
+
+SELECT date('2024-03-15', '+1.5 months'), date('2024-03-15', '+1.5 years'), date('2024-03-15', '+0 days');
+----
+"2024-04-30" "2025-09-13" "2024-03-15"
+
+SELECT datetime('2024-03-15 10:00:00', '+01:30'), datetime('2024-03-15 10:00:00', '-00:00:30'), datetime('2024-03-15 10:00:00', '+12:00:00.5');
+----
+"2024-03-15 11:30:00" "2024-03-15 09:59:30" "2024-03-15 22:00:00"
+
+SELECT datetime('2024-03-15 10:00:00', '+0001-02-03'), datetime('2024-03-15 10:00:00', '-0000-01-00 12:00'), datetime('2024-03-15 10:00:00', '+0000-00-01 01:02:03');
+----
+"2025-05-18 10:00:00" "2024-02-14 22:00:00" "2024-03-16 11:02:03"
+
+SELECT date('2024-03-15', '+1 day', '+1 month', '-1 year'), date('2024-03-15', '-1 month', '+1 month');
+----
+"2023-04-16" "2024-03-15"
+
+SELECT date('2024-03-15', '+1 week'), date('2024-03-15', 'sideways'), date('2024-03-15', '+x days'), date('2024-03-15', '');
+----
+NULL NULL NULL NULL
+
+## start of, weekday
+SELECT date('2024-03-15', 'start of month'), date('2024-03-15', 'start of year'), datetime('2024-03-15 10:20:30', 'start of day');
+----
+"2024-03-01" "2024-01-01" "2024-03-15 00:00:00"
+
+SELECT date('2024-03-15', 'start of month', '+1 month', '-1 day'), date('2024-02-10', 'start of month', '+1 month', '-1 day');
+----
+"2024-03-31" "2024-02-29"
+
+SELECT date('2024-03-15', 'weekday 0'), date('2024-03-15', 'weekday 5'), date('2024-03-15', 'weekday 6'), date('2024-03-17', 'weekday 0'), date('2024-03-15', 'weekday 1');
+----
+"2024-03-17" "2024-03-15" "2024-03-16" "2024-03-17" "2024-03-18"
+
+SELECT date('2024-03-15', 'weekday 7'), date('2024-03-15', 'weekday -1'), date('2024-03-15', 'START OF MONTH'), date('2024-03-15', 'start of week');
+----
+NULL NULL "2024-03-01" NULL
+
+SELECT date('2024-03-15', 'start of month', 'weekday 1'), date('2024-12-31', 'start of year', 'weekday 0');
+----
+"2024-03-04" "2024-01-07"
+
+## other modifiers
+SELECT datetime('2024-03-15 10:20:30', 'utc') IS NOT NULL, datetime('2024-03-15 10:20:30', 'localtime') IS NOT NULL;
+----
+1 1
+
+SELECT datetime('2024-03-15 10:20:30.456', 'subsec'), time('10:20:30.456', 'subsec'), datetime('2024-03-15 10:20:30.456', 'subsecond'), unixepoch('2024-03-15 10:20:30.456', 'subsec');
+----
+"2024-03-15 10:20:30.456" "10:20:30.456" "2024-03-15 10:20:30.456" 1710498030.456
+
+SELECT datetime('2024-01-31', '+1 month', 'ceiling'), datetime('2024-01-31', '+1 month', 'floor'), date('2024-03-31', '-1 month', 'floor'), date('2023-01-29', '+1 month', 'ceiling');
+----
+"2024-03-02 00:00:00" "2024-02-29 00:00:00" "2024-02-29" "2023-03-01"
+
+SELECT date(1700000000, 'auto'), datetime(2460000, 'auto'), datetime(1e12, 'auto'), datetime(-1, 'auto');
+----
+"2023-11-14" "2023-02-24 12:00:00" NULL "1969-12-31 23:59:59"
+
+SELECT datetime('2024-03-15', 'unixepoch'), datetime(1700000000, 'unixepoch', '+1 day'), datetime(1700000000, '+1 day', 'unixepoch');
+----
+NULL "2023-11-15 22:13:20" NULL
+
+SELECT julianday('2024-03-15', '+12 hours'), unixepoch('2024-03-15', '+1 day', 'start of day');
+----
+2460385.0 1710547200
+
+## strftime
+SELECT strftime('%Y-%m-%d', '2024-03-05'), strftime('%H:%M:%S', '2024-03-05 07:08:09'), strftime('%f', '2024-03-05 07:08:09.123');
+----
+"2024-03-05" "07:08:09" "09.123"
+
+SELECT strftime('%j', '2024-03-05'), strftime('%j', '2024-12-31'), strftime('%J', '2024-03-05'), strftime('%s', '2024-03-05');
+----
+"065" "366" "2460374.5" "1709596800"
+
+SELECT strftime('%w', '2024-03-05'), strftime('%u', '2024-03-10'), strftime('%w', '2024-03-10'), strftime('%W', '2024-01-01'), strftime('%U', '2024-01-07');
+----
+"2" "7" "0" "01" "01"
+
+SELECT strftime('%V', '2024-01-01'), strftime('%G', '2024-12-30'), strftime('%g', '2021-01-03'), strftime('%V', '2021-01-03'), strftime('%V', '2026-12-31');
+----
+"01" "2025" "20" "53" "53"
+
+SELECT strftime('%e', '2024-03-05'), strftime('%k', '2024-03-05 07:00'), strftime('%l', '2024-03-05 13:00'), strftime('%I', '2024-03-05 00:30');
+----
+" 5" " 7" " 1" "12"
+
+SELECT strftime('%p', '2024-03-05 07:00'), strftime('%p', '2024-03-05 19:00'), strftime('%P', '2024-03-05 12:00'), strftime('%P', '2024-03-05 00:00');
+----
+"AM" "PM" "pm" "am"
+
+SELECT strftime('%R', '2024-03-05 07:08:09'), strftime('%T', '2024-03-05 07:08:09'), strftime('%F', '2024-03-05 07:08:09'), strftime('%D', '2024-03-05');
+----
+"07:08" "07:08:09" "2024-03-05" NULL
+
+SELECT strftime('%%'), strftime('%Y%m%dT%H%M%S', '2024-03-05 07:08:09'), strftime('%d of %m', '2024-03-05'), strftime('x', '2024-03-05');
+----
+"%" "20240305T070809" "05 of 03" "x"
+
+SELECT strftime('%q', '2024-03-05'), strftime('%Y', 'hello'), strftime(NULL, '2024-03-05'), strftime('%Y'), strftime('%Y', NULL);
+----
+NULL NULL NULL "2026" NULL
+
+SELECT strftime('%Y-%m-%d %H:%M', '2024-03-05 07:08', '+1 day', 'start of month');
+----
+"2024-03-01 00:00"
+
+SELECT strftime('%s', '1960-01-01'), strftime('%Y', '0001-01-01'), strftime('%f', '2024-03-05 07:08:09.5');
+----
+"-315619200" "0001" "09.500"
+
+SELECT strftime('%W', d), strftime('%U', d), strftime('%V', d), strftime('%G', d) FROM (SELECT '2023-01-01' AS d UNION ALL SELECT '2023-12-31' UNION ALL SELECT '2027-01-01') ORDER BY d;
+----
+"00" "01" "52" "2022"
+"52" "53" "52" "2023"
+"00" "00" "53" "2026"
+
+## timediff
+SELECT timediff('2024-03-15', '2024-03-14'), timediff('2024-03-14', '2024-03-15'), timediff('2024-03-15 10:00:00', '2024-03-15 09:30:15');
+----
+"+0000-00-01 00:00:00.000" "-0000-00-01 00:00:00.000" "+0000-00-00 00:29:45.000"
+
+SELECT timediff('2025-01-01', '2024-01-01'), timediff('2024-03-01', '2024-01-31'), timediff('2024-03-15 00:00:00.5', '2024-03-15');
+----
+"+0001-00-00 00:00:00.000" "+0000-00-30 00:00:00.000" "+0000-00-00 00:00:00.500"
+
+SELECT timediff('2024-03-15', 'x'), timediff(NULL, '2024-03-15');
+----
+NULL NULL
+
+## values of a table
+CREATE TABLE ev (id INTEGER PRIMARY KEY, at TEXT, secs INTEGER);
+----
+ok
+
+INSERT INTO ev VALUES (1, '2024-01-15 08:30:00', 1705307400), (2, '2024-02-29 23:59:59', 1709251199), (3, '2023-12-31 12:00:00', 1704024000), (4, NULL, NULL), (5, '2024-07-04', 1720051200);
+----
+changes 5
+
+SELECT id, date(at), time(at), strftime('%Y-%m', at) FROM ev ORDER BY id;
+----
+1 "2024-01-15" "08:30:00" "2024-01"
+2 "2024-02-29" "23:59:59" "2024-02"
+3 "2023-12-31" "12:00:00" "2023-12"
+4 NULL NULL NULL
+5 "2024-07-04" "00:00:00" "2024-07"
+
+SELECT id, datetime(secs, 'unixepoch') = datetime(at), unixepoch(at) = secs FROM ev ORDER BY id;
+----
+1 1 1
+2 1 1
+3 1 1
+4 NULL NULL
+5 1 1
+
+SELECT strftime('%Y', at) AS y, count(*) FROM ev WHERE at IS NOT NULL GROUP BY y ORDER BY y;
+----
+"2023" 1
+"2024" 3
+
+SELECT id FROM ev WHERE at BETWEEN '2024-01-01' AND '2024-03-01' ORDER BY id;
+----
+1
+2
+
+SELECT id FROM ev WHERE date(at) >= date('2024-02-29', '-1 month') ORDER BY id;
+----
+2
+5
+
+SELECT id, CAST(julianday(at) - julianday('2024-01-01') AS INTEGER) FROM ev WHERE at IS NOT NULL ORDER BY id;
+----
+1 14
+2 59
+3 0
+5 185
+
+SELECT id, date(at, 'start of month', '+1 month', '-1 day') FROM ev ORDER BY id;
+----
+1 "2024-01-31"
+2 "2024-02-29"
+3 "2023-12-31"
+4 NULL
+5 "2024-07-31"
+
+SELECT id, strftime('%w', at), strftime('%W', at) FROM ev ORDER BY id;
+----
+1 "1" "03"
+2 "4" "09"
+3 "0" "52"
+4 NULL NULL
+5 "4" "27"
+
+SELECT max(at), min(at), max(date(at)) FROM ev;
+----
+"2024-07-04" "2023-12-31 12:00:00" "2024-07-04"
+
+SELECT id, timediff(at, '2024-01-01') FROM ev ORDER BY id;
+----
+1 "+0000-00-14 08:30:00.000"
+2 "+0000-01-28 23:59:59.000"
+3 "-0000-00-00 12:00:00.000"
+4 NULL
+5 "+0000-06-03 00:00:00.000"
+
+SELECT id, round((julianday(at) - julianday('2024-01-15 08:30:00')) * 24, 2) FROM ev ORDER BY id;
+----
+1 0.0
+2 1095.5
+3 -356.5
+4 NULL
+5 4095.5
+
+## the ISO year of a date before the year 1
+SELECT strftime('%Y|%G|%g|%j|%V|%u', 0), strftime('%g|%G|%Y', 100000), strftime('%g|%G|%Y', '0000-01-01'), strftime('%g|%G|%Y', '0001-01-01');
+----
+"-4713|-4713|-13|328|48|1" "-39|-4439|-4439" "-1|-001|0000" "01|0001|0001"
+
+SELECT strftime('%g|%G|%Y|%V', 1721059.5), strftime('%g|%G|%Y|%V', 1721058), strftime('%G %g', '0000-01-03', '-5 days'), strftime('%g', '2024-12-30'), strftime('%g', '1905-01-01');
+----
+"-1|-001|0000|52" "-1|-001|-001|52" "-001 -1" "25" "04"
+
+## steps that leave the range of dates and come back
+SELECT date(1e-05, '-00:00:30', '90 minutes', '-30 seconds'), datetime(0, '-1 day', '+2 days'), date(0, '-1 day'), date(0, '-1 day', '+1 month'), date(0, '-1 day', 'start of day', '+2 days');
+----
+"-4713-11-24" "-4713-11-25 12:00:00" NULL NULL NULL
+
+SELECT datetime(0.25, '-12:00', '+1 day'), date(0, '-3 hours', 'weekday 0'), date('9999-12-31', '+1 day', '-1 day'), date('9999-12-31', '+1 day'), datetime(0, '-90 seconds', '+0000-00-01');
+----
+"-4713-11-25 06:00:00" NULL "9999-12-31" NULL NULL
+
+SELECT julianday(0, '-1 day', '+1 day'), unixepoch(0, '-10 seconds', '+20 seconds'), strftime('%Y-%m-%d %H:%M', 0.5, '-13:00', '+2 hours'), time(0, '-1 minute', '+2 minutes');
+----
+0.0 -210866759990 "-4713-11-24 13:00" "12:01:00"
+

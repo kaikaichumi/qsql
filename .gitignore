@@ -1,5 +1,7 @@
 # build outputs
 target/
+bindings/node/build/
+bindings/node/prebuilds/
 target-avx2/
 dist/
 __pycache__/
@@ -28,3 +30,6 @@ research_notes/
 # databases made by examples and by hand; the fixtures of the upgrade tests are kept
 *.qsql
 !engine/crates/qsql-core/tests/data/*.qsql
+
+# worktrees of agents that shared the work
+.claude/worktrees/

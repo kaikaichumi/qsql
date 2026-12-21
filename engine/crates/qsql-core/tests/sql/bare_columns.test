@@ -1,0 +1,134 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# A column that is neither grouped nor inside an aggregate ("bare"): SQLite takes it from the
+# row that holds the only min() or max() of the block, and otherwise from a row of the group.
+
+## the tables
+CREATE TABLE sale (id INTEGER PRIMARY KEY, region TEXT, item TEXT, qty INTEGER, price REAL);
+----
+ok
+
+INSERT INTO sale VALUES (1, 'north', 'pen', 10, 1.5), (2, 'north', 'ink', 2, 7.25), (3, 'south', 'pen', 5, 1.5), (4, 'south', 'pad', NULL, 3.0), (5, 'east', 'pen', 7, NULL), (6, 'north', 'cup', 3, 1.75), (7, NULL, 'pad', 1, 3.0), (8, 'south', 'ink', 4, 7.25);
+----
+changes 8
+
+CREATE TABLE dept (code TEXT PRIMARY KEY, title TEXT);
+----
+ok
+
+INSERT INTO dept VALUES ('hr', 'People'), ('it', 'Systems'), ('fin', 'Finance');
+----
+changes 3
+
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, pay INTEGER);
+----
+ok
+
+INSERT INTO emp VALUES (1, 'amy', 'hr', 300), (2, 'bob', 'hr', 250), (3, 'cat', 'it', 500), (4, 'dan', 'it', 450), (5, 'eve', NULL, 100);
+----
+changes 5
+
+## beside the only min() or max(): the row that holds it
+SELECT item, max(qty) FROM sale;
+----
+"pen" 10
+
+SELECT item, id, min(qty) FROM sale;
+----
+"pad" 7 1
+
+SELECT region, item, max(qty) FROM sale GROUP BY region ORDER BY region;
+----
+NULL "pad" 1
+"east" "pen" 7
+"north" "pen" 10
+"south" "pen" 5
+
+SELECT region, id, min(price) FROM sale WHERE price IS NOT NULL GROUP BY region ORDER BY region;
+----
+NULL 7 3.0
+"north" 1 1.5
+"south" 3 1.5
+
+SELECT name, max(pay) FROM emp WHERE dept = 'it';
+----
+"cat" 500
+
+SELECT dept, name, max(pay) AS top FROM emp GROUP BY dept ORDER BY top DESC;
+----
+"it" "cat" 500
+"hr" "amy" 300
+NULL "eve" 100
+
+SELECT upper(name), pay * 2, max(pay) FROM emp;
+----
+"CAT" 1000 500
+
+SELECT name FROM (SELECT name, max(pay) FROM emp GROUP BY dept) ORDER BY name;
+----
+"amy"
+"cat"
+"eve"
+
+SELECT dept, name, min(pay) FROM emp GROUP BY dept HAVING name <> 'bob' ORDER BY dept;
+----
+NULL "eve" 100
+"it" "dan" 450
+
+SELECT name, max(pay) FROM emp WHERE pay > 1000;
+----
+NULL NULL
+
+## beside other aggregates: a row of the group
+SELECT region, item, count(*) FROM sale GROUP BY region ORDER BY region;
+----
+NULL "pad" 1
+"east" "pen" 1
+"north" "pen" 3
+"south" "pen" 3
+
+SELECT region, id, sum(qty) FROM sale GROUP BY region ORDER BY region;
+----
+NULL 7 1
+"east" 5 7
+"north" 1 15
+"south" 3 9
+
+SELECT dept, name FROM emp GROUP BY dept ORDER BY dept;
+----
+NULL "eve"
+"hr" "amy"
+"it" "cat"
+
+SELECT item, region FROM sale GROUP BY item ORDER BY item;
+----
+"cup" "north"
+"ink" "north"
+"pad" "south"
+"pen" "north"
+
+SELECT name, count(*) FROM emp;
+----
+"amy" 5
+
+## where the key of the table is grouped
+SELECT d.title, count(e.id) FROM dept d LEFT JOIN emp e ON e.dept = d.code GROUP BY d.code ORDER BY d.title;
+----
+"Finance" 0
+"People" 2
+"Systems" 2
+
+SELECT e.name, e.pay, count(*) FROM emp e GROUP BY e.id ORDER BY e.id;
+----
+"amy" 300 1
+"bob" 250 1
+"cat" 500 1
+"dan" 450 1
+"eve" 100 1
+
+## in a window over groups
+SELECT region, row_number() OVER (ORDER BY id) FROM sale GROUP BY region ORDER BY region;
+----
+NULL 4
+"east" 3
+"north" 1
+"south" 2

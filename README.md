@@ -8,7 +8,21 @@ Qsql 是給 AI／RAG 應用用的嵌入式資料庫。它像 SQLite 一樣是一
 - **embedding 模型自己選**：一個 Python 函式，或一個 HTTP 端點（本機的 Ollama、雲端的服務都可以）。可以在提交時同步計算，也可以背景補算。換模型或換切塊方式不必停機。
 - **嵌入式之外也有 server 模式**：同一個引擎、同一種檔案，多個程式經 HTTP 共用。
 
-PyPI 上的版本是 0.13.0。這個儲存庫的 main 分支是還沒有發行的 0.14.0：檔案小很多、有 `VACUUM`、`ORDER BY ... LIMIT` 快很多；它寫過的檔案 0.13.0 打不開（見[版本與相容性](docs/operations.md#版本與相容性)）。
+## 現在適合做什麼
+
+**Qsql 還在早期（Beta），還不能完全取代 SQLite。** 先看看您的用途在哪一邊：
+
+| 適合 | 還不適合 |
+|---|---|
+| 一個或多個程式（同一台機器上）使用一個檔案，像 SQLite 的 WAL 模式 | 多台機器透過網路磁碟共用一個檔案（要改用 [server 模式](docs/server.md)） |
+| 資料表、全文檢索與向量檢索要放在一起，而且寫入後立刻查得到 | 依賴 SQLite 本身的程式：沒有 `ATTACH`、虛擬資料表與擴充模組（FTS5、sqlite-vec 等），檔案格式也不同（用 [`qsql import`](docs/sqlite.md) 轉換）；SQLAlchemy 與 pandas 還沒有測試過。其他的 SQL 照 SQLite 計算，差異見[和 SQLite 不同的地方](docs/sql.md#和-sqlite-不同的地方) |
+| 繁體中文的全文檢索；現有的 SQLite 程式改一行匯入就能用（[`qsql.dbapi2`](docs/sqlite3.md)），現有的 SQLite 檔案可以[整個匯入](docs/sqlite.md) | Python 以外的語言想直接安裝套件：[C 介面](docs/c.md)與 [Node.js 套件](docs/node.md)要從原始碼建置，還沒有發行；其他語言透過 C 介面或 HTTP |
+| 試做 RAG、個人或內部工具，而且資料另有備份 | 資料不能遺失、又沒有備份的正式系統：它還沒有經過長時間的實際使用 |
+| 幾十萬段以內的文字與向量 | 記憶體很少的機器：載入 8,000 段文字與向量約需要 210 MiB，SQLite 約 26 MiB |
+
+還差什麼、依什麼順序補，寫在[工作清單](ROADMAP.md)。不支援的 SQL 會得到錯誤訊息；支援的部分見 [SQL 語法參考](docs/sql.md)。
+
+PyPI 上的版本是 0.13.0，上表說的是這個儲存庫的 main 分支，也就是還沒有發行的 0.14.0：查詢與運算的結果照 SQLite、多個程式可以同時開一個檔案、有 `sqlite3` 相容的介面與命令列工具、檔案小很多、有 `VACUUM`、join 與 `ORDER BY ... LIMIT` 快很多。0.13.0 沒有這些（它的 SQL 少了檢視、觸發器、外鍵、視窗函式與日期函式，一個檔案只能一個程式開）；0.14.0 寫過的檔案 0.13.0 打不開（見[版本與相容性](docs/operations.md#版本與相容性)）。
 
 ## 安裝
 
@@ -122,8 +136,13 @@ db.close()
 |---|---|
 | [檢索](docs/retrieval.md) | 檢索索引、`retrieve()` 的參數與結果、過濾與 join、權限、混合檢索、近似、為什麼查不到 |
 | [embedding 模型](docs/embedding.md) | Python 函式與 HTTP 端點（https、代理、自訂憑證）、同步與背景、換模型不停機 |
-| [SQL 語法參考](docs/sql.md) | 型別、敘述、運算式、函式，以及不支援的部分 |
+| [SQL 語法參考](docs/sql.md) | 型別、敘述、運算式、函式、PRAGMA，以及和 SQLite 不同的地方 |
 | [Python 介面](docs/python.md) | `connect`、`Connection`、`Result`、交易與執行緒、例外 |
+| [從 sqlite3 模組換過來](docs/sqlite3.md) | `from qsql import dbapi2 as sqlite3`：一樣的地方、不一樣的地方 |
+| [Node.js 介面](docs/node.md) | 從原始碼建置、`Database`、`prepare` 與 `run`／`get`／`all`、交易、非同步、worker thread（還沒有發行到 npm） |
+| [C 介面](docs/c.md) | 給 C 與其他語言的綁定：建置與連結、回傳碼、記憶體歸誰、執行緒與交易 |
+| [命令列工具](docs/cli.md) | `qsql` 指令：提示字元、輸出格式、點指令、匯入 CSV、`.dump` 與備份 |
+| [從 SQLite 搬過來](docs/sqlite.md) | `qsql import`：型別怎麼決定、搬不過來的東西、驗證、建議的型別 |
 | [server 模式](docs/server.md) | `qsql-server`、HTTP 介面、session 與交易、副本 |
 | [維運](docs/operations.md) | 檔案與鎖定、記憶體預算、checkpoint、備份、版本相容、檢查 |
 
@@ -138,10 +157,10 @@ db.close()
 - **寫入後立即查詢**：新增、修改、刪除、回滾之後，全文與向量都立刻反映。DuckDB 的全文索引不會更新，LanceDB 與 Chroma 沒有交易。
 - **混合檢索**：品質和調校過的 LanceDB 相當，其他系統較低。
 - **Qsql 目前的弱點**：
-  - 檔案是 SQLite 或 LanceDB 的 3.5 倍左右。（這是 0.13.0 的數字。0.14.0 用這份資料重跑是 5.7 GB，比 0.13.0 的 6.6 GB 小 14%，仍是 SQLite 的 3 倍；小的資料庫差得多：2 萬段帶向量與檢索索引 491.5 → 293.9 MB，純關聯式的資料 61.5 → 29.2 MB，是 SQLite 的 1.3 倍。見[檔案大小](docs/operations.md#檔案大小)。）
+  - 檔案是 SQLite 或 LanceDB 的 3.5 倍左右。（這是 0.13.0 的數字。0.14.0 用這份資料重跑是 5.7 GB，比 0.13.0 的 6.6 GB 小 14%，仍是 SQLite 的 3 倍；小的資料庫差得多：2 萬段帶向量與檢索索引 491.5 → 293.9 MB，純關聯式的資料 61.5 → 28.2 MB，是 SQLite 的 1.2 倍。見[檔案大小](docs/operations.md#檔案大小)。）
   - 查詢期間記憶體用量大：這份資料是 8.6 GB。（這是 0.13.0 的數字，當時預設不設上限，而且量法把測試程式自己映射的向量檔也算了進去。0.14.0 起每個資料庫預設有 1 GiB 的記憶體預算，見[記憶體預算](docs/operations.md#記憶體預算)；改正量法後用 0.14.0 重跑，查詢期間行程多用 1.08 GB，就是預算本身，不設上限則是 7.7 GB。其他系統還沒有用新的量法重跑，數字在報告第 6 節的更正。）
   - 寫入比 DuckDB、LanceDB 慢。
-  - join 加分組比 SQLite 慢約 2.5 倍。（報告裡「索引範圍加排序加 `LIMIT`」慢 29 倍是 0.13.0 的數字；之後的版本照索引的順序讀、讀夠就停，見[排序與索引](docs/sql.md#排序與索引)。）
+  - join 加分組比 SQLite 慢約 2.5 倍，「索引範圍加排序加 `LIMIT`」慢 29 倍。（這兩個是 0.13.0 的數字。0.14.0 的 join 改成一列一列流過、由引擎決定 join 的順序，join 加分組是 72 ms，SQLite 是 80 ms；排序照索引的順序讀、讀夠就停，和 SQLite 相近。還明顯比 SQLite 慢的是沒有索引的資料表大量寫入（約 2.4 倍；有索引時看資料，從快一些到慢約 1.6 倍），各項數字在[工作清單](ROADMAP.md#階段-11記憶體檔案大小與速度)。）
 
 ## 授權
 

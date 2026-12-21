@@ -10,6 +10,10 @@ pub enum Error {
     Schema(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// A row breaks what its table declares: a key or UNIQUE, NOT NULL, a CHECK, a FOREIGN
+    /// KEY; or a trigger said so. The texts are those of SQLite.
+    #[error("{0}")]
+    Constraint(String),
     #[error("no active write transaction")]
     NoTransaction,
     #[error("a write transaction is already active")]
@@ -18,6 +22,9 @@ pub enum Error {
     /// willing to wait.
     #[error("the database is busy: {0}")]
     Busy(String),
+    /// The statement was stopped on request (`sql::Session::interrupt`, or its watch).
+    #[error("interrupted")]
+    Interrupted,
     #[error("storage error: {0}")]
     Storage(String),
     #[error("corrupt record {0}: {1}")]
@@ -29,6 +36,14 @@ pub enum Error {
 pub(crate) const STILL_OPEN: &str = "the transaction is still open (COMMIT again or ROLLBACK)";
 
 impl Error {
+    /// What it says, without the words for its kind where the caller says them anew.
+    pub fn said(&self) -> String {
+        match self {
+            Error::Invalid(m) => m.clone(),
+            e => e.to_string(),
+        }
+    }
+
     /// This error, for a caller that took the transaction back after a commit left it open:
     /// the message ends with `now` where it said the transaction is still open. Any other
     /// error is returned as it is.

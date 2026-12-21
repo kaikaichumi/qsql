@@ -1,0 +1,1095 @@
+# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# Queries: every kind of join, USING and NATURAL, subqueries (correlated, EXISTS, IN with rows),
+# compound SELECTs, WITH and WITH RECURSIVE, DISTINCT, ORDER BY with NULLS, LIMIT and OFFSET,
+# VALUES, and names of columns and tables.
+
+## the tables
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT NOT NULL, dept TEXT, boss INTEGER, salary INTEGER);
+----
+ok
+
+INSERT INTO emp VALUES (1, 'amy', 'hr', NULL, 300), (2, 'bob', 'hr', 1, 250), (3, 'cat', 'it', 1, 500), (4, 'dan', 'it', 3, 500), (5, 'eve', NULL, 3, NULL), (6, 'fay', 'ops', 4, 120);
+----
+changes 6
+
+CREATE TABLE dept (code TEXT PRIMARY KEY, title TEXT, floor INTEGER);
+----
+ok
+
+INSERT INTO dept VALUES ('hr', 'People', 1), ('it', 'Systems', 2), ('fin', 'Finance', 2);
+----
+changes 3
+
+CREATE TABLE a (x INTEGER, y TEXT);
+----
+ok
+
+INSERT INTO a VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (NULL, 'an');
+----
+changes 4
+
+CREATE TABLE b (x INTEGER, z TEXT);
+----
+ok
+
+INSERT INTO b VALUES (2, 'b2'), (3, 'b3'), (3, 'b3x'), (4, 'b4'), (NULL, 'bn');
+----
+changes 5
+
+## inner and cross joins
+SELECT e.name, d.title FROM emp e JOIN dept d ON d.code = e.dept ORDER BY e.id;
+----
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+
+SELECT e.name, d.title FROM emp e INNER JOIN dept d ON e.dept = d.code AND d.floor = 2 ORDER BY e.id;
+----
+"cat" "Systems"
+"dan" "Systems"
+
+SELECT e.name, d.title FROM emp e, dept d WHERE e.dept = d.code ORDER BY e.id;
+----
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+
+SELECT count(*) FROM emp CROSS JOIN dept;
+----
+18
+
+SELECT a.y, b.z FROM a JOIN b ON a.x = b.x ORDER BY a.y, b.z;
+----
+"a2" "b2"
+"a3" "b3"
+"a3" "b3x"
+
+SELECT a.y, b.z FROM a JOIN b ON a.x < b.x ORDER BY a.y, b.z;
+----
+"a1" "b2"
+"a1" "b3"
+"a1" "b3x"
+"a1" "b4"
+"a2" "b3"
+"a2" "b3x"
+"a2" "b4"
+"a3" "b4"
+
+SELECT a.y, b.z FROM a JOIN b ON 1 ORDER BY a.y, b.z LIMIT 5;
+----
+"a1" "b2"
+"a1" "b3"
+"a1" "b3x"
+"a1" "b4"
+"a1" "bn"
+
+SELECT a.y FROM a JOIN b ON a.x = b.x AND b.z LIKE '%x' ORDER BY a.y;
+----
+"a3"
+
+SELECT e.name, m.name FROM emp e JOIN emp m ON m.id = e.boss ORDER BY e.id;
+----
+"bob" "amy"
+"cat" "amy"
+"dan" "cat"
+"eve" "cat"
+"fay" "dan"
+
+SELECT e.name, m.name, mm.name FROM emp e JOIN emp m ON m.id = e.boss JOIN emp mm ON mm.id = m.boss ORDER BY e.id;
+----
+"dan" "cat" "amy"
+"eve" "cat" "amy"
+"fay" "dan" "cat"
+
+SELECT count(*) FROM a, b, a AS a2;
+----
+80
+
+## outer joins
+SELECT a.y, b.z FROM a LEFT JOIN b ON a.x = b.x ORDER BY a.y, b.z;
+----
+"a1" NULL
+"a2" "b2"
+"a3" "b3"
+"a3" "b3x"
+"an" NULL
+
+SELECT a.y, b.z FROM a LEFT OUTER JOIN b ON a.x = b.x AND b.z <> 'b3' ORDER BY a.y, b.z;
+----
+"a1" NULL
+"a2" "b2"
+"a3" "b3x"
+"an" NULL
+
+SELECT a.y, b.z FROM a LEFT JOIN b ON a.x = b.x WHERE b.z IS NULL ORDER BY a.y;
+----
+"a1" NULL
+"an" NULL
+
+SELECT a.y, b.z FROM a RIGHT JOIN b ON a.x = b.x ORDER BY b.z, a.y;
+----
+"a2" "b2"
+"a3" "b3"
+"a3" "b3x"
+NULL "b4"
+NULL "bn"
+
+SELECT a.y, b.z FROM a FULL JOIN b ON a.x = b.x ORDER BY a.y NULLS LAST, b.z;
+----
+"a1" NULL
+"a2" "b2"
+"a3" "b3"
+"a3" "b3x"
+"an" NULL
+NULL "b4"
+NULL "bn"
+
+SELECT a.y, b.z FROM a FULL OUTER JOIN b ON a.x = b.x WHERE a.x IS NULL OR b.x IS NULL ORDER BY a.y, b.z;
+----
+NULL "b4"
+NULL "bn"
+"a1" NULL
+"an" NULL
+
+SELECT e.name, d.title FROM emp e LEFT JOIN dept d ON d.code = e.dept ORDER BY e.id;
+----
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+"eve" NULL
+"fay" NULL
+
+SELECT e.name, d.title FROM emp e RIGHT JOIN dept d ON d.code = e.dept ORDER BY d.title, e.name;
+----
+NULL "Finance"
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+
+SELECT e.name, d.title FROM emp e FULL JOIN dept d ON d.code = e.dept ORDER BY e.name, d.title;
+----
+NULL "Finance"
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+"eve" NULL
+"fay" NULL
+
+SELECT a.y, b.z, d.title FROM a LEFT JOIN b ON a.x = b.x LEFT JOIN dept d ON d.floor = b.x ORDER BY a.y, b.z, d.title;
+----
+"a1" NULL NULL
+"a2" "b2" "Finance"
+"a2" "b2" "Systems"
+"a3" "b3" NULL
+"a3" "b3x" NULL
+"an" NULL NULL
+
+SELECT a.y, coalesce(b.z, '-') FROM a LEFT JOIN b ON b.x = a.x + 1 ORDER BY a.y, 2;
+----
+"a1" "b2"
+"a2" "b3"
+"a2" "b3x"
+"a3" "b4"
+"an" "-"
+
+SELECT a.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.x IS NULL ORDER BY a.y;
+----
+"a1"
+"an"
+
+SELECT a.y, b.z FROM a LEFT JOIN b ON 0 ORDER BY a.y;
+----
+"a1" NULL
+"a2" NULL
+"a3" NULL
+"an" NULL
+
+SELECT x.code, y.code FROM dept x LEFT JOIN dept y ON x.floor = y.floor AND x.code < y.code ORDER BY 1, 2;
+----
+"fin" "it"
+"hr" NULL
+"it" NULL
+
+## USING and NATURAL
+SELECT x, y, z FROM a JOIN b USING (x) ORDER BY x, z;
+----
+2 "a2" "b2"
+3 "a3" "b3"
+3 "a3" "b3x"
+
+SELECT * FROM a JOIN b USING (x) ORDER BY x, z;
+----
+2 "a2" "b2"
+3 "a3" "b3"
+3 "a3" "b3x"
+
+SELECT * FROM a LEFT JOIN b USING (x) ORDER BY y, z;
+----
+1 "a1" NULL
+2 "a2" "b2"
+3 "a3" "b3"
+3 "a3" "b3x"
+NULL "an" NULL
+
+SELECT x, y, z FROM a RIGHT JOIN b USING (x) ORDER BY z;
+----
+2 "a2" "b2"
+3 "a3" "b3"
+3 "a3" "b3x"
+4 NULL "b4"
+NULL NULL "bn"
+
+SELECT * FROM a NATURAL JOIN b ORDER BY x, z;
+----
+2 "a2" "b2"
+3 "a3" "b3"
+3 "a3" "b3x"
+
+SELECT * FROM a NATURAL LEFT JOIN b ORDER BY y, z;
+----
+1 "a1" NULL
+2 "a2" "b2"
+3 "a3" "b3"
+3 "a3" "b3x"
+NULL "an" NULL
+
+SELECT x FROM a FULL JOIN b USING (x) ORDER BY x;
+----
+NULL
+NULL
+1
+2
+3
+3
+4
+
+SELECT a.x, b.x FROM a JOIN b USING (x) ORDER BY 1, 2;
+----
+2 2
+3 3
+3 3
+
+SELECT count(*) FROM emp NATURAL JOIN dept;
+----
+18
+
+SELECT name, title FROM emp JOIN (SELECT code AS dept, title FROM dept) USING (dept) ORDER BY name;
+----
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+
+SELECT * FROM (SELECT 1 AS k, 'p' AS v) JOIN (SELECT 1 AS k, 'q' AS w) USING (k) JOIN (SELECT 1 AS k, 'r' AS u) USING (k);
+----
+1 "p" "q" "r"
+
+## subqueries as values
+SELECT name, (SELECT title FROM dept WHERE code = emp.dept) FROM emp ORDER BY id;
+----
+"amy" "People"
+"bob" "People"
+"cat" "Systems"
+"dan" "Systems"
+"eve" NULL
+"fay" NULL
+
+SELECT name, (SELECT count(*) FROM emp e2 WHERE e2.boss = emp.id) AS reports FROM emp ORDER BY id;
+----
+"amy" 2
+"bob" 0
+"cat" 2
+"dan" 1
+"eve" 0
+"fay" 0
+
+SELECT (SELECT max(salary) FROM emp), (SELECT name FROM emp ORDER BY id DESC LIMIT 1), (SELECT 1 WHERE 0);
+----
+500 "fay" NULL
+
+SELECT (SELECT x FROM a ORDER BY x DESC);
+----
+3
+
+SELECT name FROM emp WHERE salary = (SELECT max(salary) FROM emp e2 WHERE e2.dept = emp.dept) ORDER BY id;
+----
+"amy"
+"cat"
+"dan"
+"fay"
+
+SELECT name FROM emp e WHERE salary > (SELECT avg(salary) FROM emp WHERE dept = e.dept) ORDER BY id;
+----
+"amy"
+
+SELECT d.code, (SELECT group_concat(name, ',') FROM (SELECT name FROM emp WHERE dept = d.code ORDER BY name)) FROM dept d ORDER BY d.code;
+----
+"fin" NULL
+"hr" "amy,bob"
+"it" "cat,dan"
+
+SELECT name, (SELECT name FROM emp m WHERE m.id = e.boss) AS boss FROM emp e ORDER BY id;
+----
+"amy" NULL
+"bob" "amy"
+"cat" "amy"
+"dan" "cat"
+"eve" "cat"
+"fay" "dan"
+
+SELECT (SELECT count(*) FROM a WHERE a.x < b.x) FROM b ORDER BY z;
+----
+1
+2
+2
+3
+0
+
+## EXISTS and IN
+SELECT code FROM dept d WHERE EXISTS (SELECT 1 FROM emp WHERE dept = d.code) ORDER BY code;
+----
+"hr"
+"it"
+
+SELECT code FROM dept d WHERE NOT EXISTS (SELECT 1 FROM emp WHERE dept = d.code) ORDER BY code;
+----
+"fin"
+
+SELECT EXISTS (SELECT 1 FROM emp WHERE salary > 400), EXISTS (SELECT 1 FROM emp WHERE salary > 900), NOT EXISTS (SELECT 1 WHERE 0);
+----
+1 0 1
+
+SELECT name FROM emp WHERE dept IN (SELECT code FROM dept WHERE floor = 2) ORDER BY id;
+----
+"cat"
+"dan"
+
+SELECT name FROM emp WHERE dept NOT IN (SELECT code FROM dept WHERE floor = 2) ORDER BY id;
+----
+"amy"
+"bob"
+"fay"
+
+SELECT name FROM emp WHERE id NOT IN (SELECT boss FROM emp) ORDER BY id;
+----
+
+SELECT name FROM emp WHERE id NOT IN (SELECT boss FROM emp WHERE boss IS NOT NULL) ORDER BY id;
+----
+"bob"
+"eve"
+"fay"
+
+SELECT name FROM emp WHERE id IN (SELECT boss FROM emp) ORDER BY id;
+----
+"amy"
+"cat"
+"dan"
+
+SELECT name FROM emp WHERE (dept, salary) IN (SELECT dept, max(salary) FROM emp GROUP BY dept) ORDER BY id;
+----
+"amy"
+"cat"
+"dan"
+"fay"
+
+SELECT name FROM emp WHERE (dept, salary) NOT IN (SELECT dept, max(salary) FROM emp WHERE dept IS NOT NULL GROUP BY dept) ORDER BY id;
+----
+"bob"
+
+SELECT x FROM a WHERE x IN (SELECT x FROM b) ORDER BY x;
+----
+2
+3
+
+SELECT x FROM a WHERE x NOT IN (SELECT x FROM b) ORDER BY x;
+----
+
+SELECT x FROM a WHERE x NOT IN (SELECT x FROM b WHERE x IS NOT NULL) ORDER BY x;
+----
+1
+
+SELECT y FROM a WHERE x IN (2, (SELECT max(x) FROM b)) ORDER BY y;
+----
+"a2"
+
+SELECT y FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x AND b.z LIKE '%x') ORDER BY y;
+----
+"a3"
+
+SELECT name FROM emp WHERE salary > ALL (SELECT 1);
+----
+error: near "ALL": syntax error
+
+## subqueries in FROM
+SELECT * FROM (SELECT dept, count(*) AS n FROM emp GROUP BY dept) WHERE n > 1 ORDER BY dept;
+----
+"hr" 2
+"it" 2
+
+SELECT t.n FROM (SELECT count(*) AS n FROM emp) AS t;
+----
+6
+
+SELECT s.name FROM (SELECT name, salary FROM emp ORDER BY salary DESC LIMIT 3) s ORDER BY s.name;
+----
+"amy"
+"cat"
+"dan"
+
+SELECT * FROM (SELECT * FROM (SELECT x, y FROM a WHERE x > 1) WHERE x < 3);
+----
+2 "a2"
+
+SELECT d.title, s.total FROM dept d JOIN (SELECT dept, sum(salary) AS total FROM emp GROUP BY dept) s ON s.dept = d.code ORDER BY d.title;
+----
+"People" 550
+"Systems" 1000
+
+SELECT count(*) FROM (SELECT DISTINCT dept FROM emp);
+----
+4
+
+SELECT x, cnt FROM (SELECT x, count(*) AS cnt FROM b GROUP BY x) ORDER BY x;
+----
+NULL 1
+2 1
+3 2
+4 1
+
+## compound SELECTs
+SELECT x FROM a UNION SELECT x FROM b ORDER BY x;
+----
+NULL
+1
+2
+3
+4
+
+SELECT x FROM a UNION ALL SELECT x FROM b ORDER BY x;
+----
+NULL
+NULL
+1
+2
+2
+3
+3
+3
+4
+
+SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY x;
+----
+NULL
+2
+3
+
+SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x;
+----
+1
+
+SELECT x FROM b EXCEPT SELECT x FROM a ORDER BY x;
+----
+4
+
+SELECT x FROM a UNION SELECT x FROM b EXCEPT SELECT 3 ORDER BY 1;
+----
+NULL
+1
+2
+4
+
+SELECT x FROM a UNION ALL SELECT x FROM b INTERSECT SELECT 3;
+----
+3
+
+SELECT 1 UNION SELECT 1.0;
+----
+1.0
+
+SELECT 'a' AS c UNION SELECT 'b' UNION SELECT 'a' ORDER BY c DESC;
+----
+"b"
+"a"
+
+SELECT y AS v FROM a UNION ALL SELECT z FROM b ORDER BY v LIMIT 3;
+----
+"a1"
+"a2"
+"a3"
+
+SELECT y AS v FROM a UNION ALL SELECT z FROM b ORDER BY v LIMIT 3 OFFSET 4;
+----
+"b2"
+"b3"
+"b3x"
+
+SELECT x, y FROM a UNION SELECT x, z FROM b ORDER BY 1 DESC, 2;
+----
+4 "b4"
+3 "a3"
+3 "b3"
+3 "b3x"
+2 "a2"
+2 "b2"
+1 "a1"
+NULL "an"
+NULL "bn"
+
+SELECT NULL UNION SELECT NULL UNION ALL SELECT NULL;
+----
+NULL
+NULL
+
+SELECT x FROM a WHERE x > 1 UNION SELECT x + 10 FROM b WHERE x > 3 ORDER BY 1;
+----
+2
+3
+14
+
+SELECT count(*) FROM (SELECT x FROM a UNION SELECT x FROM b);
+----
+5
+
+SELECT 1, 2 UNION SELECT 3;
+----
+error: SELECTs to the left and right of UNION do not have the same number of result columns
+
+SELECT name FROM emp WHERE dept = 'hr' UNION ALL SELECT title FROM dept WHERE floor = 2 ORDER BY 1;
+----
+"Finance"
+"Systems"
+"amy"
+"bob"
+
+SELECT x FROM a INTERSECT SELECT x FROM b UNION SELECT 9 ORDER BY 1;
+----
+NULL
+2
+3
+9
+
+SELECT dept FROM emp EXCEPT SELECT code FROM dept;
+----
+NULL
+"ops"
+
+## WITH
+WITH c AS (SELECT name, salary FROM emp WHERE salary > 200) SELECT name FROM c ORDER BY salary DESC, name;
+----
+"cat"
+"dan"
+"amy"
+"bob"
+
+WITH c(n, s) AS (SELECT name, salary FROM emp) SELECT n FROM c WHERE s IS NULL;
+----
+"eve"
+
+WITH c AS (SELECT 1 AS v), d AS (SELECT v + 1 AS v FROM c) SELECT * FROM c, d;
+----
+1 2
+
+WITH c AS MATERIALIZED (SELECT dept FROM emp), d AS NOT MATERIALIZED (SELECT code FROM dept) SELECT count(*) FROM c JOIN d ON c.dept = d.code;
+----
+4
+
+WITH v(a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT b FROM v ORDER BY a DESC;
+----
+"y"
+"x"
+
+WITH c AS (SELECT x FROM a) SELECT x FROM c WHERE x IN (SELECT x FROM c WHERE x > 1) ORDER BY x;
+----
+2
+3
+
+WITH t AS (SELECT 5 AS v) SELECT (SELECT v FROM t) + 1;
+----
+6
+
+SELECT * FROM (WITH q AS (SELECT 7 AS v) SELECT v FROM q);
+----
+7
+
+WITH c AS (SELECT 1 AS v) SELECT * FROM c AS c1 JOIN c AS c2 ON c1.v = c2.v;
+----
+1 1
+
+WITH emp AS (SELECT 'shadow' AS name) SELECT name FROM emp;
+----
+"shadow"
+
+## WITH RECURSIVE
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT sum(n), count(*) FROM c;
+----
+55 10
+
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 5) SELECT group_concat(n) FROM c;
+----
+"1,2,3,4,5"
+
+WITH RECURSIVE r(x) AS (SELECT 1 UNION SELECT (x * 3) % 7 FROM r) SELECT x FROM r ORDER BY x;
+----
+1
+2
+3
+4
+5
+6
+
+WITH RECURSIVE chain(id, name, depth) AS (SELECT id, name, 0 FROM emp WHERE boss IS NULL UNION ALL SELECT e.id, e.name, depth + 1 FROM emp e JOIN chain ON e.boss = chain.id) SELECT name, depth FROM chain ORDER BY depth, name;
+----
+"amy" 0
+"bob" 1
+"cat" 1
+"dan" 2
+"eve" 2
+"fay" 3
+
+WITH RECURSIVE up(id, boss, path) AS (SELECT id, boss, name FROM emp WHERE id = 6 UNION ALL SELECT e.id, e.boss, up.path || '<' || e.name FROM emp e JOIN up ON e.id = up.boss) SELECT path FROM up ORDER BY length(path) DESC LIMIT 1;
+----
+"fay<dan<cat<amy"
+
+WITH RECURSIVE fib(a, b, n) AS (SELECT 0, 1, 1 UNION ALL SELECT b, a + b, n + 1 FROM fib WHERE n < 20) SELECT a FROM fib WHERE n = 20;
+----
+4181
+
+WITH RECURSIVE d(day) AS (SELECT '2024-02-27' UNION ALL SELECT date(day, '+1 day') FROM d WHERE day < '2024-03-02') SELECT group_concat(day, ' ') FROM d;
+----
+"2024-02-27 2024-02-28 2024-02-29 2024-03-01 2024-03-02"
+
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3), pairs AS (SELECT a.x AS p, b.x AS q FROM cnt a, cnt b) SELECT count(*), sum(p * q) FROM pairs;
+----
+9 36
+
+WITH RECURSIVE t(n, s) AS (VALUES (1, 'a') UNION ALL SELECT n + 1, s || char(97 + n) FROM t WHERE n < 5) SELECT s FROM t ORDER BY n DESC LIMIT 1;
+----
+"abcde"
+
+WITH RECURSIVE walk(id) AS (SELECT 3 UNION SELECT e.id FROM emp e, walk WHERE e.boss = walk.id) SELECT group_concat(id) FROM (SELECT id FROM walk ORDER BY id);
+----
+"3,4,5,6"
+
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100) SELECT count(*) FROM c WHERE n % 7 = 0;
+----
+14
+
+## DISTINCT, ORDER BY, NULLS
+SELECT DISTINCT dept FROM emp ORDER BY dept;
+----
+NULL
+"hr"
+"it"
+"ops"
+
+SELECT DISTINCT dept, salary > 200 FROM emp ORDER BY 1, 2;
+----
+NULL NULL
+"hr" 1
+"it" 1
+"ops" 0
+
+SELECT ALL dept FROM emp ORDER BY id;
+----
+"hr"
+"hr"
+"it"
+"it"
+NULL
+"ops"
+
+SELECT dept FROM emp ORDER BY dept NULLS FIRST, id;
+----
+NULL
+"hr"
+"hr"
+"it"
+"it"
+"ops"
+
+SELECT dept FROM emp ORDER BY dept NULLS LAST, id;
+----
+"hr"
+"hr"
+"it"
+"it"
+"ops"
+NULL
+
+SELECT dept FROM emp ORDER BY dept DESC, id;
+----
+"ops"
+"it"
+"it"
+"hr"
+"hr"
+NULL
+
+SELECT dept FROM emp ORDER BY dept DESC NULLS FIRST, id;
+----
+NULL
+"ops"
+"it"
+"it"
+"hr"
+"hr"
+
+SELECT salary FROM emp ORDER BY salary DESC NULLS LAST, id;
+----
+500
+500
+300
+250
+120
+NULL
+
+SELECT name FROM emp ORDER BY length(name) DESC, name;
+----
+"amy"
+"bob"
+"cat"
+"dan"
+"eve"
+"fay"
+
+SELECT name FROM emp ORDER BY CASE dept WHEN 'it' THEN 0 WHEN 'hr' THEN 1 ELSE 2 END, name;
+----
+"cat"
+"dan"
+"amy"
+"bob"
+"eve"
+"fay"
+
+SELECT name AS n FROM emp ORDER BY n DESC;
+----
+"fay"
+"eve"
+"dan"
+"cat"
+"bob"
+"amy"
+
+SELECT name, salary FROM emp ORDER BY 2, 1;
+----
+"eve" NULL
+"fay" 120
+"bob" 250
+"amy" 300
+"cat" 500
+"dan" 500
+
+SELECT id FROM emp ORDER BY salary IS NULL, salary, id;
+----
+6
+2
+1
+3
+4
+5
+
+SELECT name FROM emp ORDER BY (SELECT floor FROM dept WHERE code = emp.dept), id;
+----
+"eve"
+"fay"
+"amy"
+"bob"
+"cat"
+"dan"
+
+SELECT x, y FROM a ORDER BY x;
+----
+NULL "an"
+1 "a1"
+2 "a2"
+3 "a3"
+
+SELECT DISTINCT x FROM b ORDER BY x DESC;
+----
+4
+3
+2
+NULL
+
+## LIMIT and OFFSET
+SELECT id FROM emp ORDER BY id LIMIT 2;
+----
+1
+2
+
+SELECT id FROM emp ORDER BY id LIMIT 2 OFFSET 3;
+----
+4
+5
+
+SELECT id FROM emp ORDER BY id LIMIT 3, 2;
+----
+4
+5
+
+SELECT id FROM emp ORDER BY id LIMIT -1 OFFSET 4;
+----
+5
+6
+
+SELECT id FROM emp ORDER BY id LIMIT 0;
+----
+
+SELECT id FROM emp ORDER BY id LIMIT 10 OFFSET 10;
+----
+
+SELECT id FROM emp ORDER BY id LIMIT 1 + 1 OFFSET 2 * 2;
+----
+5
+6
+
+SELECT id FROM emp ORDER BY id LIMIT (SELECT count(*) FROM dept);
+----
+1
+2
+3
+
+SELECT id FROM emp ORDER BY id LIMIT 2 OFFSET -1;
+----
+1
+2
+
+SELECT id FROM emp ORDER BY id DESC LIMIT 1;
+----
+6
+
+SELECT count(*) FROM (SELECT id FROM emp LIMIT 4);
+----
+4
+
+SELECT id FROM emp ORDER BY id LIMIT '2';
+----
+1
+2
+
+SELECT id FROM emp ORDER BY id LIMIT 2.0;
+----
+1
+2
+
+SELECT id FROM emp ORDER BY id LIMIT NULL;
+----
+error: datatype mismatch
+
+SELECT id FROM emp ORDER BY id FETCH FIRST 2 ROWS ONLY;
+----
+error: near "FETCH": syntax error
+---- qsql meant: FETCH FIRST n ROWS ONLY, the standard's LIMIT, is Qsql's too
+1
+2
+
+## VALUES and plain SELECT
+VALUES (1, 'a'), (2, 'b');
+----
+1 "a"
+2 "b"
+
+SELECT * FROM (VALUES (1, 'x'), (2, 'y')) ORDER BY 1;
+----
+1 "x"
+2 "y"
+
+SELECT column1, column2 FROM (VALUES (3, 'z'), (4, NULL));
+----
+3 "z"
+4 NULL
+
+SELECT 1 WHERE 1;
+----
+1
+
+SELECT 1 WHERE 0;
+----
+
+SELECT 1 WHERE NULL;
+----
+
+SELECT 2 FROM emp WHERE id = 1;
+----
+2
+
+SELECT count(*) FROM emp WHERE 1;
+----
+6
+
+SELECT * FROM (VALUES (1), (2) UNION ALL VALUES (3)) ORDER BY 1;
+----
+1
+2
+3
+
+SELECT * FROM (VALUES (1), (2)) AS v(n);
+----
+error: near "(": syntax error
+
+## names
+SELECT e.* FROM emp e WHERE id = 1;
+----
+1 "amy" "hr" NULL 300
+
+SELECT d.*, 1 FROM dept d ORDER BY code;
+----
+"fin" "Finance" 2 1
+"hr" "People" 1 1
+"it" "Systems" 2 1
+
+SELECT * FROM emp e JOIN dept d ON d.code = e.dept WHERE e.id = 3;
+----
+3 "cat" "it" 1 500 "it" "Systems" 2
+
+SELECT main.emp.name FROM main.emp WHERE id = 2;
+----
+"bob"
+
+SELECT "name", [dept], `boss` FROM emp WHERE id = 2;
+----
+"bob" "hr" 1
+
+SELECT EMP.NAME FROM Emp WHERE ID = 2;
+----
+"bob"
+
+CREATE TABLE "Mixed Case" ("Col A" INTEGER, [col b] TEXT);
+----
+ok
+
+INSERT INTO "Mixed Case" VALUES (1, 'x');
+----
+changes 1
+
+SELECT "Col A", [col b] FROM "Mixed Case";
+----
+1 "x"
+
+CREATE TABLE 員工 (編號 INTEGER PRIMARY KEY, 姓名 TEXT);
+----
+ok
+
+INSERT INTO 員工 VALUES (1, '小陳');
+----
+changes 1
+
+SELECT 姓名 FROM 員工 WHERE 編號 = 1;
+----
+"小陳"
+
+SELECT nope FROM emp;
+----
+error: no such column: nope
+
+SELECT * FROM nope;
+----
+error: no such table: nope
+
+SELECT emp.nope FROM emp;
+----
+error: no such column: emp.nope
+
+SELECT x FROM a, b;
+----
+error: ambiguous column name: x
+
+SELECT id FROM emp e WHERE emp.id = 1;
+----
+error: no such column: emp.id
+
+SELECT d.title FROM emp e JOIN dept d ON d.code = e.dept JOIN dept d ON 1;
+----
+error: ambiguous column name: d.title
+
+## indexes do not change the answers
+CREATE INDEX emp_dept ON emp (dept);
+----
+ok
+
+CREATE INDEX emp_salary ON emp (salary DESC, name);
+----
+ok
+
+CREATE INDEX b_x ON b (x);
+----
+ok
+
+SELECT name FROM emp WHERE dept = 'it' ORDER BY id;
+----
+"cat"
+"dan"
+
+SELECT name FROM emp WHERE salary >= 300 ORDER BY salary DESC, name;
+----
+"cat"
+"dan"
+"amy"
+
+SELECT name FROM emp WHERE dept IS NULL;
+----
+"eve"
+
+SELECT name FROM emp WHERE dept > 'hr' ORDER BY name;
+----
+"cat"
+"dan"
+"fay"
+
+SELECT a.y, b.z FROM a JOIN b ON a.x = b.x ORDER BY a.y, b.z;
+----
+"a2" "b2"
+"a3" "b3"
+"a3" "b3x"
+
+SELECT a.y, b.z FROM a LEFT JOIN b ON a.x = b.x ORDER BY a.y, b.z;
+----
+"a1" NULL
+"a2" "b2"
+"a3" "b3"
+"a3" "b3x"
+"an" NULL
+
+SELECT x FROM b WHERE x BETWEEN 2 AND 3 ORDER BY x, z;
+----
+2
+3
+3
+
+SELECT x FROM b WHERE x IN (3, 4, NULL) ORDER BY x, z;
+----
+3
+3
+4
+
+SELECT count(*) FROM b INDEXED BY b_x WHERE x = 3;
+----
+2
+
+SELECT count(*) FROM b NOT INDEXED WHERE x = 3;
+----
+2
+
+SELECT min(salary), max(salary) FROM emp;
+----
+120 500
+
+SELECT name FROM emp WHERE salary < 300 OR dept = 'ops' ORDER BY name;
+----
+"bob"
+"fay"
+
+DROP INDEX emp_salary;
+----
+ok
+
+SELECT name FROM emp WHERE salary >= 300 ORDER BY salary DESC, name;
+----
+"cat"
+"dan"
+"amy"

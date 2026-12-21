@@ -40,7 +40,9 @@ use crate::paged::{PagedArray, PagedMeta};
 use crate::termrows::{SizedMeta, TermRows};
 use crate::prof::{span, P};
 use crate::store::{BlobRef, Checkpoint, Pod, Store};
-use crate::table::{Generations, RetrievalDef, TableOp, Tables, TablesMeta};
+use crate::table::{Generations, RetrievalDef, RowRef, SchemaMeta, TableOp, Tables, TablesMeta, VectorSource, VectorsMeta, View};
+use crate::value::Value;
+use crate::vectors::{BySlot, Shared, Vectors};
 use crate::text::{Analyzer, TermCounts};
 
 /// Exact scans with at least this much work (eligible chunks × dimensions) use several threads.
@@ -77,6 +79,9 @@ const DOC_ROW: usize = 10;
 pub struct PreparedChunk {
     pub ordinal: u32,
     pub text: String,
+    /// Where the text lies in that of the row it comes from (`retrieval::row_text`): first
+    /// byte, length.
+    pub at: Option<(u32, u32)>,
     pub vector: Vec<f32>,
     /// The distinct terms and their frequencies.
     pub terms: TermCounts,
@@ -93,6 +98,7 @@ pub struct PreparedDoc {
     /// In schema order.
     pub attrs: Vec<AttrValue>,
     pub chunks: Vec<PreparedChunk>,
+    pub of_row: OfRow,
 }
 
 pub enum Op {
@@ -199,12 +205,30 @@ enum ColumnMeta {
     Text(PagedMeta, Vec<String>),
 }
 
+/// What a document has from the row it was made of, so that the log need not hold it a second
+/// time: the row is in the same commit, or in an earlier one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OfRow {
+    Nothing,
+    /// The texts of its chunks: each has its place there.
+    Texts,
+    /// And its vector: that of the column the index reads.
+    TextsAndVector,
+}
+
+/// The text of a chunk, as the space knows it.
+#[derive(Debug, PartialEq)]
+enum ChunkText {
+    Here(String),
+    /// In the text of its row (`retrieval::row_text`): first byte, length.
+    At(u32, u32),
+}
+
 /// What is kept per chunk beyond the columns: its terms (for removing it from the index) and
 /// its text.
-#[derive(Clone, Serialize, Deserialize)]
 struct ChunkBlob {
     terms: Vec<(u32, u32)>,
-    text: String,
+    text: ChunkText,
 }
 
 /// A `ChunkBlob` of borrowed parts: the same bytes when written before E14.
@@ -220,13 +244,13 @@ impl ChunkBlob {
     /// read, to take the chunk's postings out again; since E14 they stand in ascending
     /// order, each as the difference to the one before, and take half the room (968 bytes
     /// a passage before, of whose text 800).
-    fn encode(&self, layout: Layout) -> Result<Vec<u8>> {
-        Self::encode_parts(&self.terms, &self.text, layout, &mut Vec::new())
-    }
-
-    /// `encode` of a chunk with these terms and this text, made from the parts (`ids` is
-    /// room to sort the terms in, kept by the caller from one chunk to the next).
-    fn encode_parts(terms: &[(u32, u32)], text: &str, layout: Layout, ids: &mut Vec<u32>) -> Result<Vec<u8>> {
+    ///
+    /// Behind the terms follows the text; since 0.14.0 a byte that says whether it does (0),
+    /// or where in its row's text it lies (1, first byte, length: `at`). The text used to be
+    /// in the file twice, a third of it all in a database of texts alone.
+    ///
+    /// `ids` is room to sort the terms in, kept by the caller from one chunk to the next.
+    fn encode_parts(terms: &[(u32, u32)], text: &str, at: Option<(u32, u32)>, layout: Layout, ids: &mut Vec<u32>) -> Result<Vec<u8>> {
         if layout.chunk_blobs == 0 {
             return postcard::to_allocvec(&ChunkBlobRef { terms, text }).map_err(|e| Error::Storage(e.to_string()));
         }
@@ -235,7 +259,8 @@ impl ChunkBlob {
         ids.sort_unstable();
         // exactly as long as it gets: it is kept as it is until the checkpoint writes it
         let varint = |x: u32| (32 - (x | 1).leading_zeros()).div_ceil(7) as usize;
-        let mut size = varint(ids.len() as u32) + text.len();
+        let at = at.filter(|_| layout.chunk_blobs >= 2);
+        let mut size = varint(ids.len() as u32) + (layout.chunk_blobs >= 2) as usize + at.map_or(text.len(), |(from, len)| varint(from) + varint(len));
         let mut last = 0;
         for &t in ids.iter() {
             size += varint(t - last);
@@ -248,14 +273,24 @@ impl ChunkBlob {
             put_varint(&mut out, t - last);
             last = t;
         }
-        out.extend_from_slice(text.as_bytes());
+        if layout.chunk_blobs >= 2 {
+            out.push(at.is_some() as u8);
+        }
+        match at {
+            Some((from, len)) => {
+                put_varint(&mut out, from);
+                put_varint(&mut out, len);
+            }
+            None => out.extend_from_slice(text.as_bytes()),
+        }
         debug_assert_eq!(out.len(), size);
         Ok(out)
     }
 
     fn decode(bytes: &[u8], layout: Layout) -> Option<ChunkBlob> {
         if layout.chunk_blobs == 0 {
-            return postcard::from_bytes(bytes).ok();
+            let (terms, text) = postcard::from_bytes(bytes).ok()?;
+            return Some(ChunkBlob { terms, text: ChunkText::Here(text) });
         }
         let mut at = 0;
         let n = get_varint(bytes, &mut at)? as usize;
@@ -265,7 +300,14 @@ impl ChunkBlob {
             last = last.checked_add(get_varint(bytes, &mut at)?)?;
             terms.push((last, 0));
         }
-        Some(ChunkBlob { terms, text: String::from_utf8(bytes[at..].to_vec()).ok()? })
+        if layout.chunk_blobs >= 2 {
+            at += 1;
+            if *bytes.get(at - 1)? == 1 {
+                let (from, len) = (get_varint(bytes, &mut at)?, get_varint(bytes, &mut at)?);
+                return Some(ChunkBlob { terms, text: ChunkText::At(from, len) });
+            }
+        }
+        Some(ChunkBlob { terms, text: ChunkText::Here(String::from_utf8(bytes[at..].to_vec()).ok()?) })
     }
 }
 
@@ -275,7 +317,7 @@ impl ChunkBlob {
 /// index, a generation of one) is written the new way from the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
-    /// How a chunk's blob is written (`ChunkBlob::encode`): 0 as before E14.
+    /// How a chunk's blob is written (`ChunkBlob`): 0 as before E14, 1 always with the text.
     chunk_blobs: u8,
     /// The rows of the terms by size (`termrows`), not in one array of whole rows.
     sized_term_rows: bool,
@@ -283,7 +325,7 @@ pub struct Layout {
 
 impl Layout {
     pub const BEFORE_E14: Layout = Layout { chunk_blobs: 0, sized_term_rows: false };
-    pub const E14: Layout = Layout { chunk_blobs: 1, sized_term_rows: true };
+    pub const E14: Layout = Layout { chunk_blobs: 2, sized_term_rows: true };
 }
 
 /// A chunk slot's row, decoded.
@@ -521,9 +563,9 @@ struct Head11 {
 }
 
 /// The same since E14, with the names of what a program has to know to read this file that
-/// the version alone does not say: none so far. A program that meets a name it does not
-/// know refuses the file, so a later layout needs no new version, and a file that does not
-/// use it stays readable by the programs of before.
+/// the version alone does not say: `NEEDS_SCHEMA`, `NEEDS_VECTORS`. A program that meets a name it
+/// does not know refuses the file, so a later layout needs no new version, and a file that
+/// does not use it stays readable by the programs of before.
 #[derive(Serialize, Deserialize)]
 struct Head14 {
     spaces: Vec<u32>,
@@ -536,9 +578,18 @@ struct Head14 {
     whole_rows: bool,
 }
 
+/// Behind the tables lies what they declare beyond columns, keys and indexes, and the views,
+/// triggers and settings (`SchemaMeta`); or a column has a type that came with these.
+const NEEDS_SCHEMA: &str = "schema";
+/// Behind that lie the arrays of the vectors that tables keep apart from their rows (see
+/// `vectors`).
+const NEEDS_VECTORS: &str = "vectors";
+
 /// A snapshot of any readable version, decoded.
 pub struct Decoded {
     whole_rows: bool,
+    schema: SchemaMeta,
+    vectors: VectorsMeta,
     spaces: Vec<(u32, Snapshot, SpaceExtra, SpaceExtra14)>,
     tables: TablesMeta,
     retrievals: Vec<RetrievalDef>,
@@ -567,7 +618,7 @@ pub struct Space {
     tenant_scope: Vec<u32>,
     columns: Vec<Column>,
     /// Chunks whose terms and text are not written yet, each as the checkpoint will write it
-    /// (`ChunkBlob::encode`). They were kept as they are used, every term in eight bytes:
+    /// (`ChunkBlob::encode_parts`). They were kept as they are used, every term in eight bytes:
     /// some 3 KiB for a passage of 435 characters where its blob has 0.6 beside the text, and
     /// of what a load of such passages left in memory until its checkpoint, a sixth.
     fresh: FastMap<u32, Box<[u8]>>,
@@ -575,7 +626,7 @@ pub struct Space {
     blob_ids: Vec<u32>,
     /// Blobs of removed chunks, released by the next checkpoint.
     released: Vec<BlobRef>,
-    vectors: PagedArray<f32>,
+    vectors: Vectors,
     /// The int8 copy of `vectors` with its deterministic bounds (see `int8`).
     q8: Quantized,
     /// Moving average of the share of eligible chunks exact scans re-rank in f32 (f64 bits),
@@ -798,7 +849,7 @@ impl Space {
         let width = schema.dim.max(1);
         let ann = Ivf::new(width, ann_seed, store.clone(), keep);
         let q8 = Quantized::new(width, store.clone(), keep);
-        let vectors = PagedArray::new(store.clone(), width, keep);
+        let vectors = Vectors::Own(PagedArray::new(store.clone(), width, keep));
         Ok(Space {
             schema,
             id: 0,
@@ -859,8 +910,9 @@ impl Space {
         self.schema.dim.max(1)
     }
 
-    /// The state a checkpoint recorded.
-    pub fn restore(s: Snapshot, x: SpaceExtra, x14: SpaceExtra14, store: Arc<Store>, keep: bool) -> Result<Self> {
+    /// The state a checkpoint recorded. `of_rows`: its vectors are those of a table, by
+    /// these numbers.
+    pub fn restore(s: Snapshot, x: SpaceExtra, x14: SpaceExtra14, of_rows: Option<(PagedMeta, Shared)>, store: Arc<Store>, keep: bool) -> Result<Self> {
         if x14.layout.chunk_blobs > Layout::E14.chunk_blobs {
             return Err(Error::Invalid("this file holds chunks written by a newer Qsql; open it with the version that wrote it, or a newer one".into()));
         }
@@ -884,7 +936,10 @@ impl Space {
                 ColumnMeta::Text(m, values) => Column::Text(PagedArray::restore(store.clone(), &m, keep), Dict::from_values(values)),
             })
             .collect();
-        st.vectors = PagedArray::restore(store.clone(), &s.vectors, keep);
+        st.vectors = match of_rows {
+            Some((numbers, rows)) => Vectors::OfRows { numbers: PagedArray::restore(store.clone(), &numbers, keep), rows },
+            None => Vectors::Own(PagedArray::restore(store.clone(), &s.vectors, keep)),
+        };
         st.q8 = Quantized::restore(width, store.clone(), keep, s.q8);
         st.exact_rerank_rate = AtomicU64::new(s.exact_rerank_rate.to_bits());
         st.free = s.free;
@@ -937,7 +992,7 @@ impl Space {
             Column::Int(a) => a.rows(),
             Column::Text(a, _) => a.rows(),
         });
-        if st.slots.rows() != n || st.slot_tenant.rows() != n || column_rows.into_iter().any(|r| r != n) || st.vectors.rows() != n || st.q8.slots() != n {
+        if st.slots.rows() != n || st.slot_tenant.rows() != n || column_rows.into_iter().any(|r| r != n) || st.vectors.slots() != n || st.q8.slots() != n {
             return Err(Error::Corrupt("snapshot".into(), "column lengths differ".into()));
         }
         if st.term_rows.rows() != st.terms.len() {
@@ -955,10 +1010,11 @@ impl Space {
 
     /// Bring a space laid out as before E14 to `layout`, within this checkpoint, which then
     /// records it so: the rows of the terms go into arrays by their size, and every chunk's
-    /// blob is written again in the shorter form (the old ones go with the checkpoint). The
+    /// blob is written again in the shorter form (the old ones go with the checkpoint); `place`
+    /// gives the place of a chunk's text in its row's, by document and ordinal. The
     /// runs of the terms, the vectors and everything else stay where they are. Under a
     /// memory budget what has been rewritten is written out as it goes.
-    pub fn to_layout(&mut self, cp: &mut Checkpoint<'_>, layout: Layout) -> Result<()> {
+    fn to_layout(&mut self, cp: &mut Checkpoint<'_>, layout: Layout, place: &mut dyn FnMut(&str, u32, &str) -> Result<Option<(u32, u32)>>) -> Result<()> {
         if self.layout == layout {
             return Ok(());
         }
@@ -967,12 +1023,25 @@ impl Space {
             self.term_rows.to_sized(cp, &store, self.keep)?;
         }
         if layout.chunk_blobs != self.layout.chunk_blobs {
+            let mut again = |sp: &Space, s: usize, bytes: &[u8]| {
+                let blob = ChunkBlob::decode(bytes, sp.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))?;
+                let (text, at) = match blob.text {
+                    ChunkText::Here(text) if sp.alive.get(s) => {
+                        let m = sp.slot_meta(s as u32)?;
+                        let at = place(&sp.docs.name(m.doc)?, m.ordinal, &text)?;
+                        (text, at)
+                    }
+                    ChunkText::Here(text) => (text, None),
+                    ChunkText::At(from, len) => (String::new(), Some((from, len))),
+                };
+                ChunkBlob::encode_parts(&blob.terms, &text, at, layout, &mut Vec::new())
+            };
             let per_page = self.slots.rows_per_page();
             for s in 0..self.slots.rows() {
                 let r = BlobRef::from_words(&self.slots.row(s)?[6..10]);
                 if !r.is_none() {
-                    let blob = ChunkBlob::decode(&self.store.read_blob(r)?, self.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))?;
-                    let new = cp.blob(&blob.encode(layout)?)?;
+                    let blob = again(self, s, &self.store.read_blob(r)?)?;
+                    let new = cp.blob(&blob)?;
                     new.to_words(&mut self.slots.row_mut(s)?[6..10]);
                     cp.release_blob(r);
                 }
@@ -981,12 +1050,33 @@ impl Space {
                 }
             }
             // and the chunks this checkpoint writes for the first time
-            for (s, bytes) in self.fresh.iter_mut() {
-                let blob = ChunkBlob::decode(bytes, self.layout).ok_or_else(|| Error::Corrupt(format!("chunk blob of slot {s}"), "it does not decode".into()))?;
-                *bytes = blob.encode(layout)?.into_boxed_slice();
+            let mut fresh = std::mem::take(&mut self.fresh);
+            for (&s, bytes) in fresh.iter_mut() {
+                *bytes = again(self, s as usize, bytes)?.into_boxed_slice();
             }
+            self.fresh = fresh;
         }
         self.layout = layout;
+        Ok(())
+    }
+
+    /// Have the space refer to the vectors of the table's rows from here on; what `numbers`
+    /// gives is the number of each document's. (Every chunk of an index over a column of
+    /// vectors is a whole row.) Its own go back to the store with the checkpoint.
+    fn refer_to_rows(&mut self, cp: &mut Checkpoint<'_>, rows: Shared, number: &dyn Fn(&str) -> Result<Option<u32>>) -> Result<()> {
+        let mut to = Vectors::of_rows(self.store.clone(), rows, self.keep);
+        let own = self.vectors.reader();
+        for s in 0..self.vectors.slots() {
+            let (mut n, mut v) = (NONE, None);
+            if self.alive.get(s) && !self.novec.contains(s as u32) {
+                let name = self.docs.name(self.slot_meta(s as u32)?.doc)?;
+                n = number(&name)?.ok_or_else(|| Error::Corrupt(format!("retrieval space {}", self.id), format!("the row {name} has no vector, and its chunk has one")))?;
+                v = Some(own.row(s)?);
+            }
+            to.put(s, v.as_deref().unwrap_or_default(), n)?;
+        }
+        drop(own);
+        std::mem::replace(&mut self.vectors, to).release(cp);
         Ok(())
     }
 
@@ -1084,7 +1174,7 @@ impl Space {
                     Column::Text(a, d) => ColumnMeta::Text(a.meta(), d.values.clone()),
                 })
                 .collect(),
-            vectors: self.vectors.meta(),
+            vectors: self.vectors.meta(self.width()).0,
             q8: self.q8.sidecar(),
             exact_rerank_rate: load_rate(&self.exact_rerank_rate),
             free: self.free.clone(),
@@ -1198,7 +1288,9 @@ impl Space {
             }
             n += 1;
             blobs += len;
-            text += self.chunk_blob(s as u32)?.text.len() as u64;
+            if let ChunkText::Here(t) = self.chunk_blob(s as u32)?.text {
+                text += t.len() as u64;
+            }
         }
         out.push(("chunks: text".into(), text, n));
         out.push(("chunks: term lists (for removing a chunk)".into(), blobs.saturating_sub(text), n));
@@ -1210,7 +1302,8 @@ impl Space {
             };
         }
         out.push(("chunk rows and filter columns".into(), columns as u64 * page, self.slots.rows() as u64));
-        out.push(("vectors (f32)".into(), self.vectors.pages() as u64 * page, self.vectors.rows() as u64));
+        let what = if self.vectors.are_of_rows() { "vectors: their numbers in the table" } else { "vectors (f32)" };
+        out.push((what.into(), self.vectors.pages() as u64 * page, self.vectors.slots() as u64));
         out.push(("vectors (int8 copy)".into(), self.q8.page_bytes() as u64, 0));
         let (mut names, mut slot_lists) = (0u64, 0u64);
         for d in 0..self.docs.rows.rows() {
@@ -1394,14 +1487,18 @@ impl Space {
         }
         let r = self.slot_meta(s)?.blob;
         if r.is_none() {
-            return Ok(ChunkBlob { terms: Vec::new(), text: String::new() });
+            return Ok(ChunkBlob { terms: Vec::new(), text: ChunkText::Here(String::new()) });
         }
         ChunkBlob::decode(&self.store.read_blob(r)?, self.layout).ok_or_else(corrupt)
     }
 
-    /// The text of a live chunk.
+    /// The text of a live chunk of the documents' space, which holds its texts itself. (For an
+    /// index over a table see `State::texts`.)
     pub fn text(&self, s: u32) -> Result<String> {
-        Ok(self.chunk_blob(s)?.text)
+        match self.chunk_blob(s)?.text {
+            ChunkText::Here(text) => Ok(text),
+            ChunkText::At(..) => Err(Error::Corrupt(format!("chunk blob of slot {s}"), "it refers to a row, and its space has none".into())),
+        }
     }
 
     /// The term's id, creating the term.
@@ -1529,13 +1626,14 @@ impl Space {
 
     // ---- applying committed operations ----
 
-    pub fn apply(&mut self, op: &Op) -> Result<()> {
+    /// `number`: that of the vector of the row, where the space refers to its table's.
+    fn apply_numbered(&mut self, op: &Op, number: u32) -> Result<()> {
         // a very large commit settles as it goes, a million postings at a time
         if self.pending.len() >= SETTLE_AT {
             self.settle()?;
         }
         match op {
-            Op::Put(d) => self.put(d)?,
+            Op::Put(d) => self.put(d, number)?,
             Op::Delete(doc_id) => {
                 self.drop_doc(doc_id)?;
                 self.set_acl(doc_id, BTreeSet::new())?;
@@ -1582,7 +1680,7 @@ impl Space {
         Ok(())
     }
 
-    fn put(&mut self, d: &PreparedDoc) -> Result<()> {
+    fn put(&mut self, d: &PreparedDoc, number: u32) -> Result<()> {
         {
             let _p = span(P::DropDoc);
             self.drop_doc(&d.doc_id)?;
@@ -1595,7 +1693,7 @@ impl Space {
         };
         let mut slots = Vec::with_capacity(d.chunks.len());
         for c in &d.chunks {
-            slots.push(self.add_slot(d, idx, c)?);
+            slots.push(self.add_slot(d, idx, c, number)?);
         }
         if !slots.is_empty() {
             self.live_docs += 1;
@@ -1617,7 +1715,7 @@ impl Space {
         Ok(())
     }
 
-    fn add_slot(&mut self, d: &PreparedDoc, doc_idx: u32, c: &PreparedChunk) -> Result<u32> {
+    fn add_slot(&mut self, d: &PreparedDoc, doc_idx: u32, c: &PreparedChunk, number: u32) -> Result<u32> {
         let columns = span(P::SlotColumns);
         let len = c.len.min(MAX_LEN);
         // a chunk without a vector (it comes later, or the space has none) holds zeros
@@ -1630,7 +1728,7 @@ impl Space {
         };
         let s = match self.free.pop() {
             Some(s) => {
-                self.vectors.set(s as usize, vector)?;
+                self.vectors.put(s as usize, vector, number)?;
                 s
             }
             None => {
@@ -1644,7 +1742,7 @@ impl Space {
                         Column::Text(a, _) => a.push(&[0])?,
                     }
                 }
-                self.vectors.push(vector)?;
+                self.vectors.put(s as usize, vector, number)?;
                 self.q8.push_slot()?;
                 s
             }
@@ -1703,7 +1801,7 @@ impl Space {
         {
             // as the checkpoint will write it, which is a fifth of the list of its terms
             let _p = span(P::FreshChunk);
-            let blob = ChunkBlob::encode_parts(&terms, &c.text, self.layout, &mut self.blob_ids)?;
+            let blob = ChunkBlob::encode_parts(&terms, &c.text, c.at, self.layout, &mut self.blob_ids)?;
             self.fresh.insert(s, blob.into_boxed_slice());
         }
         self.chunk_terms = terms;
@@ -1810,7 +1908,7 @@ impl Space {
     pub fn maintain_ann(&mut self, budget: usize) -> Result<usize> {
         let (docs, slots) = (&self.docs, &self.slots);
         let id = move |s: u32| chunk_id_of(docs, slots, s);
-        self.ann.maintain(&self.vectors, &id, budget)
+        self.ann.maintain(&self.vectors.reader(), &id, budget)
     }
 
     pub fn check_ann(&self) -> std::result::Result<(), String> {
@@ -1839,7 +1937,8 @@ impl Space {
 
     pub fn dense_approx(&self, q: &[f32], k: usize, patience: usize, beta: f64, sp: &ScanPlan, eligible: &Bitmap) -> Result<AnnResult> {
         let id = |s: u32| self.chunk_id(s);
-        let data = Data { vectors: &self.vectors, q8: &self.q8, id: &id };
+        let vectors = self.vectors.reader();
+        let data = Data { vectors: &vectors, q8: &self.q8, id: &id };
         self.ann.search(q, k, patience, beta, sp, &data, eligible)
     }
 
@@ -1856,7 +1955,8 @@ impl Space {
         }
         let kth = exact[expected - 1].1;
         let id = |s: u32| self.chunk_id(s);
-        let data = Data { vectors: &self.vectors, q8: &self.q8, id: &id };
+        let vectors = self.vectors.reader();
+        let data = Data { vectors: &vectors, q8: &self.q8, id: &id };
         let steps = self.ann.trajectory(q, k, kth, &data, eligible)?;
         Ok(Some(calibration::curve(&steps, k, expected, crate::ann::MIN_PROBE, patience, beta)))
     }
@@ -2008,7 +2108,8 @@ impl Space {
 
     /// Cosine between `q` and the vector of `s` (0 if either is zero).
     pub fn cosine(&self, q: &[f32], s: u32) -> Result<f64> {
-        let v = self.vectors.row(s as usize)?;
+        let vectors = self.vectors.reader();
+        let v = vectors.row(s as usize)?;
         let (mut dot, mut qq, mut vv) = (0.0f64, 0.0f64, 0.0f64);
         for (a, b) in q.iter().zip(v.iter()) {
             dot += *a as f64 * *b as f64;
@@ -2025,8 +2126,9 @@ impl Space {
 
     fn distances(&self, q: &[f32], eligible: &[u32]) -> Result<Vec<(u32, f64)>> {
         let mut out = Vec::with_capacity(eligible.len());
+        let vectors = self.vectors.reader();
         for &s in eligible {
-            let v = self.vectors.row(s as usize)?;
+            let v = vectors.row(s as usize)?;
             out.push((s, l2(q, &v) as f64));
         }
         Ok(out)
@@ -2270,8 +2372,8 @@ impl Space {
     }
 
     /// Up to `n` chunks waiting for their embedding (the failed ones do not wait), in slot
-    /// order: (document, version, ordinal, text).
-    pub fn waiting(&self, n: usize) -> Result<Vec<(String, i64, u32, String)>> {
+    /// order: (document, version, ordinal, slot).
+    fn waiting(&self, n: usize) -> Result<Vec<(String, i64, u32, u32)>> {
         let mut out = Vec::new();
         for s in &self.novec {
             if out.len() >= n {
@@ -2281,18 +2383,7 @@ impl Space {
                 continue;
             }
             let m = self.slot_meta(s)?;
-            out.push((self.docs.name(m.doc)?, m.version, m.ordinal, self.text(s)?));
-        }
-        Ok(out)
-    }
-
-    /// The text of each live chunk of a document with its vector (None while it has none):
-    /// what a rewrite of the document can keep.
-    pub fn doc_chunks(&self, doc_id: &str) -> Result<Vec<(String, Option<Vec<f32>>)>> {
-        let mut out = Vec::new();
-        for s in self.doc_slots(doc_id)? {
-            let v = if self.novec.contains(s) { None } else { Some(self.vectors.row(s as usize)?.to_vec()) };
-            out.push((self.text(s)?, v));
+            out.push((self.docs.name(m.doc)?, m.version, m.ordinal, s));
         }
         Ok(out)
     }
@@ -2322,7 +2413,10 @@ impl Space {
             if v.len() != self.schema.dim || self.schema.dim == 0 {
                 return Err(Error::Corrupt("log".into(), format!("a vector of {} dimensions for a space of {}", v.len(), self.schema.dim)));
             }
-            self.vectors.set(s as usize, v)?;
+            if self.vectors.are_of_rows() {
+                return Err(Error::Corrupt("log".into(), "a vector by itself for a space that has those of its table".into()));
+            }
+            self.vectors.put(s as usize, v, NONE)?;
             self.q8.set(s as usize, v)?;
             self.ann.insert(s, NONE, v);
             self.novec.remove(s);
@@ -2361,6 +2455,59 @@ impl Space {
         out.sort();
         Ok(out)
     }
+}
+
+/// The texts of the chunks of a space: those of a retrieval index lie in the rows of its
+/// table. The chunks of one document are best asked for one after the other: its row is read
+/// once.
+pub struct Texts<'a> {
+    tables: &'a Tables,
+    sp: &'a Space,
+    def: Option<&'a RetrievalDef>,
+    row: Option<(u32, String)>,
+}
+
+impl Texts<'_> {
+    pub fn of(&mut self, slot: u32) -> Result<String> {
+        let (from, len) = match self.sp.chunk_blob(slot)?.text {
+            ChunkText::Here(text) => return Ok(text),
+            ChunkText::At(from, len) => (from as usize, len as usize),
+        };
+        let doc = self.sp.slot_meta(slot)?.doc;
+        if self.row.as_ref().is_none_or(|(d, _)| *d != doc) {
+            let def = self.def.ok_or_else(|| Error::Corrupt(format!("retrieval space {}", self.sp.id), "it has no definition".into()))?;
+            self.row = Some((doc, row_parts(self.tables, def, &self.sp.docs.name(doc)?, false, &HashMap::new())?.0));
+        }
+        let text = self.row.as_ref().map_or("", |r| &r.1);
+        text.get(from..from + len).map(str::to_string).ok_or_else(|| Error::Corrupt(format!("retrieval space {}", self.sp.id), format!("the chunk in slot {slot} lies outside its row's text")))
+    }
+}
+
+/// What an index reads of a committed row: the joined text of its text columns and, if it is
+/// asked for, the vector of its vector column.
+fn row_parts(tables: &Tables, def: &RetrievalDef, doc: &str, with_vector: bool, written: &HashMap<(u32, &[u8]), &[u8]>) -> Result<(String, Option<Vec<f32>>)> {
+    let gone = || Error::Corrupt(format!("retrieval index {}", def.name), format!("the row of its document {doc} is not there"));
+    let table = tables.catalog.by_id(def.table).ok_or_else(gone)?;
+    let key = crate::retrieval::key_of_name(table, doc).ok_or_else(gone)?;
+    let vector = match def.vectors {
+        VectorSource::Column(c) if with_vector => Some(c),
+        _ => None,
+    };
+    let mut used = vec![false; table.columns.len()];
+    for &c in def.text.iter().chain(&vector) {
+        *used.get_mut(c as usize).ok_or_else(gone)? = true;
+    }
+    let mut row = Vec::new();
+    match written.get(&(table.id, &key[..])) {
+        Some(r) => table.decode_used(&RowRef::of(r), &used, &mut row)?,
+        None => View { base: tables, overlay: None }.with(table.id, &key, |r| table.decode_used(&r, &used, &mut row))?.ok_or_else(gone)?,
+    }
+    let text = crate::retrieval::row_text(def, table, &row)?;
+    let vector = match vector.map(|c| row.swap_remove(c as usize)) {
+        Some(Value::Vector(v)) => Some(v),
+        _ => None,
+    };
+    Ok((text, vector))
 }
 
 /// Everything committed: the retrieval spaces (0 is the one the document API writes; each
@@ -2408,13 +2555,13 @@ impl State {
         let corrupt = |e: postcard::Error| Error::Corrupt("snapshot".into(), e.to_string());
         let Some(body) = bytes.strip_prefix(&SNAPSHOT_MAGIC[..]) else {
             let snap: Snapshot = postcard::from_bytes(bytes).map_err(corrupt)?;
-            return Ok(Decoded { whole_rows: true, spaces: vec![(0, snap, SpaceExtra::default(), SpaceExtra14::default())], tables: TablesMeta::default(), retrievals: Vec::new(), generations: Vec::new() });
+            return Ok(Decoded { whole_rows: true, schema: SchemaMeta::default(), vectors: VectorsMeta::default(), spaces: vec![(0, snap, SpaceExtra::default(), SpaceExtra14::default())], tables: TablesMeta::default(), retrievals: Vec::new(), generations: Vec::new() });
         };
         match body.first() {
             Some(&SNAPSHOT_E7) => {
                 let (snap, rest): (Snapshot, &[u8]) = postcard::take_from_bytes(&body[1..]).map_err(corrupt)?;
                 let tables = postcard::from_bytes(rest).map_err(corrupt)?;
-                Ok(Decoded { whole_rows: true, spaces: vec![(0, snap, SpaceExtra::default(), SpaceExtra14::default())], tables, retrievals: Vec::new(), generations: Vec::new() })
+                Ok(Decoded { whole_rows: true, schema: SchemaMeta::default(), vectors: VectorsMeta::default(), spaces: vec![(0, snap, SpaceExtra::default(), SpaceExtra14::default())], tables, retrievals: Vec::new(), generations: Vec::new() })
             }
             Some(&v) if (SNAPSHOT_E8..=SNAPSHOT_VERSION).contains(&v) => {
                 let (head, mut rest): (Head14, &[u8]) = if v >= SNAPSHOT_E14 {
@@ -2426,7 +2573,7 @@ impl State {
                     let (h, rest): (Head, &[u8]) = postcard::take_from_bytes(&body[1..]).map_err(corrupt)?;
                     (Head14 { spaces: h.spaces, retrievals: h.retrievals, generations: Vec::new(), needs: Vec::new(), whole_rows: true }, rest)
                 };
-                if let Some(name) = head.needs.first() {
+                if let Some(name) = head.needs.iter().find(|n| ![NEEDS_SCHEMA, NEEDS_VECTORS].contains(&n.as_str())) {
                     return Err(Error::Invalid(format!("this file uses \"{name}\", which this Qsql does not know. Open it with the version that wrote it, or a newer one")));
                 }
                 let mut spaces = Vec::with_capacity(head.spaces.len());
@@ -2437,8 +2584,14 @@ impl State {
                     rest = r;
                     spaces.push((id, snap, extra, extra14));
                 }
-                let tables = postcard::from_bytes(rest).map_err(corrupt)?;
-                Ok(Decoded { whole_rows: head.whole_rows, spaces, tables, retrievals: head.retrievals, generations: head.generations })
+                let (tables, mut rest) = postcard::take_from_bytes(rest).map_err(corrupt)?;
+                let needs = |name: &str| head.needs.iter().any(|n| n == name);
+                let mut schema = SchemaMeta::default();
+                if needs(NEEDS_SCHEMA) {
+                    (schema, rest) = postcard::take_from_bytes(rest).map_err(corrupt)?;
+                }
+                let vectors = if needs(NEEDS_VECTORS) { postcard::from_bytes(rest).map_err(corrupt)? } else { VectorsMeta::default() };
+                Ok(Decoded { whole_rows: head.whole_rows, schema, vectors, spaces, tables, retrievals: head.retrievals, generations: head.generations })
             }
             Some(v) => Err(Error::Invalid(format!("this file's snapshot format is version {v}; this Qsql reads up to version {SNAPSHOT_VERSION}. Open it with the version that wrote it, or a newer one"))),
             None => Err(Error::Corrupt("snapshot".into(), "truncated".into())),
@@ -2446,10 +2599,24 @@ impl State {
     }
 
     /// The state a checkpoint recorded.
-    pub fn restore(d: Decoded, store: Arc<Store>, keep: bool, layout: Layout) -> Result<Self> {
+    pub fn restore(mut d: Decoded, store: Arc<Store>, keep: bool, layout: Layout) -> Result<Self> {
+        let mut numbers: BTreeMap<u32, PagedMeta> = std::mem::take(&mut d.vectors.spaces).into_iter().collect();
+        let mut tables = Tables::restore(store.clone(), d.tables, d.vectors, keep)?;
+        tables.whole_rows = layout == Layout::BEFORE_E14;
+        tables.catalog.set_schema_meta(d.schema)?;
         let mut spaces = BTreeMap::new();
         for (id, snap, extra, extra14) in d.spaces {
-            let mut sp = Space::restore(snap, extra, extra14, store.clone(), keep)?;
+            let of_rows = match numbers.remove(&id) {
+                None => None,
+                Some(n) => {
+                    let rows = match d.retrievals.iter().find(|r| r.id == id).map(|r| (r.table, &r.vectors)) {
+                        Some((table, VectorSource::Column(c))) => tables.share(table, *c),
+                        _ => None,
+                    };
+                    Some((n, rows.ok_or_else(|| Error::Corrupt("snapshot".into(), format!("space {id} refers to vectors no table has")))?))
+                }
+            };
+            let mut sp = Space::restore(snap, extra, extra14, of_rows, store.clone(), keep)?;
             sp.id = id;
             spaces.insert(id, sp);
         }
@@ -2459,8 +2626,6 @@ impl State {
             sp.members = members.clone();
             sp.csn = csn;
         }
-        let mut tables = Tables::restore(store.clone(), d.tables, keep);
-        tables.whole_rows = layout == Layout::BEFORE_E14;
         for def in d.retrievals {
             if !spaces.contains_key(&def.id) || tables.catalog.by_id(def.table).is_none() {
                 return Err(Error::Corrupt("snapshot".into(), format!("retrieval index {} without its space or table", def.name)));
@@ -2476,11 +2641,65 @@ impl State {
         Ok(State { csn, spaces, dropped: Vec::new(), tables, members, ann_seed, store, keep, warm_cap: WARM_DEFAULT, layout, whole_rows: d.whole_rows || layout == Layout::BEFORE_E14, bring_up: false })
     }
 
-    /// Whether the file holds something laid out as before E14: a space (the documents', a
-    /// retrieval index, a generation of one) that was made by such a version, or possibly
-    /// long rows of a table.
+    /// Whether the file holds something laid out as before 0.14.0: a space (the documents', a
+    /// retrieval index, a generation of one) that was made by such a version, vectors in the
+    /// rows of a table, or possibly long rows.
     pub fn older_layouts(&self) -> bool {
-        self.whole_rows || self.spaces.values().any(|sp| sp.layout() != Layout::E14)
+        self.whole_rows || self.tables.vectors_in_rows() || self.spaces.values().any(|sp| sp.layout() != Layout::E14) || !self.to_refer().is_empty()
+    }
+
+    /// The indexes over a column of vectors that keep a copy of them, and need not: (space,
+    /// table, column).
+    fn to_refer(&self) -> Vec<(u32, u32, u32)> {
+        let defs = self.tables.catalog.retrievals.values();
+        let of_column = defs.filter_map(|d| if let VectorSource::Column(c) = d.vectors { Some((d.id, d.table, c)) } else { None });
+        of_column.filter(|&(id, table, c)| self.tables.is_apart(table, c) && self.spaces.get(&id).is_some_and(|sp| !sp.vectors.are_of_rows())).collect()
+    }
+
+    /// The number of the vector of a row in its table, for an index that refers to it.
+    fn number(tables: &Tables, def: &RetrievalDef, doc: &str) -> Result<Option<u32>> {
+        let (Some(table), VectorSource::Column(c)) = (tables.catalog.by_id(def.table), &def.vectors) else { return Ok(None) };
+        match crate::retrieval::key_of_name(table, doc) {
+            Some(key) => tables.vector_number(def.table, &key, *c),
+            None => Ok(None),
+        }
+    }
+
+    /// Move the vectors of the tables together where that makes the file smaller (see
+    /// `Arrays::pack`), in the indexes as well. Returns whether any was moved.
+    pub fn pack_vectors(&mut self) -> Result<bool> {
+        let moved = self.tables.pack_vectors()?;
+        for (table, to) in &moved {
+            for def in self.tables.catalog.retrievals_of(*table) {
+                if let Some(sp) = self.spaces.get_mut(&def.id) {
+                    let dim = sp.schema.dim as u32;
+                    sp.vectors.renumber(&|n| to.get(&(dim, n)).copied())?;
+                }
+            }
+        }
+        Ok(!moved.is_empty())
+    }
+
+    /// Hold what the indexes say about their tables' rows against the rows.
+    pub fn check_rows(&self) -> Result<()> {
+        self.tables.check()?;
+        for (id, sp) in &self.spaces {
+            let mut texts = self.texts(*id)?;
+            for s in sp.alive.ones() {
+                texts.of(s)?;
+            }
+        }
+        for (id, sp) in self.spaces.iter().filter(|(_, sp)| sp.vectors.are_of_rows()) {
+            let def = self.tables.catalog.retrieval_by_id(*id).ok_or_else(|| Error::Corrupt(format!("retrieval space {id}"), "it has no definition".into()))?;
+            for s in sp.alive.ones() {
+                let name = sp.docs.name(sp.slot_meta(s)?.doc)?;
+                let (has, row) = (sp.vectors.number(s as usize)?, State::number(&self.tables, def, &name)?);
+                if row.unwrap_or(NONE) != has || sp.novec.contains(s) != row.is_none() {
+                    return Err(Error::Corrupt(format!("retrieval index {}", def.name), format!("row {name} has the vector {row:?} and its chunk {has}")));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Have the next checkpoint write what is laid out as before E14 the way it is written
@@ -2500,25 +2719,64 @@ impl State {
             sp.release(cp)?;
         }
         if std::mem::take(&mut self.bring_up) {
+            // the indexes first: they read the rows as these are in the file
+            for (id, sp) in &mut self.spaces {
+                let Some(def) = self.tables.catalog.retrieval_by_id(*id) else {
+                    sp.to_layout(cp, Layout::E14, &mut |_, _, _| Ok(None))?;
+                    continue;
+                };
+                let tables = &self.tables;
+                let mut last: Option<(String, String, Vec<std::ops::Range<usize>>)> = None;
+                sp.to_layout(cp, Layout::E14, &mut |doc, ordinal, text| {
+                    if last.as_ref().is_none_or(|l| l.0 != doc) {
+                        let whole = row_parts(tables, def, doc, false, &HashMap::new())?.0;
+                        let places = match def.chunking {
+                            crate::table::Chunking::Whole => std::iter::once(0..whole.len()).collect(),
+                            crate::table::Chunking::Chars { size, overlap } => crate::retrieval::split(&whole, size as usize, overlap as usize),
+                        };
+                        last = Some((doc.to_string(), whole, places));
+                    }
+                    let Some((_, whole, places)) = &last else { return Ok(None) };
+                    // (a version that cut the text elsewhere: wherever the chunk lies in it)
+                    let of_now = places.get(ordinal as usize).map(|r| r.start).filter(|&at| whole[at..].starts_with(text));
+                    Ok(of_now.or_else(|| whole.find(text)).map(|at| (at as u32, text.len() as u32)))
+                })?;
+            }
+            self.tables.set_vectors_apart(cp)?;
             self.tables.rest_only(cp)?;
             self.whole_rows = false;
-            for sp in self.spaces.values_mut() {
-                sp.to_layout(cp, Layout::E14)?;
+            cp.close_slabs()?;
+            for (id, table, column) in self.to_refer() {
+                let (Some(rows), Some(def), Some(sp)) = (self.tables.share(table, column), self.tables.catalog.retrieval_by_id(id), self.spaces.get_mut(&id)) else { continue };
+                sp.refer_to_rows(cp, rows, &|doc| State::number(&self.tables, def, doc))?;
             }
+        }
+        let schema = self.tables.catalog.schema_meta();
+        let apart = self.tables.keeps_vectors_apart();
+        let mut needs = Vec::new();
+        if !schema.is_empty() {
+            needs.push(NEEDS_SCHEMA.to_string());
+        }
+        if apart {
+            needs.push(NEEDS_VECTORS.to_string());
         }
         let head = Head14 {
             spaces: self.spaces.keys().copied().collect(),
             retrievals: self.tables.catalog.retrievals.values().map(|d| (**d).clone()).collect(),
             generations: self.tables.catalog.generations.iter().map(|(n, g)| (n.clone(), g.clone())).collect(),
-            needs: Vec::new(),
+            needs,
             whole_rows: self.whole_rows,
         };
+        let mut numbers = Vec::new();
         let mut out = SNAPSHOT_MAGIC.to_vec();
         out.push(SNAPSHOT_VERSION);
         out.extend(serialized(&head)?);
         for (id, sp) in &mut self.spaces {
             sp.csn = self.csn;
             let (mut snap, extra, extra14) = sp.checkpoint(cp)?;
+            if let Some(n) = sp.vectors.meta(0).1 {
+                numbers.push((*id, n));
+            }
             if *id != 0 {
                 // the memberships are the database's: written once, with the document space
                 snap.members.clear();
@@ -2529,6 +2787,12 @@ impl State {
         }
         let _p = span(P::CpTables);
         out.extend(serialized(&self.tables.checkpoint(cp)?)?);
+        if !schema.is_empty() {
+            out.extend(serialized(&schema)?);
+        }
+        if apart {
+            out.extend(serialized(&self.tables.vectors_meta(numbers)?)?);
+        }
         Ok(out)
     }
 
@@ -2542,6 +2806,23 @@ impl State {
         }
     }
 
+    /// What this process has of its own that no checkpoint holds, from the state this one
+    /// replaces (it was built from a newer checkpoint, which another process wrote): the
+    /// temporary tables, the measurements of queries not saved yet, the share of the budget
+    /// for decoded runs.
+    pub fn carry_from(&mut self, old: &mut State) {
+        self.tables.put_temps(old.tables.take_temps());
+        for (id, sp) in self.spaces.iter_mut() {
+            if let Some(o) = old.spaces.get(id) {
+                if o.calib.lock().map(|c| c.unsaved > 0).unwrap_or(false) {
+                    sp.calib = o.calib.clone();
+                }
+            }
+        }
+        let cap = old.warm_cap;
+        self.set_warm_cap(cap);
+    }
+
     /// The space the document API writes.
     pub fn base(&self) -> &Space {
         &self.spaces[&0]
@@ -2549,6 +2830,39 @@ impl State {
 
     pub fn space(&self, id: u32) -> Result<&Space> {
         self.spaces.get(&id).ok_or_else(|| Error::Invalid(format!("no retrieval space {id}")))
+    }
+
+    /// The texts of the chunks of a space.
+    pub fn texts(&self, space: u32) -> Result<Texts<'_>> {
+        Ok(Texts { tables: &self.tables, sp: self.space(space)?, def: self.tables.catalog.retrieval_by_id(space).map(|d| &**d), row: None })
+    }
+
+    /// What a replayed document has from its row (see `OfRow`): the text the index makes of
+    /// it, and the vector of its vector column.
+    ///
+    /// `written`: rows, by table and key, that a commit not applied yet writes.
+    pub fn row_parts(&self, space: u32, doc: &str, written: &HashMap<(u32, &[u8]), &[u8]>) -> Result<(String, Option<Vec<f32>>)> {
+        let def = self.tables.catalog.retrieval_by_id(space).ok_or_else(|| Error::Corrupt("log".into(), format!("a row for the unknown retrieval index {space}")))?;
+        row_parts(&self.tables, def, doc, true, written)
+    }
+
+    /// Up to `n` chunks of a space that wait for their embedding: (document, version,
+    /// ordinal, text).
+    pub fn waiting(&self, space: u32, n: usize) -> Result<Vec<(String, i64, u32, String)>> {
+        let mut texts = self.texts(space)?;
+        texts.sp.waiting(n)?.into_iter().map(|(doc, version, ordinal, s)| Ok((doc, version, ordinal, texts.of(s)?))).collect()
+    }
+
+    /// The text of each live chunk of a document with its vector (None while it has none):
+    /// what a rewrite of the document can keep.
+    pub fn doc_chunks(&self, space: u32, doc_id: &str) -> Result<Vec<(String, Option<Vec<f32>>)>> {
+        let mut texts = self.texts(space)?;
+        let sp = texts.sp;
+        let chunk = |s: u32| {
+            let v = if sp.novec.contains(s) { None } else { Some(sp.vectors.reader().row(s as usize)?.to_vec()) };
+            Ok((texts.of(s)?, v))
+        };
+        sp.doc_slots(doc_id)?.into_iter().map(chunk).collect()
     }
 
     pub fn spaces(&self) -> impl Iterator<Item = (u32, &Space)> {
@@ -2598,19 +2912,36 @@ impl State {
             }
             return Ok(());
         }
-        match self.spaces.get_mut(&o.space) {
-            Some(sp) => sp.apply(&o.op),
-            None => Ok(()),
+        let Some(sp) = self.spaces.get_mut(&o.space) else { return Ok(()) };
+        let mut number = NONE;
+        if let (Op::Put(d), true) = (&o.op, sp.vectors.are_of_rows()) {
+            if let Some(def) = self.tables.catalog.retrieval_by_id(o.space) {
+                number = State::number(&self.tables, def, &d.doc_id)?.unwrap_or(NONE);
+            }
         }
+        sp.apply_numbered(&o.op, number)
     }
 
     /// Apply one committed change to the tables; a retrieval index comes and goes with its
     /// space.
+    /// `apply_table` of an operation the caller has no more use for (`Tables::apply_owned`).
+    pub fn apply_table_owned(&mut self, op: TableOp) -> Result<()> {
+        match op {
+            TableOp::Put { .. } => self.tables.apply_owned(op),
+            op => self.apply_table(&op),
+        }
+    }
+
     pub fn apply_table(&mut self, op: &TableOp) -> Result<()> {
         match op {
             TableOp::CreateRetrieval(def) | TableOp::CreateGeneration { def, .. } => {
                 let table = self.tables.catalog.by_id(def.table).cloned().ok_or_else(|| Error::Corrupt("tables".into(), format!("retrieval index {} on a missing table", def.name)))?;
                 let mut sp = Space::new(def.schema(&table)?, self.ann_seed, self.store.clone(), self.keep, self.layout)?;
+                if let VectorSource::Column(c) = def.vectors {
+                    if let Some(rows) = self.tables.share(def.table, c) {
+                        sp.vectors = Vectors::of_rows(self.store.clone(), rows, self.keep);
+                    }
+                }
                 sp.members = self.members.clone();
                 sp.csn = self.csn;
                 sp.id = def.id;
@@ -2673,6 +3004,12 @@ mod tests {
     use super::*;
     use crate::store::io::SimIo;
 
+    impl Space {
+        fn apply(&mut self, op: &Op) -> Result<()> {
+            self.apply_numbered(op, NONE)
+        }
+    }
+
     fn store() -> Arc<Store> {
         Arc::new(Store::create(Arc::new(SimIo::new()), 256).unwrap())
     }
@@ -2728,10 +3065,10 @@ mod tests {
                 }
                 terms.sort();
                 let len = terms.iter().map(|t| t.1).sum::<u32>() + (rand(x) % 20) as u32;
-                PreparedChunk { ordinal: o as u32, text: String::new(), vector: vec![o as f32, i as f32], terms: TermCounts::from_pairs(&terms, len), len, part: NONE }
+                PreparedChunk { ordinal: o as u32, at: None, text: String::new(), vector: vec![o as f32, i as f32], terms: TermCounts::from_pairs(&terms, len), len, part: NONE }
             })
             .collect();
-        PreparedDoc { doc_id: format!("d{i:04}"), version, tenant: format!("t{}", i % 3), acl: vec![], attrs: vec![], chunks }
+        PreparedDoc { doc_id: format!("d{i:04}"), version, tenant: format!("t{}", i % 3), acl: vec![], attrs: vec![], chunks, of_row: OfRow::Nothing }
     }
 
     fn checkpoint(st: &mut Space) -> (Snapshot, SpaceExtra, SpaceExtra14) {
@@ -2773,24 +3110,24 @@ mod tests {
         }
     }
 
-    /// A chunk's blob is made when the chunk is, from its parts, and is what `encode` makes
-    /// of the whole: the bytes of the file do not depend on when they were made.
+    /// A chunk's blob holds its terms, and its text or the place of it; it is made at its size.
     #[test]
-    fn a_chunk_blob_made_from_its_parts_is_the_same_bytes() {
+    fn a_chunk_blob_holds_the_terms_and_the_text_or_its_place() {
         let mut x = 9u64;
         let mut ids = vec![7, 7, 7];
         for n in [0usize, 1, 2, 40, 700] {
             let terms: Vec<(u32, u32)> = (0..n).map(|_| ((rand(&mut x) % 3_000_000) as u32, 1 + (rand(&mut x) % 9) as u32)).collect();
             let text: String = (0..n * 2).map(|i| ["停課", "颱風", "a ", "路線"][i % 4]).collect();
-            for layout in [Layout::BEFORE_E14, Layout::E14] {
-                let whole = ChunkBlob { terms: terms.clone(), text: text.clone() }.encode(layout).unwrap();
-                let parts = ChunkBlob::encode_parts(&terms, &text, layout, &mut ids).unwrap();
-                assert_eq!(parts, whole, "{n} terms, {layout:?}");
-                if layout == Layout::E14 {
+            let with_text = Layout { chunk_blobs: 1, sized_term_rows: true };
+            for (layout, at) in [(Layout::BEFORE_E14, None), (Layout::BEFORE_E14, Some((7, 9))), (with_text, Some((1, 2))), (Layout::E14, None), (Layout::E14, Some((0, 0))), (Layout::E14, Some((90_000, u32::MAX)))] {
+                let parts = ChunkBlob::encode_parts(&terms, &text, at, layout, &mut ids).unwrap();
+                if layout == Layout::BEFORE_E14 {
+                    assert_eq!(parts, postcard::to_allocvec(&(&terms, &text)).unwrap());
+                } else {
                     assert_eq!(parts.capacity(), parts.len(), "no room it does not use");
                 }
                 let back = ChunkBlob::decode(&parts, layout).unwrap();
-                assert_eq!(back.text, text);
+                assert_eq!(back.text, at.filter(|_| layout == Layout::E14).map_or(ChunkText::Here(text.clone()), |(from, len)| ChunkText::At(from, len)));
                 let mut want: Vec<u32> = terms.iter().map(|t| t.0).collect();
                 let mut got: Vec<u32> = back.terms.iter().map(|t| t.0).collect();
                 want.sort_unstable();
@@ -2815,16 +3152,16 @@ mod tests {
         let small = |i: usize, version: i64| {
             let terms = vec![(["alpha", "beta", "gamma"][i % 3].to_string(), 1 + (i % 4) as u32), (format!("w{}", i % 1000), 1)];
             let len = 3 + (i % 17) as u32;
-            PreparedDoc { doc_id: format!("d{i:06}"), version, tenant: String::new(), acl: vec![], attrs: vec![], chunks: vec![PreparedChunk { ordinal: 0, text: format!("text {i}"), vector: vec![], terms: TermCounts::from_pairs(&terms, len), len, part: NONE }] }
+            PreparedDoc { doc_id: format!("d{i:06}"), version, tenant: String::new(), acl: vec![], attrs: vec![], chunks: vec![PreparedChunk { ordinal: 0, at: None, text: format!("text {i}"), vector: vec![], terms: TermCounts::from_pairs(&terms, len), len, part: NONE }], of_row: OfRow::Nothing }
         };
         let long = |version: i64| {
             let chunks = (0..CHUNKS)
                 .map(|o| {
                     let terms = vec![("long".to_string(), 1 + (o % 3) as u32), (format!("w{}", o % 1000), 2)];
-                    PreparedChunk { ordinal: o as u32, text: String::new(), vector: vec![], terms: TermCounts::from_pairs(&terms, 5), len: 5, part: NONE }
+                    PreparedChunk { ordinal: o as u32, at: None, text: String::new(), vector: vec![], terms: TermCounts::from_pairs(&terms, 5), len: 5, part: NONE }
                 })
                 .collect();
-            PreparedDoc { doc_id: "long".into(), version, tenant: String::new(), acl: vec![], attrs: vec![], chunks }
+            PreparedDoc { doc_id: "long".into(), version, tenant: String::new(), acl: vec![], attrs: vec![], chunks, of_row: OfRow::Nothing }
         };
         for layout in [Layout::E14, Layout::BEFORE_E14] {
             // one space takes everything as one commit, the other applies each operation
@@ -2880,8 +3217,8 @@ mod tests {
             for i in 0..n {
                 let c = &centres[i % 8];
                 let v: Vec<f32> = if i % 50 == 0 { c.clone() } else { c.iter().map(|a| a + unif(&mut x) * 0.1).collect() };
-                let chunk = PreparedChunk { ordinal: 0, text: String::new(), vector: v, terms: TermCounts::default(), len: 0, part: NONE };
-                st.apply(&Op::Put(PreparedDoc { doc_id: format!("d{i:05}"), version: 1, tenant: "t".into(), acl: vec![], attrs: vec![], chunks: vec![chunk] })).unwrap();
+                let chunk = PreparedChunk { ordinal: 0, at: None, text: String::new(), vector: v, terms: TermCounts::default(), len: 0, part: NONE };
+                st.apply(&Op::Put(PreparedDoc { doc_id: format!("d{i:05}"), version: 1, tenant: "t".into(), acl: vec![], attrs: vec![], chunks: vec![chunk], of_row: OfRow::Nothing })).unwrap();
                 st.settle().unwrap();
                 if i == 4000 {
                     checkpoint(&mut st);
@@ -2953,7 +3290,7 @@ mod tests {
             }
             // the snapshot round-trips and the same answers come from the restored state
             let (snap, extra, extra14) = checkpoint(&mut st);
-            let st2 = Space::restore(snap, extra, extra14, st.store.clone(), keep).unwrap();
+            let st2 = Space::restore(snap, extra, extra14, None, st.store.clone(), keep).unwrap();
             assert_eq!(st2.chunks(), st.chunks());
             assert_eq!(st2.docs(), st.docs());
             assert_eq!(st2.terms(), 5);
@@ -2980,12 +3317,12 @@ mod tests {
             let all = st.alive.clone();
             let store = st2.store.clone();
             let mut cp = store.checkpoint();
-            st2.to_layout(&mut cp, Layout::E14).unwrap();
+            st2.to_layout(&mut cp, Layout::E14, &mut |_, _, _| Ok(None)).unwrap();
             let (snap, extra, extra14) = st2.checkpoint(&mut cp).unwrap();
             let rel = cp.finish(&serialized(&snap).unwrap(), st2.csn).unwrap();
             store.release(rel);
             assert_eq!(extra14.layout, Layout::E14);
-            for sp in [st2, Space::restore(snap, extra, extra14, store.clone(), keep).unwrap()] {
+            for sp in [st2, Space::restore(snap, extra, extra14, None, store.clone(), keep).unwrap()] {
                 assert_eq!((sp.layout(), sp.chunks(), sp.docs()), (Layout::E14, st.chunks(), st.docs()));
                 for terms in [t(&["alpha", "beta", "rare"]), t(&["gamma"]), t(&["alpha", "delta"])] {
                     assert_eq!(sp.lexical_ranked(&terms, &all).unwrap(), reference(&st, &terms, &all), "{terms:?} after the space was written as now");

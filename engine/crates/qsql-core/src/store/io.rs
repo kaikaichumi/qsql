@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 /// Reads past the end return zeros; writes past the end extend.
 pub trait Io: Send + Sync {
@@ -17,10 +17,21 @@ pub trait Io: Send + Sync {
     fn len(&self) -> io::Result<u64>;
     /// Cut the file to `len` bytes (it is longer). What lay beyond reads as zeros afterwards.
     fn truncate(&self, len: u64) -> io::Result<()>;
+    /// Whether what is written here is gone when the database closes (`MemIo`): closing it
+    /// then has nothing to save.
+    fn in_memory(&self) -> bool {
+        false
+    }
+    /// Whether writes are possible at all (not for a file opened read-only).
+    fn writable(&self) -> bool {
+        true
+    }
 }
 
 pub struct FileIo {
     file: File,
+    /// Opened for reading only (`open_read_only`): every write fails.
+    read_only: bool,
 }
 
 /// A database file is one process's at a time (and one `Database` object's within it): two
@@ -83,14 +94,98 @@ impl FileIo {
                 let _ = d.sync_all();
             }
         }
-        Ok(FileIo { file })
+        Ok(FileIo { file, read_only: false })
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         exclusive(&mut options);
-        Ok(FileIo { file: claim(path, options.open(path))? })
+        Ok(FileIo { file: claim(path, options.open(path))?, read_only: false })
+    }
+
+    /// Open a file that other processes may have open at the same time (see `coord`, which
+    /// keeps them from writing over each other). Versions before 0.15 open a file for one
+    /// process only, and are kept out as they keep each other out: on Windows by the share
+    /// mode they ask for, elsewhere by their lock on the whole file, which a shared lock
+    /// held here stands against.
+    pub fn open_shared(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        Self::shared(path, &mut options)
+    }
+
+    /// `create` for a file that other processes may open at the same time.
+    pub fn create_shared(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        let io = Self::shared(path, &mut options)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(io)
+    }
+
+    fn shared(path: &Path, options: &mut OpenOptions) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
+            options.share_mode(FILE_SHARE_ALL);
+        }
+        let file = options.open(path).map_err(|e| if held_elsewhere(&e) { busy(path) } else { e })?;
+        #[cfg(unix)]
+        match file.try_lock_shared() {
+            // (on macOS a lock on the whole file may stand against the byte locks of `coord`
+            // as well: there it is only looked at, not kept)
+            Ok(()) if cfg!(target_os = "macos") => file.unlock()?,
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(busy(path)),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        Ok(FileIo { file, read_only: false })
+    }
+
+    /// Whether the file lies on a network file system (see `coord::remote`).
+    pub fn remote(&self) -> bool {
+        super::coord::remote(&self.file)
+    }
+
+    /// Open a file to read it only. Openers that only read may share it (another process
+    /// too); a writer may not, and neither may this one while a writer has it, since its
+    /// pages could change under the reader. The file is never written: a write fails.
+    pub fn open_read_only(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // others may read and delete, not write: the same share mode as a writer's
+        exclusive(&mut options);
+        let file = options.open(path).map_err(|e| if held_elsewhere(&e) { busy(path) } else { e })?;
+        #[cfg(unix)]
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(busy(path)),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // processes that share the file for writing hold a lock of their own, not the whole
+        // file's (see `coord`)
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        if !super::coord::hold_reader(&file).unwrap_or(true) {
+            return Err(busy(path));
+        }
+        Ok(FileIo { file, read_only: true })
+    }
+
+    fn check_writable(&self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the database was opened read-only"));
+        }
+        Ok(())
     }
 }
 
@@ -134,6 +229,7 @@ impl Io for FileIo {
     }
 
     fn write_at(&self, mut off: u64, mut data: &[u8]) -> io::Result<()> {
+        self.check_writable()?;
         while !data.is_empty() {
             match write_once(&self.file, data, off) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "wrote nothing")),
@@ -149,6 +245,7 @@ impl Io for FileIo {
     }
 
     fn sync(&self) -> io::Result<()> {
+        self.check_writable()?;
         self.file.sync_all()
     }
 
@@ -157,7 +254,71 @@ impl Io for FileIo {
     }
 
     fn truncate(&self, len: u64) -> io::Result<()> {
+        self.check_writable()?;
         self.file.set_len(len)
+    }
+
+    fn writable(&self) -> bool {
+        !self.read_only
+    }
+}
+
+/// A database file that lives in memory only (`:memory:`), or a copy of one read into memory:
+/// nothing reaches a disk, and it is gone when the database closes.
+#[derive(Default)]
+pub struct MemIo {
+    data: RwLock<Vec<u8>>,
+}
+
+impl MemIo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A file image to open, as `Core::backup` writes one.
+    pub fn from_image(image: Vec<u8>) -> Self {
+        MemIo { data: RwLock::new(image) }
+    }
+}
+
+impl Io for MemIo {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let data = self.data.read().unwrap();
+        let start = (off as usize).min(data.len());
+        let n = (data.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        buf[n..].fill(0);
+        Ok(())
+    }
+
+    fn write_at(&self, off: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut data = self.data.write().unwrap();
+        let end = off as usize + bytes.len();
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data[off as usize..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.data.read().unwrap().len() as u64)
+    }
+
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        let mut data = self.data.write().unwrap();
+        data.truncate(len as usize);
+        // a file cut short gives its memory back as well
+        data.shrink_to(len as usize);
+        Ok(())
+    }
+
+    fn in_memory(&self) -> bool {
+        true
     }
 }
 

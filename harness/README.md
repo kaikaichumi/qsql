@@ -17,7 +17,13 @@
 
 「依介面判定」的項目沒有實際量測，報告中會註明。
 
-**關聯式 SQL 的對照測試（E7）**：`qsql-at sqlfuzz --seeds 200 --statements 500` 把同樣的隨機寫入（INSERT、upsert、UPDATE、DELETE、提交或回滾的交易、建立與刪除索引）與隨機查詢（過濾、join、分組、子查詢、集合運算、排序加分頁）同時送進 Qsql 與 SQLite（`src/qsql_at/sqlfuzz.py`）。每個敘述兩邊的結果必須相同（查詢固定了全序時逐列比對，否則比對多重集合；整數與實數視為不同答案），一邊拒絕另一邊也必須拒絕，每批寫入後整表逐列比對；過程中 Qsql 的檔案會 checkpoint、重開，有時在 8 MB 的記憶體預算下重開。產生器只產生兩個系統定義相同的敘述（同型別比較、不除以零、主鍵明寫、唯一欄位一次改一列）。`tests/test_sqlfuzz.py` 在每次 pytest 跑 8 個種子。
+**關聯式 SQL 的對照測試（E7）**：`qsql-at sqlfuzz --seeds 200 --statements 500` 把同樣的隨機寫入（INSERT、upsert、UPDATE、DELETE、提交或回滾的交易、建立與刪除索引）與隨機查詢（過濾、join、分組、子查詢、集合運算、排序加分頁）同時送進 Qsql 與 SQLite（`src/qsql_at/sqlfuzz.py`）。每個敘述兩邊的結果必須相同（查詢固定了全序時逐列比對，否則比對多重集合；整數與實數視為不同答案），一邊拒絕另一邊也必須拒絕，每批寫入後整表逐列比對；過程中 Qsql 的檔案會 checkpoint、重開，有時在 8 MB 的記憶體預算下重開。產生器只產生兩個系統定義相同的敘述（同型別比較、不除以零、主鍵明寫、唯一欄位一次改一列）。`tests/test_sqlfuzz.py` 在每次 pytest 跑 8 個種子。加上 `--joins 60` 時另外跑 60 個種子的 join 比對：每個種子建五張資料表（客戶、訂單、品項、廠商、標籤，各幾十到 2,500 列，每個索引有六成的機會建立），送出 60 個隨機的 join（二到四張表；內部、`LEFT`、`RIGHT`、`FULL`、逗號與 `CROSS JOIN`；條件寫在 `ON` 或 `WHERE`；接分組、`DISTINCT`、視窗函式，或排序加 `LIMIT`），考驗引擎自己決定的 join 順序、用鍵查找或雜湊，以及照索引順序讀到夠就停。SQLite 算太久或結果達 20 萬列的查詢不比對，另外計數。
+
+**純量函式的對照測試**：`qsql-at funcfuzz --calls 20000 --seed 1` 把隨機的函式呼叫（文字、數字、`printf`、日期與時間、JSON、`CAST` 與運算子，每次一個值）同時送進 Qsql 與 SQLite（`src/qsql_at/funcfuzz.py`）。兩邊都回答時值與型別必須相同；只有 Qsql 拒絕的呼叫依函式計數，不算不一致。已知的差異（刻意不同的，以及找到了還沒修的缺陷）列在同一個檔案的 `KNOWN`，執行時依種類計數並印出來，某一種不再出現就是修好了；有新的不一致時指令以結束碼 1 結束。`tests/test_funcfuzz.py` 在每次 pytest 跑 5 個種子、共 2 萬個呼叫。
+
+**寫入的對照測試**：`qsql-at writefuzz --seeds 200 --statements 40` 每個種子建一個隨機的資料庫（主鍵、`NOT NULL`、`UNIQUE`、`CHECK`、外鍵的各種動作與延後檢查、產生欄位、部分索引與運算式索引、`WITHOUT ROWID`），再把同樣的隨機寫入（衝突處理、upsert、`RETURNING`、觸發器與 `RAISE`、交易與 savepoint、`ALTER TABLE`）同時送進 Qsql 與 SQLite（`src/qsql_at/writefuzz.py`）。每個敘述兩邊要一樣成功或以同一種限制失敗，回傳的列、`changes()`、`total_changes()`、`last_insert_rowid()` 與之後每張表的內容都要相同；Qsql 的檔案不時關閉再開啟，並通過 `check()`。刻意不同的地方寫在檔案開頭，產生器避開它們，或那個資料庫就停在那裡。也可以直接執行 `python -X utf8 src/qsql_at/writefuzz.py 1 1000 40 --show 5`。`tests/test_writefuzz.py` 在每次 pytest 跑 60 個資料庫。
+
+**SQL 的標準答案**：`engine/crates/qsql-core/tests/sql/*.test` 是一句句 SQL 和 SQLite 對每一句的回答（列、`ok`、`changes N` 或錯誤訊息），`engine/crates/qsql-core/tests/sql_golden.rs` 在 `cargo test -p qsql-core` 時把每個檔案在新的資料庫上跑一次，再跑一次「每個 `##` 區塊之前關閉再開啟」（輪流是正常關閉、行程被結束後重播日誌、checkpoint 之後），每個不同的地方都附檔名與行號。答案由 `scripts/sql_golden.py` 用 Python 內建的 `sqlite3` 寫進檔案（檔案第一行記著 SQLite 的版本），所以來自 SQLite 而不是 Qsql；新增案例時只寫 SQL、空一行，再執行 `python -X utf8 scripts/sql_golden.py`，`--check` 只檢查檔案是否是最新的。Qsql 刻意不同的地方標 `---- qsql meant: 理由`、未修的缺陷標 `---- qsql known: 說明`，下面接 Qsql 自己的回答；缺陷修好之後測試會要求拿掉標記。格式的細節在 `scripts/sql_golden.py` 開頭。
 
 **在 Linux 上執行**（E13）：測試工具本身不分平台。`qsql-http` 預設找 `engine/target/release/qsql-server`（Windows 上是 `.exe`），也可以用 `QSQL_SERVER_EXE` 指定。E13 在 WSL2 的 Ubuntu 24.04 上跑過三個受測系統的 smoke 與 SQLite 對照，報告在 `runs/e13-linux`，和 Windows 的 `runs/e13-smoke` 用 `at7-p1` 逐項比對相同。
 
