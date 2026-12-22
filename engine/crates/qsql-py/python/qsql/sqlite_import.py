@@ -375,6 +375,7 @@ class _Stats:
     json_texts: Optional[int] = None
     not_bool: int = 0
     bad_text: int = 0
+    neg_zero: int = 0  # reals that are -0.0 (counted when a copy was not what SQLite holds)
 
     @property
     def classes(self) -> set:
@@ -880,6 +881,17 @@ class _Importer:
 
     def _column_type(self, t: _Table, c: _Column) -> None:
         """Choose the column's type, the conversion of its values, and say why."""
+        self._choose_type(t, c)
+        # A REAL column of this engine has one zero, as a REAL column of SQLite has up to
+        # 3.53 at least (it writes -0.0 as the integer 0). A SQLite that keeps the sign
+        # there, and a column that was told to be REAL, hold a -0.0 that the copy cannot.
+        # (`_verify` counts them, when a copy was not what SQLite holds.)
+        if c.type == "REAL" and c.stats.neg_zero:
+            inner = c.convert
+            c.convert = _one_zero if inner is None else (lambda v, inner=inner: _one_zero(inner(v)))
+            self.report.changed.append(Item(f"{t.name}.{c.name}", f"{c.stats.neg_zero:,} negative zero(s) (-0.0) are 0.0 now: a REAL column of Qsql has one zero"))
+
+    def _choose_type(self, t: _Table, c: _Column) -> None:
         s = c.stats
         where = f"{t.name}.{c.name}"
         # a column planned again (texts that are not UTF-8 were found) says it anew
@@ -907,6 +919,11 @@ class _Importer:
             return
         if classes == {"integer"}:
             c.type = "INTEGER"
+        elif classes == {"real"} and s.neg_zero and affinity == "BLOB" and self.caps.get("untyped"):
+            # SQLite keeps the sign of a zero in a column without a type; so does the copy
+            c.type = ""
+            self.report.decisions.append(Item(where, f"no type (ANY): declared {c.declared or 'without a type'}, and among its reals {s.neg_zero:,} negative zero(s) (-0.0), which a REAL column keeps as 0.0"))
+            return
         elif classes == {"real"}:
             c.type = "REAL"
         elif classes == {"blob"}:
@@ -1514,6 +1531,14 @@ class _Importer:
             self._tick(t.name, "verify", t.rows * 2, t.rows * 2, force=True)
             return
         missing, extra = self._differences(t, source, target)
+        zeros = self._negative_zeros(t)
+        if zeros:
+            def change(t, zeros=zeros):
+                for c, n in zeros:
+                    c.stats.neg_zero = n
+                    self._column_type(t, c)
+                    self._classify_default(c)
+            raise _Retry(change, "negative zeros in REAL columns")
         generated = [c for c in t.columns if c.generated is not None]
         if generated and "generated" in t.features:
             def change(t, missing=missing, extra=extra):
@@ -1526,6 +1551,26 @@ class _Importer:
             f"table {t.name}: the copy is not what SQLite holds ({t.rows:,} rows there, {got:,} here)" + _row_pairs(missing, extra),
             self.report,
         )
+
+    def _negative_zeros(self, t: _Table) -> list:
+        """The columns the copy has as REAL in which SQLite holds a -0.0 that was not known
+        of, with how many. (SQLite writes -0.0 as '0.0' and has no function everywhere that
+        tells the two apart, so the zeros are read.)"""
+        columns = [c for c in t.columns if c.type == "REAL" and c.generated is None and not c.stats.neg_zero]
+        if not columns:
+            return []
+        counts = [0] * len(columns)
+        names = [quote(c.name) for c in columns]
+        cur = self.src.execute(f"SELECT {', '.join(names)} FROM {quote(t.name)} WHERE " + " OR ".join(f"{q} = 0" for q in names))
+        while True:
+            rows = cur.fetchmany(5000)
+            if not rows:
+                break
+            for row in rows:
+                for i, v in enumerate(row):
+                    if type(v) is float and v == 0.0 and math.copysign(1.0, v) < 0:
+                        counts[i] += 1
+        return [(c, n) for c, n in zip(columns, counts) if n]
 
     def _columns_compared(self, t: _Table) -> list[_Column]:
         return t.columns
@@ -1952,6 +1997,10 @@ def _json_text(v: Any) -> Any:
 
 def _int_to_real(v: Any) -> Any:
     return float(v) if type(v) is int else v
+
+
+def _one_zero(v: Any) -> Any:
+    return 0.0 if type(v) is float and v == 0.0 else v
 
 
 def _as_text(v: Any) -> Any:

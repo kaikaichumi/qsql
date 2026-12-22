@@ -381,10 +381,27 @@ def test_the_exceptions_are_pep_249s():
     assert not issubclass(qsql.BusyError, qsql.InvalidError) and not issubclass(dbapi2.OperationalError, qsql.InvalidError)
 
 
-@pytest.mark.skipif(not COMPARED, reason="sqlite3 as Python 3.12 and later have it")
 def test_complete_statement():
-    for text in ["SELECT 1", "SELECT 1;", "SELECT 'a;", "SELECT 'a'';';", "select 1 -- x;", "select 1; -- x", "/* ; */", "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1;", "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 2 END; END;", ";", ""]:
-        assert dbapi2.complete_statement(text) == sqlite3.complete_statement(text), text
+    # (a comment after the last statement, with no end of line: complete to SQLite up to
+    # 3.53, and to qsql.dbapi2; not to the SQLite of a later Python, which the comparison
+    # therefore leaves out)
+    answers = {"SELECT 1": False, "SELECT 1;": True, "SELECT 'a;": False, "SELECT 'a'';';": True, "select 1 -- x;": False, "select 1; -- x": True, "select 1; -- x\n": True, "/* ; */": False, "select 1; /* x */": True, "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1;": False, "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 2 END; END;": True, ";": True, "": False}
+    for text, complete in answers.items():
+        assert dbapi2.complete_statement(text) == complete, text
+        if COMPARED and (sqlite3.sqlite_version_info < (3, 54) or text != "select 1; -- x"):
+            assert sqlite3.complete_statement(text) == complete, text
+
+
+def test_local_time_is_the_machines():
+    """`localtime` and `utc` go by the time zone of the machine, which SQLite reads too: the
+    same answers on any machine (the files of statements with SQLite's answers hold none
+    that depend on it)."""
+    lite, mine = sqlite3.connect(":memory:"), dbapi2.connect(":memory:")
+    for moment in ["2024-01-15 10:20:30", "2024-07-15 23:59:59", "2024-03-31 01:30:00", "2024-11-03 01:30:00", "1999-12-31 23:00:00", "2024-03-15 24:00"]:
+        sql = "SELECT datetime(?, 'localtime'), datetime(?, 'utc'), datetime(?, 'utc', 'localtime'), strftime('%s', ?, 'utc'), date(?, '+1 month', 'utc')"
+        assert mine.execute(sql, (moment,) * 5).fetchall() == lite.execute(sql, (moment,) * 5).fetchall(), moment
+    lite.close()
+    mine.close()
 
 
 # ---- cursors ----

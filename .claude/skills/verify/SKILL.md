@@ -544,7 +544,23 @@ A budget of `-` names none. Run them with `-X utf8`.
 - A probe that makes qsql-server start (e.g. an accepted `--embedder` value) never exits:
   use `Popen` with a timeout and kill it, and check for leftover `qsql-server.exe`
   processes afterwards (`tasklist /FI "IMAGENAME eq qsql-server.exe"`).
-- The CI workflow (`.github/workflows/wheels.yml`) can only be observed after a push.
+- The CI workflow (`.github/workflows/wheels.yml`) can only be observed after a push, and
+  it is the only place where three things are run at all, so a push that follows a change
+  to them is watched to its end (`gh run watch`, then `--log-failed` of each job). The
+  first push of 0.14.0's work (2026-12-22) failed in every job for reasons no run on
+  this machine could show:
+  - macOS: nothing here compiles for it. `libc`'s types differ there (`F_RDLCK` is a
+    `c_short`, a `c_int` on Linux): code under `#[cfg(unix)]` gives such a number its
+    type itself (`store/coord.rs`, `RDLCK`).
+  - The time zone: CI runs in UTC, this machine does not. A statement of `tests/sql`
+    whose answer depends on it (`'utc'`, `'localtime'` shown as a time) is right here and
+    wrong there: write it as a comparison that holds anywhere
+    (`datetime(x, 'utc') = datetime(y, 'utc')`); `test_local_time_is_the_machines`
+    compares the conversions themselves with `sqlite3` in the same process.
+  - SQLite: the Python 3.13 that uv installs on Linux has a newer SQLite than any here
+    (it keeps the sign of `-0.0` in a REAL column, and says `select 1; -- x` is not
+    complete). A test that compares with `sqlite3` holds for the versions it was run
+    with; the header of a pytest run says which one it had (`tests/conftest.py`).
 - A build of another commit for a before/after comparison needs its own `CARGO_TARGET_DIR`:
   with a shared one cargo took the other copy's artifacts for fresh, and "before" ran the
   new code (same numbers on both sides is the sign).

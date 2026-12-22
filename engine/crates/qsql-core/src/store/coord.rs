@@ -643,6 +643,15 @@ mod os {
 
     use super::{Block, Coord, Mode, BASE};
 
+    // the kinds of a lock, as numbers of one type: `c_short` on macOS and the BSDs, `c_int`
+    // on Linux
+    #[allow(clippy::unnecessary_cast)]
+    const RDLCK: libc::c_int = libc::F_RDLCK as libc::c_int;
+    #[allow(clippy::unnecessary_cast)]
+    const WRLCK: libc::c_int = libc::F_WRLCK as libc::c_int;
+    #[allow(clippy::unnecessary_cast)]
+    const UNLCK: libc::c_int = libc::F_UNLCK as libc::c_int;
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn remote(file: &File) -> bool {
         // SAFETY: a zeroed statfs is a valid buffer for the call to fill
@@ -811,7 +820,7 @@ mod os {
         let (set, get) = (libc::F_OFD_SETLK, libc::F_OFD_GETLK);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let (set, get) = (libc::F_SETLK, libc::F_GETLK);
-        let held = match lock(set, libc::F_RDLCK, super::READER) {
+        let held = match lock(set, RDLCK, super::READER) {
             Ok(_) => true,
             Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EACCES)) => return Ok(false),
             // a kernel without open file description locks
@@ -820,20 +829,20 @@ mod os {
         };
         let (set, get) = if held { (set, get) } else { (libc::F_SETLK, libc::F_GETLK) };
         if !held {
-            lock(set, libc::F_RDLCK, super::READER)?;
+            lock(set, RDLCK, super::READER)?;
         }
         // (a descriptor opened for reading may ask whether a write lock could be had)
-        let fl = lock(get, libc::F_WRLCK, super::PRESENT)?;
-        Ok(fl.l_type as libc::c_int == libc::F_UNLCK)
+        let fl = lock(get, WRLCK, super::PRESENT)?;
+        Ok(fl.l_type as libc::c_int == UNLCK)
     }
 
     impl Coord for OsCoord {
         fn try_lock(&self, byte: u64, mode: Mode) -> io::Result<bool> {
-            self.fcntl(byte, if mode == Mode::Exclusive { libc::F_WRLCK } else { libc::F_RDLCK })
+            self.fcntl(byte, if mode == Mode::Exclusive { WRLCK } else { RDLCK })
         }
 
         fn unlock(&self, byte: u64) -> io::Result<()> {
-            self.fcntl(byte, libc::F_UNLCK).map(|_| ())
+            self.fcntl(byte, UNLCK).map(|_| ())
         }
 
         fn block(&self) -> &Block {

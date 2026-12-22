@@ -81,16 +81,43 @@ def test_values_of_every_kind_come_back_exactly(tmp_path):
         "CREATE TABLE v (id INTEGER PRIMARY KEY, big INTEGER, small INTEGER, odd INTEGER, nz REAL, inf REAL, ninf REAL, tiny REAL, sum REAL, empty TEXT, nul TEXT, text TEXT, eb BLOB, b BLOB)",
         ("INSERT INTO v VALUES (" + ", ".join("?" * 14) + ")", values),
     )
-    assert report.exact, report
     got = rows(target, "SELECT * FROM v ORDER BY id")
     con = sqlite3.connect(tmp_path / "old.sqlite")
     want = con.execute("SELECT * FROM v ORDER BY id").fetchall()
     con.close()
-    assert same(got, want)
     # what SQLite gives back is what was put in, but for -0.0, which a REAL column of
-    # SQLite keeps as 0.0
+    # SQLite keeps as 0.0 (up to 3.53; the SQLite of a later Python kept the sign)
     assert same(want[0][:4] + want[0][5:], values[0][:4] + values[0][5:]) and same(want[1], values[1])
+    if same(want[0][4], 0.0):
+        assert report.exact, report
+    else:
+        # a REAL column of Qsql has one zero: the copy says what it changed
+        assert [str(x) for x in report.changed] == ["v.nz: 1 negative zero(s) (-0.0) are 0.0 now: a REAL column of Qsql has one zero"], report
+        want[0] = want[0][:4] + (0.0,) + want[0][5:]
+    assert same(got, want)
     assert report.tables[0].verified and report.tables[0].rows == 2
+
+
+def test_a_negative_zero_is_kept_or_said_to_be_zero(tmp_path):
+    """SQLite keeps the sign of a zero in a column without a type. So does the copy, in a
+    column without a type; in a column that is to be REAL it is 0.0, and the report says so."""
+    script = "CREATE TABLE z (id INTEGER PRIMARY KEY, plain, mixed, asked, r REAL)"
+    data = ("INSERT INTO z VALUES (?, ?, ?, ?, ?)", [(1, -0.0, -0.0, -0.0, 1.5), (2, 1.5, 2, -0.0, -2.5), (3, 0.0, "t", 0.0, 0.0), (4, None, -0.0, 2.5, None)])
+    report, target = imported(tmp_path, script, data, column_types={"z.asked": "REAL"})
+    con = sqlite3.connect(tmp_path / "old.sqlite")
+    want = con.execute("SELECT * FROM z ORDER BY id").fetchall()
+    con.close()
+    assert same([r[1:4] for r in want], [r[1:4] for r in data[1]])
+    got = rows(target, "SELECT * FROM z ORDER BY id")
+    # the columns without a type are what they were, the third has one zero
+    assert same([r[:3] + r[4:] for r in got], [r[:3] + r[4:] for r in want])
+    assert same([r[3] for r in got], [0.0, 0.0, 0.0, 2.5])
+    assert [str(x) for x in report.changed] == ["z.asked: 2 negative zero(s) (-0.0) are 0.0 now: a REAL column of Qsql has one zero"]
+    assert [str(x) for x in where(report.decisions, "z.plain")] == ["z.plain: no type (ANY): declared without a type, and among its reals 1 negative zero(s) (-0.0), which a REAL column keeps as 0.0"]
+    assert report.tables[0].verified and report.tables[0].rows == 4
+    with qsql.connect(target) as db:
+        assert db.execute("SELECT typeof(plain), typeof(mixed), typeof(asked) FROM z WHERE id = 1").rows == [("real", "real", "real")]
+        db.check()
 
 
 def test_dates_keep_the_form_they_had(tmp_path, caps):
