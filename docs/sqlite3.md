@@ -323,6 +323,6 @@ DatabaseError | file is not a database
 
 **`PARSE_DECLTYPES` 與 `PARSE_COLNAMES`** 和 `sqlite3` 一樣：照欄位宣告的型別名稱（例如 `TIMESTAMP`），或欄名裡的 `"x [timestamp]"`，找 `register_converter` 註冊的 converter。
 
-## 還沒有測試過的
+## SQLAlchemy 與 pandas
 
-SQLAlchemy 與 pandas 還沒有和 `qsql.dbapi2` 一起測試過。
+兩者都可以接在 `qsql.dbapi2` 上：`sa.create_engine("sqlite:///檔名", module=qsql.dbapi2)`。用法、測試過的範圍與已知的不同見 [SQLAlchemy 與 pandas](sqlalchemy.md)。

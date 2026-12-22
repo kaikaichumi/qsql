@@ -94,7 +94,12 @@ jobs:
           wheel=$(ls dist/*.whl)
           for py in "${{ matrix.old }}" "3.13"; do
             echo "::group::Python $py"
-            uv run --isolated --no-project --python "$py" --with "$wheel" --with pytest python -m pytest -q engine/crates/qsql-py/tests
+            # on the newer Python, the libraries written for sqlite3 that qsql.dbapi2 is tried
+            # with (tests/test_sqlalchemy_pandas.py, docs/sqlalchemy.md); the versions are fixed,
+            # so that a release of theirs does not stop one of ours
+            extra=""
+            if [ "$py" = "3.13" ]; then extra="--with sqlalchemy==2.1.10 --with pandas==3.1.2"; fi
+            uv run --isolated --no-project --python "$py" --with "$wheel" --with pytest $extra python -m pytest -q engine/crates/qsql-py/tests
             echo "::endgroup::"
           done
       - if: matrix.test

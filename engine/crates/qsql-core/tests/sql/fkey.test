@@ -1224,3 +1224,204 @@ ok
 DROP TABLE ggone;
 ----
 ok
+
+## what a write prepares of rows in its way, when a table a reference or a trigger names is gone
+# SQLite prepares the DELETE of a row that is replaced, and the UPDATE of an ON CONFLICT,
+# only for a key the statement can meet a row by; preparing it is what finds the table gone.
+PRAGMA foreign_keys = ON;
+----
+ok
+
+CREATE TABLE rg_p (c TEXT PRIMARY KEY, d UNIQUE);
+----
+ok
+
+CREATE TABLE rg_c (c INTEGER PRIMARY KEY, d, e REFERENCES rg_p (d), f, g UNIQUE ON CONFLICT REPLACE);
+----
+ok
+
+CREATE UNIQUE INDEX rg_x ON rg_c (d, f);
+----
+ok
+
+INSERT INTO rg_c (c, d, e, f, g) VALUES (1, 1, NULL, 'a', 1), (2, 2, NULL, 'b', 2);
+----
+changes 2
+
+DROP TABLE rg_p;
+----
+ok
+
+UPDATE rg_c SET f = NULL, d = '3' WHERE f = 'a';
+----
+changes 1
+
+UPDATE rg_c SET g = 9 WHERE c = 2;
+----
+error: no such table: main.rg_p
+
+UPDATE rg_c SET c = c + 10 WHERE c = 2;
+----
+error: no such table: main.rg_p
+
+UPDATE OR REPLACE rg_c SET f = 'q' WHERE c = 2;
+----
+error: no such table: main.rg_p
+
+UPDATE OR REPLACE rg_c SET e = NULL WHERE c = 2;
+----
+error: no such table: main.rg_p
+
+UPDATE OR IGNORE rg_c SET g = 5 WHERE c = 2;
+----
+changes 1
+
+SELECT * FROM rg_c ORDER BY c;
+----
+1 "3" NULL NULL 1
+2 2 NULL "b" 5
+
+PRAGMA recursive_triggers = ON;
+----
+ok
+
+CREATE TABLE rg_other (z);
+----
+ok
+
+CREATE TABLE rg_t (c INTEGER PRIMARY KEY, d, e);
+----
+ok
+
+INSERT INTO rg_t VALUES (1, 1, 'a');
+----
+changes 1
+
+CREATE TRIGGER rg_gd AFTER DELETE ON rg_t BEGIN DELETE FROM rg_other WHERE z = OLD.d; END;
+----
+ok
+
+CREATE TRIGGER rg_gu BEFORE UPDATE ON rg_t BEGIN DELETE FROM rg_other WHERE z = OLD.d; END;
+----
+ok
+
+CREATE TABLE rg_r (c INTEGER PRIMARY KEY ON CONFLICT REPLACE, d);
+----
+ok
+
+INSERT INTO rg_r VALUES (1, 1);
+----
+changes 1
+
+CREATE TRIGGER rg_rd AFTER DELETE ON rg_r BEGIN DELETE FROM rg_other WHERE z = OLD.d; END;
+----
+ok
+
+DROP TABLE rg_other;
+----
+ok
+
+INSERT OR REPLACE INTO rg_t (d, e) VALUES (5, 'x');
+----
+changes 1
+
+INSERT OR REPLACE INTO rg_t (c, d, e) VALUES (1, 6, 'y');
+----
+error: no such table: main.rg_other
+
+INSERT OR REPLACE INTO rg_t (c, d, e) VALUES (NULL, 6, 'y');
+----
+error: no such table: main.rg_other
+
+INSERT INTO rg_t (d, e) VALUES (7, 'z') ON CONFLICT (c) DO UPDATE SET e = 'up';
+----
+changes 1
+
+INSERT INTO rg_t (d, e) VALUES (8, 'z') ON CONFLICT DO UPDATE SET e = 'up';
+----
+changes 1
+
+INSERT INTO rg_t (c, d, e) VALUES (1, 7, 'z') ON CONFLICT (c) DO UPDATE SET e = 'up';
+----
+error: no such table: main.rg_other
+
+INSERT INTO rg_t (c, d, e) VALUES (1, 7, 'z') ON CONFLICT (c) DO NOTHING ON CONFLICT (c) DO UPDATE SET e = 'up';
+----
+changes 0
+
+SELECT * FROM rg_t ORDER BY c;
+----
+1 1 "a"
+2 5 "x"
+3 7 "z"
+4 8 "z"
+
+INSERT INTO rg_r (d) VALUES (5);
+----
+changes 1
+
+INSERT INTO rg_r (c, d) VALUES (1, 5);
+----
+error: no such table: main.rg_other
+
+INSERT INTO rg_r (c, d) VALUES (1, 5) ON CONFLICT DO NOTHING;
+----
+changes 0
+
+INSERT OR IGNORE INTO rg_r (c, d) VALUES (1, 5);
+----
+changes 0
+
+SELECT * FROM rg_r ORDER BY c;
+----
+1 1
+2 5
+
+PRAGMA recursive_triggers = OFF;
+----
+ok
+
+INSERT INTO rg_r (c, d) VALUES (1, 5);
+----
+changes 1
+
+INSERT OR REPLACE INTO rg_t (c, d, e) VALUES (1, 6, 'y');
+----
+changes 1
+
+SELECT * FROM rg_r ORDER BY c;
+----
+1 5
+2 5
+
+CREATE TEMP TABLE rg_tp (c INTEGER PRIMARY KEY);
+----
+ok
+
+CREATE TEMP TABLE rg_tc (c INTEGER PRIMARY KEY, e REFERENCES rg_tp (c));
+----
+ok
+
+DROP TABLE rg_tp;
+----
+ok
+
+INSERT INTO rg_tc VALUES (1, 1);
+----
+error: no such table: temp.rg_tp
+
+DROP TABLE rg_tc;
+----
+ok
+
+DROP TABLE rg_c;
+----
+ok
+
+DROP TABLE rg_t;
+----
+ok
+
+DROP TABLE rg_r;
+----
+ok

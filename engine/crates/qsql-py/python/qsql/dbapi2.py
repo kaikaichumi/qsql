@@ -841,9 +841,11 @@ class Cursor:
         return row
 
     def close(self):
-        """No more statements on this cursor; what it held is let go."""
+        """No more statements on this cursor; the rows it held are let go. What the last
+        statement said of itself stays (`rowcount`, `description`), as with sqlite3:
+        SQLAlchemy reads `rowcount` after it has closed the cursor."""
         self._connection._check()
-        self._reset()
+        self._rows, self._at = [], 0
         self._closed = True
 
     def setinputsizes(self, sizes, /):

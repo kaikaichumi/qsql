@@ -69,17 +69,25 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   harness's own environment has 3.53, and `sqlfuzz` then shows some two differences in
   60 seeds, all of them a REAL written as text; `qsql_at/sqlfuzz.py` loaded by its path
   runs without the harness's other packages). `sqlfuzz` takes numbers: `--keys 20
-  --joins 20`. `writefuzz.py` is at no difference in most ranges of seeds and shows one
-  database in some 400 in others, always `outcome: None | 'no such table: main.t1'`:
-  an UPDATE of a table whose foreign key names a table that was dropped, which also has
-  a `UNIQUE ... ON CONFLICT REPLACE` column and another unique index the UPDATE
-  changes. Qsql refuses it, SQLite (3.49 and 3.53) lets it through; ROADMAP.md has it
-  as a known difference. Anything else it shows is new.
+  --joins 20`. `writefuzz.py`: a range of seeds it has not run before is worth more than the
+  same one again. 1,200 databases were at no difference, and the next 1,800 showed four
+  (`outcome: None | 'no such table: main.t1'`): writes to a table of which a reference
+  or a trigger names a table that was dropped, which SQLite refuses only where the
+  statement checks a key it can meet a row by (`tests/sql/fkey.test`, its last block).
+  Two kinds are left, one database in some 3,000 each (ROADMAP.md): `error: 'no such
+  table: main.t1' | 'no such table: main.t3'`, both refuse and name another of two
+  tables that are gone; and an `UPDATE OR REPLACE` that Qsql refuses and SQLite does
+  not, where a unique index is partial or holds a generated column and the UPDATE sets
+  nothing that index reads.
 - `qsql.dbapi2` beside `sqlite3`: the same script run with each module prints the same
   (rows, `description`, `rowcount`, `lastrowid`, the class and words of every exception,
   and since 0.14.0 `sqlite_errorcode`/`sqlite_errorname` of a violated constraint: 2067,
   1555, 2579, 1299, 275, 787). `tests/test_dbapi2.py` holds some hundred such
-  comparisons; a new one goes there.
+  comparisons; a new one goes there. SQLAlchemy and pandas over it:
+  `tests/test_sqlalchemy_pandas.py` runs one program with each module and compares every
+  step (skipped where the two are not installed; they found that a closed cursor has to
+  keep its `rowcount`), and docs/sqlalchemy.md is run by `check_examples.py` where they
+  are.
 - A file of 0.13.0 under what 0.14.0 added: `flows/upgrade.py FIXTURE DIR` with
   `e11_clean.qsql` and with `e11_log.qsql` (queries 0.13.0 had no words for, a view, a
   trigger, a foreign key, ALTER TABLE, another process beside, `qsql.dbapi2`, `VACUUM`):

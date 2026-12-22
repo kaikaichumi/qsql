@@ -1546,7 +1546,39 @@ def test_iterdump_round_trip(paths):
     both(run, paths)
 
 
-# ---- libraries written for sqlite3 ----
+def test_a_closed_cursor_still_says_what_its_statement_did(paths):
+    """SQLAlchemy closes the cursor of an INSERT, UPDATE or DELETE and reads `rowcount`
+    afterwards; pandas adds those up for what `to_sql` returns."""
+
+    def run(m, path):
+        db = m.connect(path)
+        out = []
+        cur = db.cursor()
+        cur.execute("CREATE TABLE t (a)")
+        cur.executemany("INSERT INTO t VALUES (?)", [(1,), (2,), (3,)])
+        cur.close()
+        out.append((cur.rowcount, cur.description, cur.arraysize))
+        cur = db.cursor()
+        cur.execute("UPDATE t SET a = a + 1 WHERE a > 1")
+        cur.close()
+        out.append(cur.rowcount)
+        cur = db.cursor()
+        cur.execute("SELECT a AS n FROM t")
+        cur.close()
+        out.append((cur.rowcount, cur.description))
+        for call in (cur.fetchone, cur.fetchall, lambda: cur.execute("SELECT 1"), cur.close):
+            try:
+                out.append(call())
+            except Exception as e:  # noqa: BLE001
+                out.append((type(e).__name__, str(e)))
+        db.close()
+        return out
+
+    got = both(run, paths)
+    assert got[0][0] == 3 and got[1] == 2
+
+
+# ---- libraries written for sqlite3 (more of them in test_sqlalchemy_pandas.py) ----
 
 
 def test_pandas_reads_a_query(paths):

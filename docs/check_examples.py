@@ -30,11 +30,15 @@ Two things a reader has that this program cannot have are stood in for:
 * ``qsql-server``: a file that says ``<!-- needs: qsql-server -->`` gets one started on a data
   directory of its own, and the examples' ``http://127.0.0.1:7433`` is pointed at it. Without
   the program (see QSQL_SERVER_EXE) such a file is skipped, and the summary says so.
+
+A file whose examples use packages Qsql does not depend on says ``<!-- needs: python NAME
+NAME -->``; where one of them is not installed the file is skipped, and the summary says so.
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -249,6 +253,10 @@ def run_file(path: Path, model_url: str, update: bool = False) -> str:
         if any(tags and tags[0] in ("python", "sql") for tags, *_ in blocks(text)):
             raise
         qsql = None
+    packages = re.search(r"<!-- needs: python ([\w. ]+?) -->", text)
+    missing = [name for name in (packages.group(1).split() if packages else []) if importlib.util.find_spec(name) is None]
+    if missing:
+        return f"skipped: not installed: {', '.join(missing)}"
     needs_server = "<!-- needs: qsql-server -->" in text
     exe = server_exe() if needs_server else None
     if needs_server and exe is None:
@@ -328,7 +336,7 @@ def run_file(path: Path, model_url: str, update: bool = False) -> str:
             try:
                 with contextlib.redirect_stdout(printed):
                     if kind == "python":
-                        exec(compile(body, where, "exec"), space)  # noqa: S102
+                        exec(compile(body, where, "exec", dont_inherit=True), space)  # noqa: S102 (not with this file's __future__ imports: as a reader's script)
                     else:
                         if "db" not in space:
                             space["db"] = qsql.connect("docs.qsql")

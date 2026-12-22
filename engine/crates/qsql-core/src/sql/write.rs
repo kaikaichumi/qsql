@@ -150,6 +150,31 @@ struct Upsert {
     update: Option<(Vec<usize>, Vec<B>, Option<B>)>,
 }
 
+impl Upsert {
+    /// Whether the INSERT can come to this clause at all: SQLite prepares its UPDATE (the
+    /// triggers of that, and what they name) only then.
+    fn met(&self, def: &TableDef, numbered: bool) -> bool {
+        match self.target {
+            Some(Unique::Key) => numbered,
+            Some(Unique::Index(_)) => true,
+            None => numbered || def.indexes.iter().any(|ix| ix.unique),
+        }
+    }
+}
+
+/// The ON CONFLICT clauses an INSERT can come to: of several about one key, the first.
+fn reached<'a>(def: &'a TableDef, upserts: &'a [Upsert], numbered: bool) -> impl Iterator<Item = &'a Upsert> {
+    upserts.iter().enumerate().filter(move |(i, u)| u.met(def, numbered) && !upserts[..*i].iter().any(|first| first.target == u.target)).map(|(_, u)| u)
+}
+
+/// Whether an INSERT says what its rows are found by: always, but for `rowid` and an INTEGER
+/// PRIMARY KEY, which the table gives when the statement names no such column. Then no row
+/// is met by that key, and SQLite prepares nothing for the case: neither the DELETE of OR
+/// REPLACE nor the UPDATE of an ON CONFLICT on it.
+fn names_its_key(def: &TableDef, positions: &[usize], values: bool) -> bool {
+    !def.int_key() || (values && positions.contains(&def.pk.first().map_or(def.columns.len(), |&c| c as usize)))
+}
+
 /// A row that changes: its key, what it is, what it becomes.
 struct Change {
     key: Vec<u8>,
@@ -588,7 +613,8 @@ impl<'a> Writer<'a> {
         let returning = Returning::bind(cx, &def, name, &i.returning)?;
         let fires = self.all_fires(&def, What::Insert)?;
         self.prepared(&def, &fires, What::Insert)?;
-        for (cols, ..) in upserts.iter().filter_map(|u| u.update.as_ref()) {
+        let numbered = names_its_key(&def, &positions, source.is_some());
+        for (cols, ..) in reached(&def, &upserts, numbered).filter_map(|u| u.update.as_ref()) {
             self.prepared(&def, &self.all_fires(&def, What::Update(cols))?, What::Update(cols))?;
         }
         let mut blank: Row = def.columns.iter().map(ColumnDef::default_value).collect();
@@ -634,11 +660,12 @@ impl<'a> Writer<'a> {
             // (SQLite's statement of several rows, or one under triggers)
             let many = plan.source.as_ref().is_some_and(|p| p.values().is_none_or(|v| v.len() > 1)) || !plan.fires.none() || !self.running.is_empty();
             self.resolvable(def, What::Insert, many)?;
-            if replaces(def, or, None) {
+            let numbered = names_its_key(def, &plan.positions, plan.source.is_some());
+            if replaces_on_insert(def, or, numbered, upserts) {
                 self.replacing(def)?;
             }
             self.resolvable_in(&plan.fires)?;
-            for (cols, ..) in upserts.iter().filter_map(|u| u.update.as_ref()) {
+            for (cols, ..) in reached(def, upserts, numbered).filter_map(|u| u.update.as_ref()) {
                 self.resolvable_in(&self.all_fires(def, What::Update(cols))?)?;
             }
         }
@@ -887,7 +914,7 @@ impl<'a> Writer<'a> {
         let UpdatePlan { def, cols, returning, reads, .. } = &*plan;
         if !matches!(reads, Reads::View(_)) {
             self.resolvable(def, What::Update(cols), false)?;
-            if replaces(def, or, Some(cols)) {
+            if replaces(def, or, cols) {
                 self.replacing(def)?;
             }
             self.resolvable_in(&plan.fires)?;
@@ -1189,7 +1216,7 @@ impl<'a> Writer<'a> {
             parents()?;
         }
         for r in def.more.references.iter().filter(|r| changes(r) || same_name(&r.table, &def.name)) {
-            let parent = catalog.get(&r.table).ok_or_else(|| err(format!("no such table: main.{}", r.table)))?;
+            let parent = catalog.get(&r.table).ok_or_else(|| err(format!("no such table: {}.{}", schema_of(def), r.table)))?;
             parent_columns(def, parent, r)?;
         }
         if what == What::Insert {
@@ -1567,11 +1594,34 @@ fn moves(def: &TableDef, cols: &[usize]) -> bool {
     reads(&def.pk) || def.indexes.iter().any(|ix| ix.unique && (reads(&ix.columns) || def.more.indexes.get(&ix.id).is_some_and(|m| m.filter.is_some())))
 }
 
-/// Whether a write may delete rows that are in its way: what SQLite prepares a DELETE for.
-/// `cols`: of an UPDATE, the columns it sets.
-fn replaces(def: &TableDef, or: Option<OnFail>, cols: Option<&[usize]>) -> bool {
-    let declared = def.more.pk_fails == Some(OnFail::Replace) || def.more.indexes.values().any(|m| m.fails == Some(OnFail::Replace));
-    (or == Some(OnFail::Replace) || (or.is_none() && declared)) && cols.is_none_or(|cols| moves(def, cols))
+/// Whether an INSERT may delete rows that are in its way: what SQLite prepares a DELETE for.
+/// `numbered`: see there. The statement's OR REPLACE goes for every key it checks, without
+/// a conflict clause of its own each key goes by what the table declares for it, and a key
+/// an ON CONFLICT clause is about goes by that clause.
+fn replaces_on_insert(def: &TableDef, or: Option<OnFail>, numbered: bool, upserts: &[Upsert]) -> bool {
+    let replace = |key: Unique, fails: Option<OnFail>| {
+        !upserts.iter().any(|u| u.target.is_none_or(|t| t == key)) && (or == Some(OnFail::Replace) || (or.is_none() && fails == Some(OnFail::Replace)))
+    };
+    (numbered && replace(Unique::Key, def.more.pk_fails))
+        || def.indexes.iter().enumerate().any(|(i, ix)| ix.unique && replace(Unique::Index(i), def.more.indexes.get(&ix.id).and_then(|m| m.fails)))
+}
+
+/// The same of an UPDATE that sets `cols`. Without OR REPLACE it asks only the keys it
+/// checks, and SQLite checks those the UPDATE changes, or all of them when what a row is
+/// found by changes: a `UNIQUE ON CONFLICT REPLACE` it leaves alone prepares nothing.
+fn replaces(def: &TableDef, or: Option<OnFail>, cols: &[usize]) -> bool {
+    let replace = |fails: Option<OnFail>| fails == Some(OnFail::Replace);
+    match or {
+        Some(OnFail::Replace) => moves(def, cols),
+        Some(_) => false,
+        None => {
+            let reads = |columns: &[u32]| columns.iter().any(|&c| c >= EXPR || cols.contains(&(c as usize)) || def.columns.get(c as usize).is_some_and(|c| c.more.generated.is_some()));
+            // what a row is found by: `rowid`, an INTEGER PRIMARY KEY, the key WITHOUT ROWID
+            let numbered = cols.contains(&def.columns.len()) || ((def.int_key() || def.more.without_rowid) && reads(&def.pk));
+            (replace(def.more.pk_fails) && (numbered || reads(&def.pk)))
+                || def.indexes.iter().any(|ix| ix.unique && def.more.indexes.get(&ix.id).is_some_and(|m| replace(m.fails) && (numbered || reads(&ix.columns) || m.filter.is_some())))
+        }
+    }
 }
 
 /// Whether the table itself says what to do about a conflict (`UNIQUE ON CONFLICT REPLACE`).
@@ -1697,9 +1747,18 @@ fn parent_key<'d>(parent: &'d TableDef, columns: &[u32]) -> Option<Option<&'d In
     parent.indexes.iter().find(|ix| ix.unique && same(&ix.columns) && !parent.more.indexes.get(&ix.id).is_some_and(|m| m.filter.is_some())).map(Some)
 }
 
+/// Where SQLite looks for the table a reference names: where the table that refers is.
+fn schema_of(child: &TableDef) -> &'static str {
+    if child.is_temp() {
+        "temp"
+    } else {
+        "main"
+    }
+}
+
 /// Whether the row a reference names is there.
 fn parent_is_there(view: View<'_>, child: &TableDef, r: &Reference, values: &[Value]) -> Result<bool> {
-    let parent = view.catalog().get(&r.table).ok_or_else(|| err(format!("no such table: main.{}", r.table)))?;
+    let parent = view.catalog().get(&r.table).ok_or_else(|| err(format!("no such table: {}.{}", schema_of(child), r.table)))?;
     let columns = parent_columns(child, parent, r)?;
     let index = parent_key(parent, &columns).expect("checked with the columns");
     let order = index.map_or(&parent.pk, |ix| &ix.columns);

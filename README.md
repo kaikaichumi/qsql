@@ -15,8 +15,8 @@ Qsql 是給 AI／RAG 應用用的嵌入式資料庫。它像 SQLite 一樣是一
 | 適合 | 還不適合 |
 |---|---|
 | 一個或多個程式（同一台機器上）使用一個檔案，像 SQLite 的 WAL 模式 | 多台機器透過網路磁碟共用一個檔案（要改用 [server 模式](docs/server.md)） |
-| 資料表、全文檢索與向量檢索要放在一起，而且寫入後立刻查得到 | 依賴 SQLite 本身的程式：沒有 `ATTACH`、虛擬資料表與擴充模組（FTS5、sqlite-vec 等），檔案格式也不同（用 [`qsql import`](docs/sqlite.md) 轉換）；SQLAlchemy 與 pandas 還沒有測試過。其他的 SQL 照 SQLite 計算，差異見[和 SQLite 不同的地方](docs/sql.md#和-sqlite-不同的地方) |
-| 繁體中文的全文檢索；現有的 SQLite 程式改一行匯入就能用（[`qsql.dbapi2`](docs/sqlite3.md)），現有的 SQLite 檔案可以[整個匯入](docs/sqlite.md) | Python 以外的語言想直接安裝套件：[C 介面](docs/c.md)與 [Node.js 套件](docs/node.md)要從原始碼建置，還沒有發行；其他語言透過 C 介面或 HTTP |
+| 資料表、全文檢索與向量檢索要放在一起，而且寫入後立刻查得到 | 依賴 SQLite 本身的程式：沒有 `ATTACH`、虛擬資料表與擴充模組（FTS5、sqlite-vec 等），檔案格式也不同（用 [`qsql import`](docs/sqlite.md) 轉換）。其他的 SQL 照 SQLite 計算，差異見[和 SQLite 不同的地方](docs/sql.md#和-sqlite-不同的地方) |
+| 繁體中文的全文檢索；現有的 SQLite 程式改一行匯入就能用（[`qsql.dbapi2`](docs/sqlite3.md)，[SQLAlchemy 與 pandas](docs/sqlalchemy.md) 也可以接上），現有的 SQLite 檔案可以[整個匯入](docs/sqlite.md) | Python 以外的語言想直接安裝套件：[C 介面](docs/c.md)與 [Node.js 套件](docs/node.md)要從原始碼建置，還沒有發行；其他語言透過 C 介面或 HTTP |
 | 試做 RAG、個人或內部工具，而且資料另有備份 | 資料不能遺失、又沒有備份的正式系統：它還沒有經過長時間的實際使用 |
 | 幾十萬段以內的文字與向量 | 記憶體很少的機器：載入 8,000 段文字與向量約需要 210 MiB，SQLite 約 26 MiB |
 
@@ -139,6 +139,7 @@ db.close()
 | [SQL 語法參考](docs/sql.md) | 型別、敘述、運算式、函式、PRAGMA，以及和 SQLite 不同的地方 |
 | [Python 介面](docs/python.md) | `connect`、`Connection`、`Result`、交易與執行緒、例外 |
 | [從 sqlite3 模組換過來](docs/sqlite3.md) | `from qsql import dbapi2 as sqlite3`：一樣的地方、不一樣的地方 |
+| [SQLAlchemy 與 pandas](docs/sqlalchemy.md) | 把 `qsql.dbapi2` 交給 SQLAlchemy 的 SQLite 方言；ORM、`retrieve()`、`to_sql` 與 `read_sql` |
 | [Node.js 介面](docs/node.md) | 從原始碼建置、`Database`、`prepare` 與 `run`／`get`／`all`、交易、非同步、worker thread（還沒有發行到 npm） |
 | [C 介面](docs/c.md) | 給 C 與其他語言的綁定：建置與連結、回傳碼、記憶體歸誰、執行緒與交易 |
 | [命令列工具](docs/cli.md) | `qsql` 指令：提示字元、輸出格式、點指令、匯入 CSV、`.dump` 與備份 |
