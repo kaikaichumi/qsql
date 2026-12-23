@@ -2,7 +2,7 @@
 
 寫於 2026-12-23，對應 `main` 的提交 `08069ec`。文中的行號都是這個提交的。
 
-**2026-12-24 補記。** 在 Apple 晶片的 macOS 26.6.2 上把第五節的題目做完了，並依結果改了鎖。第三節的 7 個測試、引擎與 server 的全部測試、Python 3.9 與 3.13、`flows/processes.py`（`BAD: []`），以及和 0.13.0 互相排斥，都通過了。下面各節仍是當時的紀錄。
+**2026-12-24 補記。** 在 Apple 晶片的 macOS 26.6.2 上把第五節的題目做完了，並依結果改了鎖。第三節的 7 個測試、引擎與 server 的全部測試、Python 3.9 與 3.13、`flows/processes.py`（`BAD: []`），以及和 0.13.0 互相排斥，都通過了。GitHub CI 上，Linux、Windows、macOS arm64 與 macOS Intel 的引擎測試都通過了；macOS arm64 的 wheel 與 Python 測試也通過了。macOS x86_64 的 wheel 工作兩次都在排隊約 15 分鐘後被取消，沒有拿到執行機。下面各節仍是當時的紀錄。
 
 第五節在這台機器上的答案：
 
