@@ -241,7 +241,7 @@ db.close()
 | Linux x64（glibc 2.17 以上） | 有 | 全部 |
 | Linux arm64（glibc 2.17 以上） | 有 | 全部 |
 | macOS，Apple 晶片 | 有 | 全部 |
-| macOS，Intel | 有 | 只建置，沒有執行（CI 沒有 Intel 的機器） |
+| macOS，Intel | 有 | 全部 |
 
 一個 wheel 適用 Python 3.9 以上的所有版本。其他平台從原始碼安裝，需要 Rust 工具鏈。
 
