@@ -40,6 +40,11 @@ pub const REPLICA: u64 = 4;
 /// on Unix, where nothing else keeps those and the processes that share the file for
 /// writing apart (on Windows their share modes do).
 pub const READER: u64 = 5;
+/// A byte nobody locks. On macOS a `flock` covers every byte, so asking whether this one
+/// could be write-locked tells a whole-file lock from the byte locks of the processes that
+/// share the file (those two kinds stand against each other there, and not on Linux).
+#[cfg(target_os = "macos")]
+pub const LOOK: u64 = 6;
 /// Bytes whose shared locks say the block's token: a process that finds another block
 /// under the same name than the one the others share (another container, another Windows
 /// session) sees the token differ.
@@ -481,6 +486,14 @@ pub fn hold_reader(file: &std::fs::File) -> io::Result<bool> {
     os::hold_reader(file)
 }
 
+/// Whether a lock on the whole file is held (`flock`), asked of a byte nobody locks.
+/// Used on macOS, where taking a shared `flock` just to look would fail against another
+/// process's exclusive byte lock.
+#[cfg(target_os = "macos")]
+pub fn whole_file_lock_held(file: &std::fs::File) -> io::Result<bool> {
+    os::whole_file_lock_held(file)
+}
+
 /// Every file this process has open with an `OsCoord`, by identity: a file is opened once
 /// per process (a second opener there shares the first one's `Database`, as the bindings do).
 static OPEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -682,10 +695,10 @@ mod os {
     }
 
     /// Locks are taken through a descriptor of its own: open file description locks on
-    /// Linux (they belong to the descriptor, not the process, and a fork does not share
-    /// them), classic fcntl locks elsewhere (they belong to the process, and every close of
-    /// any descriptor of the file by this process drops them all: the descriptors are kept
-    /// until the database closes). The shared block is a POSIX shared memory object.
+    /// Linux and macOS (they belong to the descriptor, not the process, and a fork does not
+    /// share them), classic fcntl locks elsewhere (they belong to the process, and every
+    /// close of any descriptor of the file by this process drops them all: the descriptors
+    /// are kept until the database closes). The shared block is a POSIX shared memory object.
     pub struct OsCoord {
         file: File,
         view: *mut Block,
@@ -732,7 +745,7 @@ mod os {
             }
             // the mapping stays after its descriptor is closed
             drop(shm);
-            Ok(OsCoord { file, view: view as *mut Block, len, name, identity, classic: AtomicBool::new(cfg!(not(any(target_os = "linux", target_os = "android")))) })
+            Ok(OsCoord { file, view: view as *mut Block, len, name, identity, classic: AtomicBool::new(cfg!(not(any(target_os = "linux", target_os = "android", target_os = "macos")))) })
         }
 
         /// The file's identity: (device, inode).
@@ -749,9 +762,9 @@ mod os {
                 fl.l_start = (BASE + byte) as libc::off_t;
                 fl.l_len = 1;
                 let classic = self.classic.load(Ordering::Relaxed);
-                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
                 let cmd = if classic { libc::F_SETLK } else { libc::F_OFD_SETLK };
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
                 let cmd = libc::F_SETLK;
                 // SAFETY: a valid descriptor and lock description
                 if unsafe { libc::fcntl(self.file.as_raw_fd(), cmd, &fl) } == 0 {
@@ -816,9 +829,9 @@ mod os {
             }
             Ok(fl)
         };
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         let (set, get) = (libc::F_OFD_SETLK, libc::F_OFD_GETLK);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         let (set, get) = (libc::F_SETLK, libc::F_GETLK);
         let held = match lock(set, RDLCK, super::READER) {
             Ok(_) => true,
@@ -831,9 +844,44 @@ mod os {
         if !held {
             lock(set, RDLCK, super::READER)?;
         }
-        // (a descriptor opened for reading may ask whether a write lock could be had)
-        let fl = lock(get, WRLCK, super::PRESENT)?;
-        Ok(fl.l_type as libc::c_int == UNLCK)
+        // On macOS the caller already holds a shared `flock`. Asking whether PRESENT could
+        // be write-locked would see that `flock` (reported as a read lock, pid -1) even
+        // when nobody else has the file. A writer holds INIT or its slot exclusively from
+        // open to close, and that exclusive byte lock stands against the reader's `flock`.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = get;
+            return Ok(true);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // (a descriptor opened for reading may ask whether a write lock could be had)
+            let fl = lock(get, WRLCK, super::PRESENT)?;
+            Ok(fl.l_type as libc::c_int == UNLCK)
+        }
+    }
+
+    /// Whether a `flock` is held on the file: `LOOK` is never locked by a process that
+    /// shares the file, so a write lock refused there is the whole-file lock.
+    #[cfg(target_os = "macos")]
+    pub fn whole_file_lock_held(file: &File) -> io::Result<bool> {
+        loop {
+            // SAFETY: a zeroed flock is valid; the fields the call reads are set below
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            fl.l_type = WRLCK as _;
+            fl.l_whence = libc::SEEK_SET as _;
+            fl.l_start = (BASE + super::LOOK) as libc::off_t;
+            fl.l_len = 1;
+            // SAFETY: a valid descriptor and lock description
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) } == 0 {
+                return Ok(fl.l_type as libc::c_int != UNLCK);
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
     }
 
     impl Coord for OsCoord {
@@ -961,7 +1009,7 @@ mod tests {
     /// The operating system's locks at offsets near 2^62, through two handles of one
     /// process (on Windows and with open file description locks a lock belongs to the
     /// handle, so two of them conflict as two processes would).
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn os_locks_beyond_the_end_of_the_file() {
         let dir = tempfile_dir();
@@ -1000,7 +1048,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn tempfile_dir() -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("qsql-coord-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::create_dir_all(&d);

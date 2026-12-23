@@ -139,14 +139,26 @@ impl FileIo {
         }
         let file = options.open(path).map_err(|e| if held_elsewhere(&e) { busy(path) } else { e })?;
         #[cfg(unix)]
-        match file.try_lock_shared() {
-            // (on macOS a lock on the whole file may stand against the byte locks of `coord`
-            // as well: there it is only looked at, not kept)
-            Ok(()) if cfg!(target_os = "macos") => file.unlock()?,
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(busy(path)),
-            Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        {
+            // On macOS a shared `flock` stands against another process's exclusive byte
+            // lock, so looking by taking one would refuse a second process that should
+            // share the file. Asking whether an unused byte could be write-locked sees a
+            // whole-file lock (an older version, an exclusive opener, a reader) and nothing
+            // else.
+            #[cfg(target_os = "macos")]
+            match super::coord::whole_file_lock_held(&file) {
+                Ok(false) => {}
+                Ok(true) => return Err(busy(path)),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(e) => return Err(e),
+            }
+            #[cfg(not(target_os = "macos"))]
+            match file.try_lock_shared() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Err(busy(path)),
+                Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
         }
         Ok(FileIo { file, read_only: false })
     }
