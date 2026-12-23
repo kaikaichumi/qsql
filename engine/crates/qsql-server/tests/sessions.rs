@@ -9,7 +9,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -18,6 +20,8 @@ struct Server {
     child: Child,
     port: u16,
     _dir: tempfile::TempDir,
+    /// The file that takes what it prints.
+    log: PathBuf,
 }
 
 impl Drop for Server {
@@ -27,26 +31,57 @@ impl Drop for Server {
     }
 }
 
+/// A port nothing listens on, which no other test of this program was given.
+///
+/// A port is not taken until its server listens. The tests run side by side, and the
+/// system may give one of them the port another was given and does not hold at that
+/// moment (Linux draws it at random from some 7,000). The server that comes second then
+/// cannot listen, its test talks to the other test's server, and fails on whatever that
+/// one answers, or on a refused connection once it is stopped.
+fn free_port() -> u16 {
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
+}
+
 impl Server {
     /// A server with one database `kb` holding a table `t (id, body)`.
     fn start(session_timeout: Option<&str>) -> Server {
         let dir = tempfile::tempdir().unwrap();
-        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let port = free_port();
+        let log = dir.path().with_extension("log");
+        let file = std::fs::File::create(&log).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_qsql-server"));
         command.arg("--data-dir").arg(dir.path()).arg("--port").arg(port.to_string());
         if let Some(t) = session_timeout {
             command.arg("--session-timeout").arg(t);
         }
-        let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let server = Server { child, port, _dir: dir };
+        let child = command.stdout(Stdio::null()).stderr(file).spawn().unwrap();
+        let mut server = Server { child, port, _dir: dir, log };
+        // Wait for the line the server prints once it listens. That a connection to its
+        // port is accepted does not say as much: whatever listens there accepts it.
         let started = Instant::now();
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(started.elapsed() < Duration::from_secs(30), "the server did not start");
-            std::thread::sleep(Duration::from_millis(20));
+        while !server.said().contains("qsql-server listening on") {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                panic!("the server for port {} ended before it listened ({status}); it said:\n{}", server.port, server.said());
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "the server for port {} did not start; it said:\n{}", server.port, server.said());
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(server.call("POST", "/db/kb", &json!({ "dim": 0 }), None).0, 201);
         assert_eq!(server.sql("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)", None).0, 200);
         server
+    }
+
+    /// What this server has printed so far.
+    fn said(&self) -> String {
+        String::from_utf8_lossy(&std::fs::read(&self.log).unwrap_or_default()).into_owned()
     }
 
     fn call(&self, method: &str, path: &str, body: &Value, session: Option<&str>) -> (u16, Value) {
