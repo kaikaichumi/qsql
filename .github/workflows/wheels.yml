@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,9 +52,9 @@ jobs:
           - { name: linux-x86_64, os: ubuntu-latest, target: x86_64, test: true, old: "3.9" }
           - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64, test: true, old: "3.9" }
           - { name: windows-x64, os: windows-latest, target: x64, test: true, old: "3.9" }
-          - { name: macos-arm64, os: macos-latest, target: aarch64, test: true, old: "3.9" }
+          - { name: macos-arm64, os: macos-15, target: aarch64, test: true, old: "3.9" }
           # built on the arm64 runner; there is no Intel runner to run it on
-          - { name: macos-x86_64, os: macos-latest, target: x86_64, test: false, old: "3.9" }
+          - { name: macos-x86_64, os: macos-15, target: x86_64, test: false, old: "3.9" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
