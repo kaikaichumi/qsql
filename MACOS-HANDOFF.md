@@ -2,6 +2,40 @@
 
 寫於 2026-12-23，對應 `main` 的提交 `08069ec`。文中的行號都是這個提交的。
 
+**2026-12-24 補記。** 在 Apple 晶片的 macOS 26.6.2 上把第五節的題目做完了，並依結果改了鎖。第三節的 7 個測試、引擎與 server 的全部測試、Python 3.9 與 3.13、`flows/processes.py`（`BAD: []`），以及和 0.13.0 互相排斥，都通過了。下面各節仍是當時的紀錄。
+
+同日的測試結果：
+
+| 項目 | 結果 |
+|---|---|
+| 這台 Mac（Apple 晶片，macOS 26.6.2）：第三節的 7 個測試 | 通過 |
+| 這台 Mac：`cargo test --release -p qsql-core -p qsql-server` | 通過 |
+| 這台 Mac：Python 3.9 與 3.13 的 `pytest` | 通過 |
+| 這台 Mac：`flows/processes.py` | `BAD: []` |
+| 這台 Mac：和 0.13.0 互相排斥；兩個唯讀行程可共用；`kill -9` 之後另一行程可寫 | 通過 |
+| CI `51395108047`（`865ba0d`）：Linux、Windows、macOS arm64、macOS Intel 的引擎測試 | 通過 |
+| CI `51395108047`：Linux、Windows、macOS arm64 的 wheel 與 Python 測試 | 通過 |
+| CI `51395108047`：macOS x86_64 的 wheel | 取消。排隊約 15 分鐘，沒有拿到執行機 |
+| CI `51398611282`（`b50f558`）：Linux、Windows、macOS Intel 的引擎測試 | 通過 |
+| CI `51398611282`：Linux、Windows、macOS arm64、macOS x86_64 的 wheel 與 Python 測試 | 通過 |
+| CI `51398611282`：macOS arm64 的引擎測試 | 取消。排隊約 15 分鐘，沒有拿到執行機。同一工作在 `865ba0d` 上通過；`b50f558` 只改了文件 |
+
+第一次 CI（`51389601915`，`0482f08`）裡，`engine tests (ubuntu-latest)` 失敗在 `a_session_that_keeps_asking_keeps_its_transaction`，錯誤是 `Connection refused`。那個測試等到埠上有連線就當作自己的伺服器起來了。後來 session、vacuum、budget 三組測試改成等伺服器印出 `qsql-server listening on`。
+
+第五節在這台機器上的答案：
+
+1. 同一個描述元拿了 `flock` 共享鎖之後，`F_GETLK` 問寫入鎖會回報被擋（`RDLCK`，`pid=-1`）；問讀取鎖不會。
+2. 行程甲持有某個位元組的寫入鎖時，行程乙的 `flock` 共享與獨占都會失敗。甲只持有讀取鎖時，乙的 `flock` 共享成功、獨占失敗。
+3. 行程甲持有整檔 `flock` 共享鎖時，行程乙對某個位元組拿寫入鎖會失敗，拿讀取鎖會成功。
+4. 同一個行程：描述元 A 持有 `flock` 共享鎖，經由描述元 B 拿寫入鎖會失敗，拿讀取鎖會成功。
+5. `F_GETLK` 回報的是 `flock` 時，`l_pid` 是 -1。傳統 `fcntl` 鎖回報的是持有者的行程編號。
+6. 傳統 `fcntl` 鎖：再開一個描述元然後關掉，鎖就沒了。
+7. open file description 鎖可用（`F_OFD_SETLK = 90`）。同一行程的兩個描述元會互相衝突；關掉另一個描述元不會掉鎖；它和 `flock`、和傳統 `fcntl` 鎖都互相衝突。
+8. 位移 `1 << 62` 之後的位元組鎖在這台機器的檔案系統上有效。
+9. `shm_open` 可用。名稱 `/qsql-` 加 16 個十六進位字元可以。`fchmod` 對共享記憶體回 `EINVAL`（現行程式本來就不看這個回傳值）。物件的長度只能設定一次；第一次 `ftruncate` 成 `Block` 的大小會成功。
+
+改法是方向一與方向二一起用：macOS 的位元組鎖改成 open file description 鎖；共用開檔不再拿 `flock` 看一眼，改 `F_GETLK` 問位元組 6；唯讀開檔仍持有整檔 `flock` 共享鎖，不再用 `F_GETLK` 問 `PRESENT`（那會看見自己的 `flock`）。
+
 這份文件給在 macOS 環境接手的人（或代理）看。開發機是 Windows，沒辦法編譯或執行 macOS 的程式，所以到目前為止 macOS 的一切都只能從 GitHub 的 CI 看結果。
 
 ## 一、一句話
@@ -232,7 +266,7 @@ python -X utf8 .claude/skills/verify/flows/processes.py DIR 12 37
 - 工作流程：`.github/workflows/wheels.yml`，名稱 `wheels`。推到 `main`、開 pull request、手動觸發（`workflow_dispatch`）都會跑；只有 `v*` 標籤會發布。
 - macOS 目前用兩種執行機：`macos-15`（arm64，近來排不到）與 `macos-15-intel`（排得到）。
 - wheel 的測試步驟用 `pytest -q`，所以 `tests/conftest.py` 印的那一行（Qsql 版本、SQLite 版本、時區）不會出現在 CI 的紀錄裡。
-- 相關的 CI 執行編號：`51302963313`（`08069ec`，macOS Intel 失敗的那一次）、`51298583684`（`9e45a5c`）、`51069753081`（`b4520a4`）。
+- 相關的 CI 執行編號：`51302963313`（`08069ec`，macOS Intel 失敗的那一次）、`51298583684`（`9e45a5c`）、`51069753081`（`b4520a4`）、`51389601915`（`0482f08`，修正後第一次 CI）、`51395108047`（`865ba0d`）、`51398611282`（`b50f558`）。
 
 ## 附錄：探測 macOS 鎖行為的 Python 草稿
 
