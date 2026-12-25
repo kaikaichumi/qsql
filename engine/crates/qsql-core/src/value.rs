@@ -23,7 +23,16 @@ pub enum Value {
     Text(String),
     Blob(Vec<u8>),
     Vector(Vec<f32>),
-    Json(serde_json::Value),
+    /// (Apart from the value: a JSON document is 72 bytes before it holds anything, and with
+    /// it inside every value was, the numbers and the texts of every row a statement reads.)
+    Json(Box<serde_json::Value>),
+}
+
+impl Value {
+    /// A JSON value.
+    pub fn json(j: serde_json::Value) -> Self {
+        Value::Json(Box::new(j))
+    }
 }
 
 impl From<Vec<f32>> for Value {
@@ -118,9 +127,9 @@ impl Value {
             serde_json::Value::Array(a) if !a.is_empty() && a.iter().all(serde_json::Value::is_number) => Value::Vector(a.iter().map(|x| x.as_f64().unwrap_or(f64::NAN) as f32).collect()),
             serde_json::Value::Object(o) if o.len() == 1 && o.get("$blob").is_some_and(serde_json::Value::is_string) => match unbase64(o["$blob"].as_str().unwrap_or("")) {
                 Some(b) => Value::Blob(b),
-                None => Value::Json(v.clone()),
+                None => Value::json(v.clone()),
             },
-            other => Value::Json(other.clone()),
+            other => Value::json(other.clone()),
         }
     }
 
@@ -376,10 +385,10 @@ impl Type {
                 Ok(Value::Vector(x))
             }
             (Type::Json, v @ Value::Json(_)) => Ok(v),
-            (Type::Json, Value::Text(t)) => serde_json::from_str(&t).map(Value::Json).map_err(|e| format!("text that is not JSON ({e})")),
-            (Type::Json, Value::Bool(b)) => Ok(Value::Json(b.into())),
-            (Type::Json, Value::Int(i)) => Ok(Value::Json(i.into())),
-            (Type::Json, Value::Float(f)) => Ok(Value::Json(f.into())),
+            (Type::Json, Value::Text(t)) => serde_json::from_str(&t).map(Value::json).map_err(|e| format!("text that is not JSON ({e})")),
+            (Type::Json, Value::Bool(b)) => Ok(Value::json(b.into())),
+            (Type::Json, Value::Int(i)) => Ok(Value::json(i.into())),
+            (Type::Json, Value::Float(f)) => Ok(Value::json(f.into())),
             _ => Err(format!("cannot store {got} value in {} column", self.name())),
         }
     }
@@ -712,7 +721,7 @@ fn decode_value(b: &[u8], pos: &mut usize, vectors: Option<&Arrays>) -> Option<V
             *pos += n * 4;
             Value::Vector(s.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
         }
-        8 => Value::Json(serde_json::from_slice(bytes(pos)?).ok()?),
+        8 => Value::json(serde_json::from_slice(bytes(pos)?).ok()?),
         APART => {
             let (dim, number) = (get_varint(b, pos)? as u32, get_varint(b, pos)? as u32);
             Value::Vector(vectors?.get(dim, number)?)
@@ -976,13 +985,26 @@ const K_MIXED_BLOB: u8 = 0x09;
 pub const K_END: u8 = 0xFF;
 
 fn escape(bytes: &[u8], out: &mut Vec<u8>) {
-    for &b in bytes {
-        out.push(b);
-        if b == 0 {
-            out.push(0xFF);
-        }
+    // (the bytes up to each zero at once: most texts have none)
+    out.reserve(bytes.len() + 2);
+    let mut rest = bytes;
+    while let Some(zero) = rest.iter().position(|&b| b == 0) {
+        out.extend_from_slice(&rest[..=zero]);
+        out.push(0xFF);
+        rest = &rest[zero + 1..];
     }
+    out.extend_from_slice(rest);
     out.extend_from_slice(&[0, 0]);
+}
+
+/// The bytes the encoding of `v` in a key takes, but for those the zero bytes of a text or a
+/// blob add: the room to make for it.
+pub fn key_room(v: &Value) -> usize {
+    match v {
+        Value::Text(t) => t.len() + 3,
+        Value::Blob(b) => b.len() + 3,
+        _ => 11,
+    }
 }
 
 /// Append the order-preserving encoding of `v`. Vectors and JSON have no order and cannot be
@@ -1169,6 +1191,32 @@ mod tests {
         }
     }
 
+    /// A text or a blob in a key: every byte, 0xFF after each zero byte, two zero bytes at the
+    /// end, wherever the zero bytes are. And the room made for a key holds it.
+    #[test]
+    fn a_text_in_a_key_is_escaped_byte_for_byte() {
+        let texts: [&[u8]; 9] = [b"", b"a", b"\0", b"\0\0", b"a\0", b"\0a", b"ab\0cd\0\0ef", b"no zero in it at all", &[0xFF, 0, 0xFF]];
+        for t in texts {
+            let mut expected = vec![K_BLOB];
+            for &b in t {
+                expected.push(b);
+                if b == 0 {
+                    expected.push(0xFF);
+                }
+            }
+            expected.extend_from_slice(&[0, 0]);
+            let mut out = Vec::new();
+            encode_key(&Value::Blob(t.to_vec()), &mut out).unwrap();
+            assert_eq!(out, expected, "{t:?}");
+            assert_eq!(key_room(&Value::Blob(t.to_vec())) + t.iter().filter(|b| **b == 0).count(), out.len());
+        }
+        for v in [Value::Null, Value::Bool(true), Value::Int(-7), Value::Float(1.5), Value::Text("文字".into())] {
+            let mut out = Vec::new();
+            encode_key_as(&v, KeyAs { fold: true, mixed: true }, &mut out).unwrap();
+            assert!(out.len() <= key_room(&v), "{v:?}: {} bytes", out.len());
+        }
+    }
+
     #[test]
     fn key_order_is_value_order_and_rows_round_trip() {
         let mut x = 99u64;
@@ -1192,7 +1240,7 @@ mod tests {
             assert_eq!(decode_row(&row, 3).unwrap(), values[..3]);
             assert!(decode_row(&row[..row.len() - 1], usize::MAX).is_none() || values.last() == Some(&Value::Null));
         }
-        let mixed = vec![Value::Vector(vec![1.5, -2.0]), Value::Json(serde_json::json!({"a": [1, "x"]})), Value::Int(i64::MIN), Value::Float(-0.0)];
+        let mixed = vec![Value::Vector(vec![1.5, -2.0]), Value::json(serde_json::json!({"a": [1, "x"]})), Value::Int(i64::MIN), Value::Float(-0.0)];
         assert_eq!(decode_row(&encode_row(&mixed), 9).unwrap(), mixed);
         assert_eq!(key_int(&encode_keys(&[Value::Int(-42)]).unwrap()), Some(-42));
         assert!(encode_keys(&[Value::Vector(vec![1.0])]).is_err());

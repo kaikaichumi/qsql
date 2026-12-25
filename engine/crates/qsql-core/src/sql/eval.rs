@@ -433,7 +433,7 @@ pub fn cast(v: Value, ty: Type) -> Result<Value> {
             let x = match v {
                 Value::Vector(x) => x,
                 Value::Text(t) => serde_json::from_str::<Vec<f32>>(&t).map_err(|_| err(format!("{t:?} is not a vector like [1, 2, 3]")))?,
-                Value::Json(j) => serde_json::from_value::<Vec<f32>>(j).map_err(|_| err("the JSON value is not a list of numbers"))?,
+                Value::Json(j) => serde_json::from_value::<Vec<f32>>(*j).map_err(|_| err("the JSON value is not a list of numbers"))?,
                 other => return Err(fail(&other)),
             };
             Type::Vector(n).store(Value::Vector(x)).map_err(|e| err(format!("cannot cast {e}")))?
@@ -927,15 +927,15 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         Func::TotalChanges => return Ok(Value::Int(changes().1)),
         Func::LastRowid => return Ok(Value::Int(changes().2)),
         Func::Version => return Ok(Value::from(env!("CARGO_PKG_VERSION"))),
-        Func::JsonQuote => return Ok(Value::Json(json::to_json(&args[0])?)),
-        Func::JsonArray => return Ok(Value::Json(args.iter().map(json::to_json).collect::<Result<Vec<_>>>()?.into())),
+        Func::JsonQuote => return Ok(Value::json(json::to_json(&args[0])?)),
+        Func::JsonArray => return Ok(Value::json(args.iter().map(json::to_json).collect::<Result<Vec<_>>>()?.into())),
         Func::JsonObject => {
             let mut o = serde_json::Map::new();
             for pair in args.chunks(2) {
                 let Value::Text(name) = &pair[0] else { return Err(err("json_object() labels must be TEXT")) };
                 o.insert(name.clone(), json::to_json(&pair[1])?);
             }
-            return Ok(Value::Json(o.into()));
+            return Ok(Value::json(o.into()));
         }
         Func::JsonChange(how) => {
             if args[0].is_null() {
@@ -943,7 +943,7 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
             }
             let mut doc = json::document(&args[0])?;
             json::change(&mut doc, &args[1..], how)?;
-            return Ok(Value::Json(doc));
+            return Ok(Value::json(doc));
         }
         Func::JsonText | Func::JsonOutside => {
             return Ok(match &args[0] {
@@ -1189,7 +1189,7 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
                 other => return Err(err(format!("unknown metric {other:?}; metrics: l2, l1, cosine, dot"))),
             })
         }
-        Func::Json => Value::Json(json::document(&args[0])?),
+        Func::Json => Value::json(json::document(&args[0])?),
         Func::JsonExtract => json::extract(&json::document(&args[0])?, &args[1..])?,
         Func::JsonArrow => json::arrow(&json::document(&args[0])?, &args[1], false)?,
         Func::JsonArrowText => json::arrow(&json::document(&args[0])?, &args[1], true)?,
@@ -1206,9 +1206,9 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         Func::JsonValid => Value::Bool(json::document(&args[0]).is_ok()),
         Func::JsonRemove => {
             let mut doc = json::document(&args[0])?;
-            json::remove(&mut doc, &args[1..])?.map_or(Value::Null, |_| Value::Json(doc))
+            json::remove(&mut doc, &args[1..])?.map_or(Value::Null, |_| Value::json(doc))
         }
-        Func::JsonPatch => Value::Json(json::patch(json::document(&args[0])?, &json::document(&args[1])?)),
+        Func::JsonPatch => Value::json(json::patch(json::document(&args[0])?, &json::document(&args[1])?)),
         Func::Coalesce
         | Func::Concat
         | Func::ConcatWs
@@ -1473,8 +1473,8 @@ impl AggState {
             AggKind::Avg => Value::Float(sum() / self.count as f64),
             AggKind::Min | AggKind::Max => self.best.unwrap_or(Value::Null),
             AggKind::Concat => self.text.map_or(Value::Null, Value::Text),
-            AggKind::JsonArray => Value::Json(self.json.into_iter().map(|(_, v)| v).collect::<Vec<_>>().into()),
-            AggKind::JsonObject => Value::Json(self.json.into_iter().collect::<serde_json::Map<_, _>>().into()),
+            AggKind::JsonArray => Value::json(self.json.into_iter().map(|(_, v)| v).collect::<Vec<_>>().into()),
+            AggKind::JsonObject => Value::json(self.json.into_iter().collect::<serde_json::Map<_, _>>().into()),
             AggKind::User => unreachable!("a program's aggregate is run by user::Acc"),
         })
     }
@@ -1521,7 +1521,7 @@ mod tests {
         assert_eq!(cast(Value::Float(2.0), Type::Text).unwrap(), Value::Text("2.0".into()));
         assert_eq!([cast(Value::from("12abc"), Type::Int).unwrap(), cast(Value::Float(1e20), Type::Int).unwrap(), cast(Value::from("1e5"), Type::Int).unwrap()], [Value::Int(12), Value::Int(i64::MAX), Value::Int(1)]);
         assert_eq!([cast(Value::Float(5.0), Type::Numeric).unwrap(), cast(Value::from("5.0"), Type::Numeric).unwrap(), cast(Value::from("2020-01-01"), Type::Numeric).unwrap()], [Value::Float(5.0), Value::Int(5), Value::Int(2020)]);
-        assert_eq!(call(Func::JsonExtract, &[Value::Json(serde_json::json!({"a": [{"b": 5}]})), Value::Text("$.a[0].b".into())]).unwrap(), Value::Int(5));
+        assert_eq!(call(Func::JsonExtract, &[Value::json(serde_json::json!({"a": [{"b": 5}]})), Value::Text("$.a[0].b".into())]).unwrap(), Value::Int(5));
         assert_eq!(call(Func::VectorDistance, &[Value::Vector(vec![0.0, 3.0]), Value::Vector(vec![4.0, 0.0])]).unwrap(), Value::Float(5.0));
     }
 

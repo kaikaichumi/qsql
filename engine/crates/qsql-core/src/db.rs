@@ -44,7 +44,7 @@ use crate::retrieval::{self, Embedder};
 use crate::state::{Layout, OfRow, Op, PreparedChunk, PreparedDoc, Space, SpaceOp, State};
 use crate::sql::OnFail;
 use crate::store::coord::{Coord, OsCoord};
-use crate::table::{Fill, Mark, Overlay, RetrievalDef, TableDef, TableOp, VectorSource, View};
+use crate::table::{Entries, Fill, Mark, Overlay, RetrievalDef, TableDef, TableOp, VectorSource, View};
 use crate::store::io::{FileIo, Io};
 use crate::store::{SparsePages, Store, StoreStats, PAGE, WAL_FRAME_HEADER};
 use crate::text::Analyzer;
@@ -270,16 +270,18 @@ enum LogRef<'a> {
     Row { space: u32, doc_id: &'a str, version: i64, tenant: &'a str, acl: &'a [String], attrs: &'a [AttrValue], chunks: Vec<(u32, u32, &'a [f32])> },
 }
 
-/// One operation of a commit, in the order the commit logs and applies them.
+/// One operation of a commit, in the order the commit logs and applies them. A commit of
+/// rows holds one for each of them, and passes them on several times: a document's operation,
+/// which is some three times as large as a row's, lies apart.
 enum Step {
-    Space(SpaceOp),
+    Space(Box<SpaceOp>),
     Table(TableOp),
 }
 
 /// Choose the partitions of the new chunks of a commit (see `State::plan_partitions`).
 fn plan(state: &State, steps: &mut [Step]) {
     state.plan_partitions(steps.iter_mut().filter_map(|s| match s {
-        Step::Space(o) => Some(o),
+        Step::Space(o) => Some(&mut **o),
         Step::Table(_) => None,
     }));
 }
@@ -291,11 +293,14 @@ struct Prepared {
     /// are made from the rows and the definitions as `steps` leave them. (A commit of rows
     /// alone has nothing here: its documents are among the steps.)
     rows: Vec<LogOp>,
+    /// The index entries of the rows among `steps`, where the transaction that commits
+    /// worked them out (`table::Entries`).
+    entries: Entries,
 }
 
 impl From<Vec<Step>> for Prepared {
     fn from(steps: Vec<Step>) -> Prepared {
-        Prepared { steps, rows: Vec::new() }
+        Prepared { steps, rows: Vec::new(), entries: Entries::default() }
     }
 }
 
@@ -303,7 +308,10 @@ impl From<Vec<Step>> for Prepared {
 /// the state takes its own copy of the rows and the documents, and a large commit used to
 /// lie in memory twice until the last of it was applied.
 fn apply_steps(state: &mut State, commit: Prepared, csn: u64) -> Result<()> {
-    apply_each(state, commit.steps)?;
+    state.tables.take_entries(commit.entries)?;
+    let applied = apply_each(state, commit.steps);
+    state.tables.entries_taken();
+    applied?;
     if !commit.rows.is_empty() {
         let steps = documents_of_rows(state, commit.rows, &HashMap::new())?;
         apply_each(state, planned(state, steps)?)?;
@@ -363,14 +371,71 @@ impl Txn {
 /// they lie. On the way to a frame of 90 MiB (5,000 rows with vectors of 2048) a commit used
 /// to take 286 MiB more: a copy of every operation and a buffer that doubled until it held
 /// them, which was then copied into the frame.
+///
+/// A row that is put or deleted, which is what most commits consist of, is written here as
+/// the bytes it comes to (`row_logged`): the serializer writes a key and a row one byte at a
+/// time, and went through every operation twice, once to learn the frame's size.
 fn encode_frame(steps: &[Step]) -> Vec<u8> {
-    let ops: Vec<LogRef> = steps.iter().map(Core::log_step).collect();
-    let size = postcard::experimental::serialized_size(&ops).expect("in-memory serialization cannot fail");
+    let sized = |s: &Step| match row_logged(s) {
+        Some((_, key, row)) => 2 + varint_len(row_table(s) as u64) + varint_len(key.len() as u64) + key.len() + row.map_or(0, |r| varint_len(r.len() as u64) + r.len()),
+        None => postcard::experimental::serialized_size(&Core::log_step(s)).expect("in-memory serialization cannot fail"),
+    };
+    let size = varint_len(steps.len() as u64) + steps.iter().map(sized).sum::<usize>();
     let mut frame = Vec::with_capacity(WAL_FRAME_HEADER + size);
     frame.resize(WAL_FRAME_HEADER, 0);
-    let frame = postcard::to_extend(&ops, frame).expect("in-memory serialization cannot fail");
+    // a list is its length and then its members
+    varint(&mut frame, steps.len() as u64);
+    for s in steps {
+        match row_logged(s) {
+            Some((kind, key, row)) => {
+                frame.extend_from_slice(&[LOGGED_TABLE, kind]);
+                varint(&mut frame, row_table(s) as u64);
+                for bytes in std::iter::once(key).chain(row) {
+                    varint(&mut frame, bytes.len() as u64);
+                    frame.extend_from_slice(bytes);
+                }
+            }
+            None => frame = postcard::to_extend(&Core::log_step(s), frame).expect("in-memory serialization cannot fail"),
+        }
+    }
     debug_assert_eq!(frame.len(), WAL_FRAME_HEADER + size);
     frame
+}
+
+/// Where `LogOp::Table` stands among the kinds of a logged operation, and `TableOp::Put` and
+/// `TableOp::Delete` among those of a table's: what the log says first of each. (The test
+/// `a_commit_is_logged_as_it_is_replayed` holds them to what the serializer writes.)
+const LOGGED_TABLE: u8 = 6;
+const LOGGED_PUT: u8 = 5;
+const LOGGED_DELETE: u8 = 6;
+
+/// A step that puts or deletes a row: which of the two, its key, and the row that is put.
+fn row_logged(step: &Step) -> Option<(u8, &[u8], Option<&[u8]>)> {
+    match step {
+        Step::Table(TableOp::Put { key, row, .. }) => Some((LOGGED_PUT, key, Some(row))),
+        Step::Table(TableOp::Delete { key, .. }) => Some((LOGGED_DELETE, key, None)),
+        _ => None,
+    }
+}
+
+fn row_table(step: &Step) -> u32 {
+    match step {
+        Step::Table(TableOp::Put { table, .. } | TableOp::Delete { table, .. }) => *table,
+        _ => 0,
+    }
+}
+
+/// A number as the log holds it: seven bits a byte, the low ones first.
+fn varint(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        out.push(x as u8 | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+fn varint_len(x: u64) -> usize {
+    (70 - (x | 1).leading_zeros() as usize) / 7
 }
 
 fn decode<'a, T: Deserialize<'a>>(what: &str, bytes: &'a [u8]) -> Result<T> {
@@ -1173,13 +1238,13 @@ impl Core {
             LogOp::Revoke(d, g) => Op::Revoke(d, g),
             LogOp::Members(p, g) => Op::Members(p, g),
             LogOp::FusionProfile(json) => Op::Profile(json),
-            LogOp::Vectors(space, items) => return Ok(Step::Space(SpaceOp { space, op: Op::Vectors(items) })),
-            LogOp::Failed(space, items, error) => return Ok(Step::Space(SpaceOp { space, op: Op::Failed(items, error) })),
-            LogOp::Retry(space) => return Ok(Step::Space(SpaceOp { space, op: Op::Retry })),
-            LogOp::Meta(space, doc_id, acl, attrs) => return Ok(Step::Space(SpaceOp { space, op: Op::Meta { doc_id, acl, attrs } })),
+            LogOp::Vectors(space, items) => return Ok(Step::Space(Box::new(SpaceOp { space, op: Op::Vectors(items) }))),
+            LogOp::Failed(space, items, error) => return Ok(Step::Space(Box::new(SpaceOp { space, op: Op::Failed(items, error) }))),
+            LogOp::Retry(space) => return Ok(Step::Space(Box::new(SpaceOp { space, op: Op::Retry }))),
+            LogOp::Meta(space, doc_id, acl, attrs) => return Ok(Step::Space(Box::new(SpaceOp { space, op: Op::Meta { doc_id, acl, attrs } }))),
             LogOp::In(..) => return Err(Error::Corrupt("log".into(), "a space operation inside another".into())),
         };
-        Ok(Step::Space(SpaceOp { space, op }))
+        Ok(Step::Space(Box::new(SpaceOp { space, op })))
     }
 
     fn log_step(step: &Step) -> LogRef<'_> {
@@ -1306,7 +1371,7 @@ impl Core {
         if self.in_transaction() {
             return Err(Error::TransactionActive);
         }
-        self.commit_direct(vec![Step::Space(SpaceOp { space, op: Op::Profile(json.map(str::to_string)) })]).map(|_| ())
+        self.commit_direct(vec![Step::Space(Box::new(SpaceOp { space, op: Op::Profile(json.map(str::to_string)) }))]).map(|_| ())
     }
 
     /// The installed fusion profile, as written.
@@ -1674,10 +1739,10 @@ impl Core {
         let settled = (good.len() + bad.len()) as u64;
         let mut steps = Vec::new();
         if !good.is_empty() {
-            steps.push(Step::Space(SpaceOp { space: def.id, op: Op::Vectors(good) }));
+            steps.push(Step::Space(Box::new(SpaceOp { space: def.id, op: Op::Vectors(good) })));
         }
         if !bad.is_empty() {
-            steps.push(Step::Space(SpaceOp { space: def.id, op: Op::Failed(bad, format!("embedding model {model:?}: {error}")) }));
+            steps.push(Step::Space(Box::new(SpaceOp { space: def.id, op: Op::Failed(bad, format!("embedding model {model:?}: {error}")) })));
         }
         self.commit_direct(steps)?;
         self.paced(def.id, |p| {
@@ -1777,7 +1842,7 @@ impl Core {
             let mut analyzers = HashMap::new();
             analyzers.insert(def.id, Analyzer::by_name(&def.analyzer)?);
             analyze_all(puts(&mut ops, &analyzers));
-            let mut steps: Vec<Step> = ops.into_iter().map(Step::Space).collect();
+            let mut steps: Vec<Step> = ops.into_iter().map(|o| Step::Space(Box::new(o))).collect();
             steps.push(Step::Table(TableOp::Filled { id: def.id, after: last.or(after), rows: rows + n, done }));
             self.commit_locked(steps)?;
             self.paced(def.id, |p| {
@@ -1840,7 +1905,7 @@ impl Core {
             self.check_writable()?;
             return Err(Error::Invalid("this database is a read-only replica".into()));
         }
-        self.commit_direct(vec![Step::Space(SpaceOp { space, op: Op::Retry })])?;
+        self.commit_direct(vec![Step::Space(Box::new(SpaceOp { space, op: Op::Retry }))])?;
         self.outages.lock().unwrap().remove(&space);
         self.wake();
         Ok(())
@@ -2316,9 +2381,10 @@ impl Core {
         // the file's write transaction goes back once this commit is published, however
         // this ends
         let _txn_end = TxnEnd(self);
-        let mut steps: Vec<Step> = ops.into_iter().map(|op| Step::Space(SpaceOp { space: 0, op })).collect();
+        let mut steps: Vec<Step> = ops.into_iter().map(|op| Step::Space(Box::new(SpaceOp { space: 0, op }))).collect();
         // what is temporary is not logged, and a transaction of nothing else is no commit
-        let all = overlay.into_ops();
+        let catalog = overlay.catalog.version();
+        let (all, mut entries) = overlay.into_parts();
         let (temp, lasting): (Vec<TableOp>, Vec<TableOp>) = if all.iter().any(TableOp::is_temp) { all.into_iter().partition(TableOp::is_temp) } else { (Vec::new(), all) };
         if !temp.is_empty() {
             let mut state = self.state.write().unwrap();
@@ -2337,12 +2403,16 @@ impl Core {
         let csn = {
             let st = self.state.read().unwrap();
             let csn = st.csn + 1;
+            // (the entries are those of the tables as the transaction knew them)
+            if st.tables.catalog.version() != catalog {
+                entries = Entries::default();
+            }
             // a row's document carries the number of the commit that wrote it
             steps.extend(derived.into_iter().map(|mut o| {
                 if let Op::Put(d) = &mut o.op {
                     d.version = csn as i64;
                 }
-                Step::Space(o)
+                Step::Space(Box::new(o))
             }));
             plan(&st, &mut steps);
             csn
@@ -2351,7 +2421,7 @@ impl Core {
             let _p = span(P::LogEncode);
             encode_frame(&steps)
         };
-        self.append_and_apply(csn, frame, steps.into())?;
+        self.append_and_apply(csn, frame, Prepared { entries, ..steps.into() })?;
         if waiting {
             self.wake();
         }
@@ -3405,7 +3475,7 @@ fn prepare_logged(state: &State, csn: u64, payload: &[u8]) -> Result<Prepared> {
         steps.push(Core::replay_step(state, &mut fresh, op)?);
     }
     steps.extend(of_rows);
-    Ok(Prepared { steps: planned(state, steps)?, rows })
+    Ok(Prepared { steps: planned(state, steps)?, rows, entries: Entries::default() })
 }
 
 /// The steps with the partitions of their chunks chosen.
@@ -3432,11 +3502,12 @@ fn documents_of_rows(state: &State, rows: Vec<LogOp>, written: &HashMap<(u32, &[
             Ok(PreparedChunk { ordinal: i as u32, text: piece.to_string(), at: Some((from, len)), vector: vector.clone().unwrap_or(own), terms: Default::default(), len: 0, part: NONE })
         });
         let chunks = chunks.collect::<Result<_>>()?;
-        steps.push(Step::Space(SpaceOp { space, op: Op::Put(PreparedDoc { doc_id, version, tenant, acl, attrs, chunks, of_row: OfRow::Texts }) }));
+        steps.push(Step::Space(Box::new(SpaceOp { space, op: Op::Put(PreparedDoc { doc_id, version, tenant, acl, attrs, chunks, of_row: OfRow::Texts }) })));
     }
     let mut docs = Vec::new();
     for s in &mut steps {
-        if let Step::Space(SpaceOp { space, op: Op::Put(d) }) = s {
+        let Step::Space(o) = s else { continue };
+        if let SpaceOp { space, op: Op::Put(d) } = &mut **o {
             if d.of_row != OfRow::Nothing {
                 docs.push((d, state.space(*space)?.analyzer));
             }
@@ -3558,10 +3629,133 @@ pub(crate) fn prepare_chunk(analyzer: Analyzer, ordinal: u32, text: String, vect
 mod tests {
     use super::*;
 
+    /// A commit holds one of these for every row it writes, and hands each on several times
+    /// before the row is in its table. (They were 288 bytes while a table's whole definition
+    /// lay in the operation that creates it: a third of the time of a commit of short rows
+    /// went into moving them.)
+    #[test]
+    fn what_a_commit_holds_for_a_row_is_small() {
+        let (op, step) = (std::mem::size_of::<TableOp>(), std::mem::size_of::<Step>());
+        assert!(op <= 72 && step <= 72, "TableOp {op}, Step {step}");
+    }
+
     /// What a commit writes to the log is what a replay reads: one of every operation, as
     /// the commit holds it (`LogRef`, which borrows) and as the replay decodes it (`LogOp`),
     /// are the same bytes, and those bytes come back as the operations they were. The frame
     /// is as long as it was sized, and its payload begins behind the header's room.
+    /// The index entries a transaction worked out are what its commit gives the tables
+    /// (`Tables::take_entries`), and they are those its rows say: after every commit each
+    /// index is held against the rows (`check`), and a database that replays the log, which
+    /// works the entries out of the rows, answers the same through every index.
+    #[test]
+    fn the_entries_a_transaction_hands_on_are_those_of_its_rows() {
+        use crate::store::io::{Io, SimIo};
+        use crate::Value;
+        let options = |io: &Arc<SimIo>| {
+            let io: Arc<dyn Io> = io.clone();
+            Options { io: Some(io), manual_embedding: true, checkpoint_bytes: Some(1 << 40), ..Options::default() }
+        };
+        let io = Arc::new(SimIo::new());
+        let schema = Schema { dim: 4, attrs: Vec::new(), analyzer: "zh_tw".into(), stats_scope: StatsScope::Tenant };
+        let db = Database::create_with("t.qsql", schema, options(&io)).unwrap();
+        db.sql(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL);
+             CREATE INDEX ta ON t (a);
+             CREATE UNIQUE INDEX tb ON t (b);
+             CREATE INDEX tc ON t (c) WHERE a % 3 = 0;
+             CREATE INDEX tl ON t (lower(b), a);
+             CREATE TABLE w (k TEXT, n INTEGER, v TEXT, PRIMARY KEY (k, n)) WITHOUT ROWID;
+             CREATE INDEX wv ON w (v);
+             CREATE TABLE plain (id INTEGER PRIMARY KEY, x TEXT)",
+            &[],
+        )
+        .unwrap();
+        let answers = |db: &Database| -> Vec<Vec<Vec<Value>>> {
+            [
+                "SELECT id, a, b, c FROM t ORDER BY id",
+                "SELECT a, id FROM t WHERE a >= -1000 ORDER BY a, id",
+                "SELECT b, id FROM t WHERE b >= '' ORDER BY b",
+                "SELECT c, id FROM t WHERE a % 3 = 0 AND c > -1000 ORDER BY c, id",
+                "SELECT lower(b), a, id FROM t WHERE lower(b) >= '' ORDER BY lower(b), a, id",
+                "SELECT k, n, v FROM w ORDER BY k, n",
+                "SELECT v, k, n FROM w WHERE v >= '' ORDER BY v, k, n",
+                "SELECT count(*) FROM plain",
+            ]
+            .iter()
+            .map(|q| db.sql(q, &[]).unwrap_or_else(|e| panic!("{q}: {e}")).pop().unwrap().rows)
+            .collect()
+        };
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let int = |n: u64| Value::Int(n as i64);
+        let text = |n: u64| Value::Text(format!("B{n:04}"));
+        for round in 0..60 {
+            db.begin().unwrap();
+            if round % 6 == 0 {
+                // many rows in the order of their keys, their indexed values scattered
+                // (after the numbers the table gave by itself; texts no other row has)
+                let Value::Int(top) = db.sql("SELECT coalesce(max(id), 0) FROM t", &[]).unwrap()[0].rows[0][0] else { panic!("a number") };
+                let next = (top as u64 + 1).max(1000);
+                let rows: Vec<Vec<Value>> = (0..400).map(|i| vec![int(next + i), int(rand(50)), Value::Text(format!("u{:07}", (next + i) * 7919 % 1_000_003)), Value::Float(rand(1000) as f64 / 8.0)]).collect();
+                assert_eq!(db.sql_many(None, "INSERT INTO t VALUES (?, ?, ?, ?)", &rows).unwrap(), 400);
+            }
+            for _ in 0..1 + rand(40) {
+                // (a statement that fails takes back what it did, and the transaction goes on)
+                let _ = match rand(12) {
+                    0..=3 => db.sql("INSERT OR REPLACE INTO t VALUES (?, ?, ?, ?)", &[int(rand(300)), int(rand(50)), text(rand(400)), Value::Float(rand(1000) as f64 / 8.0)]),
+                    4 => db.sql("INSERT INTO t (a, b, c) VALUES (?, ?, 1.5), (?, ?, NULL), (?, ?, 2.5)", &[int(rand(50)), text(rand(400)), Value::Null, text(rand(400)), int(rand(50)), text(rand(400))]),
+                    5 => db.sql("UPDATE t SET a = ?, c = c + 1 WHERE id = ?", &[int(rand(50)), int(rand(300))]),
+                    6 => db.sql("UPDATE OR REPLACE t SET b = ? WHERE id = ?", &[text(rand(400)), int(rand(300))]),
+                    7 => db.sql("UPDATE t SET b = lower(b) WHERE a = ?", &[int(rand(50))]),
+                    8 => db.sql("DELETE FROM t WHERE id BETWEEN ? AND ?", &{
+                        let from = rand(300);
+                        [int(from), int(from + rand(6))]
+                    }),
+                    9 => db.sql("INSERT OR REPLACE INTO w VALUES (?, ?, ?)", &[text(rand(20)), int(rand(8)), text(rand(30))]),
+                    10 => db.sql("UPDATE w SET v = ? WHERE k = ?", &[text(rand(30)), text(rand(20))]),
+                    _ => db.sql("DELETE FROM w WHERE n = ? AND k > ?", &[int(rand(8)), text(rand(20))]),
+                };
+            }
+            if round % 7 == 3 {
+                // a row that is put and taken away again, and one put back as it was
+                db.sql("SAVEPOINT s; INSERT OR REPLACE INTO t VALUES (7, 1, 'gone', 0.5); DELETE FROM t WHERE id = 7; INSERT INTO plain (x) VALUES ('p')", &[]).unwrap();
+                db.sql("INSERT OR REPLACE INTO t VALUES (8, 2, 'kept', 0.25); DELETE FROM t WHERE id = 8; INSERT INTO t VALUES (8, 2, 'kept', 0.25)", &[]).unwrap();
+                if round % 2 == 0 {
+                    db.sql("ROLLBACK TO s", &[]).unwrap();
+                }
+                db.sql("RELEASE s", &[]).unwrap();
+            }
+            if round % 10 == 9 {
+                db.rollback().unwrap();
+            } else {
+                db.commit().unwrap();
+            }
+            db.check().unwrap_or_else(|e| panic!("round {round}: {e}"));
+            if round % 13 == 5 {
+                db.checkpoint().unwrap();
+            }
+        }
+        let taken = db.state.read().unwrap().tables.taken;
+        assert!(taken >= 50, "the commits of rows handed their entries on: {taken}");
+        let mine = answers(&db);
+        assert!(mine[0].len() > 2000 && mine[5].len() >= 10, "{} and {} rows", mine[0].len(), mine[5].len());
+        // the log since the last checkpoint, replayed by another database
+        let copy = Arc::new(SimIo::from_image(io.image()));
+        let replayed = Database::open_with("t.qsql", options(&copy)).unwrap();
+        assert_eq!(replayed.state.read().unwrap().tables.taken, 0);
+        replayed.check().unwrap();
+        assert_eq!(answers(&replayed), mine);
+        // and a commit that changes the schema hands nothing on
+        db.sql("BEGIN; INSERT INTO t VALUES (99999, 1, 'last', 1.0); CREATE INDEX tx ON t (c, a); INSERT INTO t VALUES (99998, 2, 'last but one', 2.0); COMMIT", &[]).unwrap();
+        assert_eq!(db.state.read().unwrap().tables.taken, taken);
+        db.check().unwrap();
+    }
+
     #[test]
     fn a_commit_is_logged_as_it_is_replayed() {
         let vector = |n: usize| (0..n).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<f32>>();
@@ -3579,9 +3773,9 @@ mod tests {
         let of_row = |of_row: OfRow| {
             let mut d = doc("c");
             d.chunks.iter_mut().zip([(0, 18), (19, 0), (4, 5)]).for_each(|(c, at)| c.at = Some(at));
-            Step::Space(SpaceOp { space: 9, op: Op::Put(PreparedDoc { of_row, ..d }) })
+            Step::Space(Box::new(SpaceOp { space: 9, op: Op::Put(PreparedDoc { of_row, ..d }) }))
         };
-        let space = |space: u32, op: Op| Step::Space(SpaceOp { space, op });
+        let space = |space: u32, op: Op| Step::Space(Box::new(SpaceOp { space, op }));
         let steps = vec![
             space(0, Op::Put(doc("a"))),
             space(0, Op::Delete("a".into())),
@@ -3592,6 +3786,12 @@ mod tests {
             space(0, Op::Profile(None)),
             Step::Table(TableOp::Put { table: 3, key: vec![1, 2, 3], row: (0..=255).collect() }),
             Step::Table(TableOp::Delete { table: 3, key: vec![9] }),
+            // (numbers and lengths of one byte, of several, and nothing at all)
+            Step::Table(TableOp::Put { table: u32::MAX, key: Vec::new(), row: Vec::new() }),
+            Step::Table(TableOp::Put { table: 1 << 14, key: vec![0x80; 127], row: vec![0xFF; 128] }),
+            Step::Table(TableOp::Put { table: 127, key: vec![7; 128], row: vec![1; 70_000] }),
+            Step::Table(TableOp::Delete { table: 128, key: vec![0; 300] }),
+            Step::Table(TableOp::Delete { table: 0, key: Vec::new() }),
             Step::Table(TableOp::DropTable(4)),
             Step::Table(TableOp::Filled { id: 5, after: Some(vec![7, 7]), rows: 1 << 40, done: true }),
             space(9, Op::Put(doc("b"))),
@@ -3619,14 +3819,30 @@ mod tests {
         assert!(matches!(&logged[0], LogOp::Put { doc_id, version: 7, chunks, .. } if doc_id == "a" && chunks.len() == 3 && chunks[2] == (2, "third".to_string(), vector(300))));
         assert!(matches!(&logged[6], LogOp::FusionProfile(None)));
         assert!(matches!(&logged[7], LogOp::Table(TableOp::Put { table: 3, row, .. }) if row.len() == 256));
-        assert!(matches!(&logged[11], LogOp::In(9, inner) if matches!(&**inner, LogOp::Put { doc_id, .. } if doc_id == "b")));
-        assert!(matches!(&logged[16], LogOp::Members(p, g) if p == "bob" && g.is_empty()));
-        assert!(matches!(&logged[17], LogOp::Vectors(9, items) if items.len() == 2 && items[0].3 == vector(4)));
-        assert!(matches!(&logged[19], LogOp::Retry(9)));
-        assert!(matches!(&logged[20], LogOp::Meta(9, d, acl, attrs) if d == "b" && acl.len() == 1 && attrs.len() == 1));
+        assert!(matches!(&logged[9], LogOp::Table(TableOp::Put { table: u32::MAX, key, row }) if key.is_empty() && row.is_empty()));
+        assert!(matches!(&logged[10], LogOp::Table(TableOp::Put { table: 16384, key, row }) if *key == vec![0x80; 127] && *row == vec![0xFF; 128]));
+        assert!(matches!(&logged[11], LogOp::Table(TableOp::Put { table: 127, key, row }) if key.len() == 128 && *row == vec![1; 70_000]));
+        assert!(matches!(&logged[12], LogOp::Table(TableOp::Delete { table: 128, key }) if *key == vec![0; 300]));
+        assert!(matches!(&logged[13], LogOp::Table(TableOp::Delete { table: 0, key }) if key.is_empty()));
+        // and the serializer writes each of them as the commit did, on its own too
+        for s in &steps {
+            let alone = encode_frame(std::slice::from_ref(s));
+            assert_eq!(alone[WAL_FRAME_HEADER..], postcard::to_allocvec(&vec![Core::log_step(s)]).unwrap()[..]);
+        }
+        for x in [0u64, 1, 127, 128, 16383, 16384, (1 << 21) - 1, 1 << 21, u32::MAX as u64, 1 << 35, u64::MAX] {
+            let mut out = Vec::new();
+            varint(&mut out, x);
+            assert_eq!(out, postcard::to_allocvec(&x).unwrap(), "{x}");
+            assert_eq!(varint_len(x), out.len(), "{x}");
+        }
+        assert!(matches!(&logged[16], LogOp::In(9, inner) if matches!(&**inner, LogOp::Put { doc_id, .. } if doc_id == "b")));
+        assert!(matches!(&logged[21], LogOp::Members(p, g) if p == "bob" && g.is_empty()));
+        assert!(matches!(&logged[22], LogOp::Vectors(9, items) if items.len() == 2 && items[0].3 == vector(4)));
+        assert!(matches!(&logged[24], LogOp::Retry(9)));
+        assert!(matches!(&logged[25], LogOp::Meta(9, d, acl, attrs) if d == "b" && acl.len() == 1 && attrs.len() == 1));
 
-        assert!(matches!(&logged[21], LogOp::Row { space: 9, doc_id, chunks, .. } if doc_id == "c" && chunks[0] == (0, 18, vector(5)) && chunks[2] == (4, 5, vector(300))));
-        assert!(matches!(&logged[22], LogOp::Row { space: 9, chunks, .. } if *chunks == [(0, 18, vec![]), (19, 0, vec![]), (4, 5, vec![])]));
+        assert!(matches!(&logged[26], LogOp::Row { space: 9, doc_id, chunks, .. } if doc_id == "c" && chunks[0] == (0, 18, vector(5)) && chunks[2] == (4, 5, vector(300))));
+        assert!(matches!(&logged[27], LogOp::Row { space: 9, chunks, .. } if *chunks == [(0, 18, vec![]), (19, 0, vec![]), (4, 5, vec![])]));
 
         // every kind of operation there is has been through it: a new kind does not compile
         // here until it is named, and fails until the commit above writes one

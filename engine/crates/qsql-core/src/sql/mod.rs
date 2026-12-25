@@ -115,8 +115,10 @@ pub struct Rows {
     pub rows: Vec<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
+    /// (Apart from the result: the plan of a `retrieve()` is some 400 bytes, and every
+    /// statement hands its result on, also the one that writes a row and says how many.)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Plan>,
+    pub plan: Option<Box<Plan>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eligible: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,7 +583,7 @@ fn arg_text(args: &[Value], i: usize, what: &str) -> Result<String> {
 
 fn call(db: &Database, name: &str, args: &[Value], read: &dyn Fn(&dyn Fn(&Ctx) -> Result<Rows>) -> Result<Rows>) -> Result<Rows> {
     match name {
-        "status" => Ok(Rows::one(&["status"], vec![Value::Json(serde_json::to_value(db.status()).unwrap_or_default())])),
+        "status" => Ok(Rows::one(&["status"], vec![Value::json(serde_json::to_value(db.status()).unwrap_or_default())])),
         "tables" => read(&|cx| Ok(exec::tables(cx))),
         // with a second argument: in that retrieval index
         "chunk_text" if args.len() > 1 => {

@@ -371,9 +371,12 @@ fn groups(def: &RetrievalDef, table: &TableDef, v: &Value) -> Result<Vec<String>
         Value::Null => Vec::new(),
         Value::Text(t) if t.is_empty() => Vec::new(),
         Value::Text(t) => vec![t.clone()],
-        Value::Json(serde_json::Value::Array(a)) => a.iter().map(|g| g.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<_>>()?,
-        Value::Json(serde_json::Value::Null) => Vec::new(),
-        Value::Json(serde_json::Value::String(t)) => vec![t.clone()],
+        Value::Json(j) => match &**j {
+            serde_json::Value::Array(a) => a.iter().map(|g| g.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<_>>()?,
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::String(t) => vec![t.clone()],
+            _ => return Err(bad()),
+        },
         _ => return Err(bad()),
     };
     out.sort();

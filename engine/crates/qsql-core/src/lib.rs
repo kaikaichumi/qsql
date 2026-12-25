@@ -11,6 +11,7 @@ pub mod ann;
 pub mod bitmap;
 mod calibration;
 pub mod db;
+mod delta;
 mod dict;
 pub mod dst;
 pub mod error;

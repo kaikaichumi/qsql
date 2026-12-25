@@ -109,8 +109,8 @@ fn articles(db: &Database) {
     let row = |id: i64, title: &str, body: &str, dept: &str, year: i64, price: f64, author: i64, groups: Value, org: &str| {
         db.sql(insert, &[Value::Int(id), Value::Text(title.into()), Value::Text(body.into()), Value::Text(dept.into()), Value::Int(year), Value::Float(price), Value::Int(author), groups, Value::Text(org.into())]).unwrap();
     };
-    row(1, "颱風假規定", "颱風來襲時，停班停課的標準由地方政府公告。", "hr", 2023, 10.0, 1, Value::Json(serde_json::json!(["staff"])), "a");
-    row(2, "所得稅申報", "所得稅申報期限為每年五月，逾期將加徵滯納金。", "finance", 2024, 250.0, 2, Value::Json(serde_json::json!(["finance", "staff"])), "a");
+    row(1, "颱風假規定", "颱風來襲時，停班停課的標準由地方政府公告。", "hr", 2023, 10.0, 1, Value::json(serde_json::json!(["staff"])), "a");
+    row(2, "所得稅申報", "所得稅申報期限為每年五月，逾期將加徵滯納金。", "finance", 2024, 250.0, 2, Value::json(serde_json::json!(["finance", "staff"])), "a");
     row(3, "颱風災害補助", "颱風造成的災害損失可以申請補助。", "finance", 2022, 80.0, 2, Value::Null, "b");
 }
 
@@ -186,12 +186,12 @@ fn a_table_is_searchable_by_text_in_the_transaction_that_writes_it() {
     db.sql("UPDATE articles SET price = 5, author = 1 WHERE id = 2", &[]).unwrap();
     assert_eq!(version(&db), before);
     // a FILTER column or who may see the row: changed in place, the chunks are not derived again
-    db.sql("UPDATE articles SET year = 2030, groups = $1 WHERE id = 2", &[Value::Json(serde_json::json!(["board"]))]).unwrap();
+    db.sql("UPDATE articles SET year = 2030, groups = $1 WHERE id = 2", &[Value::json(serde_json::json!(["board"]))]).unwrap();
     assert_eq!(version(&db), before);
     assert_eq!(ints(&db, "SELECT id FROM retrieve(art, text => '所得稅') WHERE year = 2030", &[]), [2]);
     assert!(ints(&db, "SELECT id FROM retrieve(art, text => '所得稅') WHERE year = 2024", &[]).is_empty());
     assert!(ints(&db, "SELECT id FROM retrieve(art, text => '所得稅') AS PRINCIPAL 'amy'", &[]).is_empty(), "amy is in finance, the row is now the board's");
-    db.sql("UPDATE articles SET groups = $1 WHERE id = 2", &[Value::Json(serde_json::json!(["finance", "staff"]))]).unwrap();
+    db.sql("UPDATE articles SET groups = $1 WHERE id = 2", &[Value::json(serde_json::json!(["finance", "staff"]))]).unwrap();
     assert_eq!(ints(&db, "SELECT id FROM retrieve(art, text => '所得稅') AS PRINCIPAL 'amy'", &[]), [2]);
     // the tenant decides the statistics a chunk is scored with: that rewrites the document
     db.sql("UPDATE articles SET org = 'c' WHERE id = 2", &[]).unwrap();

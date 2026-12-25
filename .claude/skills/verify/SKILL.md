@@ -74,11 +74,16 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   (`outcome: None | 'no such table: main.t1'`): writes to a table of which a reference
   or a trigger names a table that was dropped, which SQLite refuses only where the
   statement checks a key it can meet a row by (`tests/sql/fkey.test`, its last block).
-  Two kinds are left, one database in some 3,000 each (ROADMAP.md): `error: 'no such
+  Three kinds are left, one database in some 3,000 each (ROADMAP.md): `error: 'no such
   table: main.t1' | 'no such table: main.t3'`, both refuse and name another of two
-  tables that are gone; and an `UPDATE OR REPLACE` that Qsql refuses and SQLite does
+  tables that are gone; an `UPDATE OR REPLACE` that Qsql refuses and SQLite does
   not, where a unique index is partial or holds a generated column and the UPDATE sets
-  nothing that index reads.
+  nothing that index reads; and the other way round, `outcome: None | 'no such table:
+  main.t1'` for an `UPDATE OR REPLACE` after the table it refers to was dropped (seed
+  50654 of 50040 to 53039, the same with the build before; both SQLite versions refuse).
+  `funcfuzz.py` has one that is not among its `KNOWN` yet: `julianday(5, 'utc')` and
+  `'localtime'` of a day number thousands of years back, where both SQLite versions
+  apply the machine's offset and Qsql leaves the number as it is (seed 9921).
 - `qsql.dbapi2` beside `sqlite3`: the same script run with each module prints the same
   (rows, `description`, `rowcount`, `lastrowid`, the class and words of every exception,
   and since 0.14.0 `sqlite_errorcode`/`sqlite_errorname` of a violated constraint: 2067,
@@ -94,17 +99,41 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   `BAD: []`, and the sizes it prints (4,194,304 to 2,424,832 bytes; 3,702,784 to
   2,850,816).
 - Bulk inserts (0.14.0: rows that come in the order of their keys are not looked for
-  before they are written, a commit hands its rows to the table without copying them):
-  100,000 rows of four columns through `executemany` into a table without an index, some
-  560,000 rows a second where the build before gave 430,000 (sqlite3: 1.3 million); with
-  two indexes 250,000 (sqlite3: 210,000) when the indexed values come scattered; when they
-  come nearly in order (`a = i * 3 % 1000`, `b = 'name' || i`) 290,000 against sqlite3's
-  430,000 to 490,000, so say which data a figure is of. Rows that do not come in order, rows that are
+  before they are written and lie one behind the other in what a transaction and a table
+  hold in memory; a commit hands its rows to the table without copying them, and the
+  entries its statements worked out for the indexes as they are, where a replay, a replica
+  and another process work them out of the rows). 100,000 rows of four columns through
+  `executemany`, beside sqlite3 3.49.1 on the same day (2026-12-25): without an index
+  970,000 rows a second where the build before gave 600,000 (sqlite3: 1.3 to 1.4
+  million); with two indexes whose values come nearly in order (`a = i * 3 % 1000`,
+  `b = 'name' || i`) 550,000 where the build before gave 290,000 (sqlite3: 500,000);
+  `qsql-at bench relational`, 5,000 rows a transaction with two indexes of scattered
+  values, 260,000 to 340,000 (sqlite3 in WAL mode: 170,000 to 210,000). Say which data a
+  figure is of, and of which day: the same builds gave half of it an hour later, with the
+  machine busy. Rows that do not come in order, rows that are
   there already (`INSERT OR REPLACE`, `ON CONFLICT`), rows after a `DELETE` of the last
   ones, and AUTOINCREMENT after `sqlite_sequence` was set back must answer as before:
   `writefuzz.py` against SQLite with a build that has debug assertions on
   (`RUSTFLAGS="-C debug-assertions=on"`) asserts that no row was there where none was
-  looked for.
+  looked for, and that every index holds what the rows say after a commit handed its
+  entries on (`Tables::handed_right`). `cargo test -p qsql-core --lib the_entries` holds
+  the latter against a replayed log; with that flag and `--release` the whole of `cargo
+  test -p qsql-core` runs about as fast as without it (`tests/vectors.rs` used to stop
+  there at an overflow of its own arithmetic, and wraps on purpose now).
+  `check()` holds every index of a table against its rows since then, so every flow that
+  ends in `check()` asks this too.
+- Reading what a commit left in memory (`flows/reads_as_loaded.py DIR`, with the build
+  under test and the build before in turn): queries by key, through an index, over an
+  index range, a GROUP BY and a join on 200,000 rows that were loaded and not yet
+  checkpointed, then the same after `checkpoint()`, beside sqlite3. A change to what a
+  table or a transaction holds in memory (`src/delta.rs`) shows here and nowhere else:
+  the first version of the run of entries was searched from its middle, and reading a row
+  by its key from 200,000 that had just been loaded took 1.3 times what the tree had
+  taken, a row through an index 1.6 to 2 times, while every figure after a checkpoint,
+  every test and `bench relational` on a busy machine said nothing. Searched from where
+  the key is likely to be, the same reads take 0.8 of what the tree took (by key 44.5 to
+  37 ms for 20,000, through an index 48 to 35 ms for 5,000, an index range 95 to 67 ms
+  for 2,000; the engine alone, the two builds in turn three times on a quiet machine).
 - qsql-server: `GET /health`, `POST /db/NAME`, SQL with `?` params, sessions
   (`X-Qsql-Session`: other session's write -> 409), `--embedder NAME=MODEL,DIM,URL` with
   `QSQL_EMBEDDER_KEY` (endpoint sees `Bearer <key>`; the key must not appear in the server's
@@ -521,6 +550,7 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
 | `processes.py DIR [ROUNDS] [SEED]` | several processes on one file: reads and writes across them, a held transaction, writers killed at random |
 | `upgrade.py FIXTURE DIR` | a file of 0.13.0 under what this version added, then `VACUUM` |
+| `reads_as_loaded.py DIR [ROUNDS]` | queries on rows that were loaded and not yet checkpointed, and after a checkpoint, beside sqlite3: run it with two builds in turn |
 | `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a Python process that reads and writes beside the server, a replica that follows, `VACUUM`, both killed and started |
 | `log_after_restart.py EXE DIR STEPS` | what a primary hands out of its log around a kill |
 | `restart_under_load.py PRIMARY REPLICA DIR [ROUNDS] [SEED] [CHECKPOINT_BYTES]` | a primary ended while clients write, round after round, and what becomes of its replica |
@@ -618,6 +648,10 @@ A budget of `-` names none. Run them with `-X utf8`.
   until it was stopped; it could not be shown. The test now hands every port out
   once, waits for the server's own line, and prints what a server said when a request
   to it fails; a server's output goes to a file for that, as said above.
+- `bindings/node/build/qsql.node` is built by hand (`node scripts/build.js` in
+  `bindings/node`) and is in no commit: the Python tests run docs/node.md with whatever
+  lies there, and one from before the last change to `engine/crates/qsql-node` fails them
+  (`TypeError: native.aggregate is not a function`). An export has none, and skips them.
 - `cargo test` links qsql-server again: give it a `CARGO_TARGET_DIR` of its own, or it
   fails with "failed to remove file ... qsql-server.exe" while a probe has that server
   running, and replaces the program the flows were driven with.

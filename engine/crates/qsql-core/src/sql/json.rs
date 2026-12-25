@@ -114,7 +114,7 @@ pub fn text(j: &Json) -> String {
 /// The document an argument holds.
 pub fn document(v: &Value) -> Result<Json> {
     match v {
-        Value::Json(j) => Ok(j.clone()),
+        Value::Json(j) => Ok((**j).clone()),
         Value::Text(t) => serde_json::from_str(t).map_err(|e| err(format!("malformed JSON ({e})"))),
         Value::Int(_) | Value::Float(_) | Value::Bool(_) => to_json(v),
         other => Err(err(format!("JSON is expected, got {}", other.type_name()))),
@@ -131,7 +131,7 @@ pub fn to_json(v: &Value) -> Result<Json> {
         Value::Float(f) => Json::from(*f + 0.0),
         Value::Text(t) => Json::from(t.as_str()),
         Value::Vector(x) => Json::from(x.iter().map(|c| *c as f64).collect::<Vec<f64>>()),
-        Value::Json(j) => j.clone(),
+        Value::Json(j) => (**j).clone(),
         Value::Blob(_) => return Err(err("JSON cannot hold a BLOB; use hex() or CAST it to TEXT")),
     })
 }
@@ -144,7 +144,7 @@ pub fn to_value(j: &Json) -> Value {
         Json::Bool(b) => Value::Bool(*b),
         Json::Number(n) => n.as_i64().map(Value::Int).unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(0.0))),
         Json::String(s) => Value::Text(s.clone()),
-        other => Value::Json(other.clone()),
+        other => Value::json(other.clone()),
     }
 }
 
@@ -167,7 +167,7 @@ pub fn extract(doc: &Json, paths: &[Value]) -> Result<Value> {
         let Some(path) = path_of(p)? else { return Ok(Value::Null) };
         out.push(find(doc, &steps(path)?).cloned().unwrap_or(Json::Null));
     }
-    Ok(Value::Json(Json::Array(out)))
+    Ok(Value::json(Json::Array(out)))
 }
 
 /// `doc -> step` and `doc ->> step` (`as_text`): the step is a path, a name or a position.
@@ -181,7 +181,7 @@ pub fn arrow(doc: &Json, step: &Value, as_text: bool) -> Result<Value> {
     };
     let Some(found) = find(doc, &steps) else { return Ok(Value::Null) };
     Ok(if !as_text {
-        Value::Json(found.clone())
+        Value::json(found.clone())
     } else {
         match to_value(found) {
             Value::Json(j) => Value::Text(text(&j)),

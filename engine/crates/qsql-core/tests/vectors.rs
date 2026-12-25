@@ -88,7 +88,7 @@ fn the_same(db: &Database, model: &Model, x: &mut u64, when: &str) {
 #[test]
 fn rows_and_indexes_keep_their_vectors_through_everything() {
     for (seed, budget) in [(1u64, None), (2, Some(4 << 20)), (3, None), (4, Some(4 << 20))] {
-        let mut x = seed * 0x9E37_79B9_7F4A_7C15 + 1;
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 1;
         let mut io = Arc::new(SimIo::new());
         let mut db = Database::create_with("v", schema(), options(&io, budget)).unwrap();
         db.sql(&format!("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT NOT NULL, n INTEGER, v VECTOR({DIM}))"), &[]).unwrap();

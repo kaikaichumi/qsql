@@ -4904,7 +4904,7 @@ impl<'a> Ctx<'a> {
             row[R_GENERATION] = Value::Int(r.generation as i64);
             if used[R_DETAILS] {
                 if let Some(d) = &h.details {
-                    row[R_DETAILS] = Value::Json(serde_json::to_value(d).unwrap_or_default());
+                    row[R_DETAILS] = Value::json(serde_json::to_value(d).unwrap_or_default());
                 }
             }
             if stored {
@@ -5629,7 +5629,7 @@ pub fn query(cx: &Ctx, q: &Query, kept: &KeptPlan) -> Result<Rows> {
     }
     if let Some(r) = cx.retrieval.borrow_mut().take() {
         out.strategy = Some(r.strategy);
-        out.plan = Some(r.plan);
+        out.plan = Some(Box::new(r.plan));
         out.eligible = Some(r.eligible);
         out.estimated_recall = Some(r.estimated_recall);
         out.fallback = r.fallback;
@@ -5645,13 +5645,13 @@ pub fn explain(cx: &Ctx, q: &Query) -> Result<Rows> {
     let rows = cx.run(&plan, &cx.root())?;
     let mut steps = cx.steps.borrow_mut().take().unwrap_or_default();
     steps.push(format!("result: {} row(s)", rows.len()));
-    let steps_json = Value::Json(serde_json::Value::from(steps.clone()));
+    let steps_json = Value::json(serde_json::Value::from(steps.clone()));
     match cx.retrieval.borrow_mut().take() {
         Some(r) => Ok(Rows {
             columns: ["strategy", "plan", "eligible", "estimated_recall", "steps"].iter().map(|c| c.to_string()).collect(),
-            rows: vec![vec![Value::Text(r.strategy.clone()), Value::Json(serde_json::to_value(&r.plan).unwrap_or_default()), Value::Int(r.eligible as i64), Value::Float(r.estimated_recall), steps_json]],
+            rows: vec![vec![Value::Text(r.strategy.clone()), Value::json(serde_json::to_value(&r.plan).unwrap_or_default()), Value::Int(r.eligible as i64), Value::Float(r.estimated_recall), steps_json]],
             strategy: Some(r.strategy),
-            plan: Some(r.plan),
+            plan: Some(Box::new(r.plan)),
             eligible: Some(r.eligible),
             estimated_recall: Some(r.estimated_recall),
             fallback: r.fallback,
@@ -5700,7 +5700,7 @@ fn why_not_bound(cx: &Ctx, plan: &Plan, chunk: impl FnOnce(&PRetrieve) -> Result
     let w = cx.db().why_not_in(cx.st().space(r.space)?, &search, chunk, allow.as_ref())?;
     Ok(rows_of(
         ["stage", "detail", "csn", "explain_version"].iter().map(|c| c.to_string()).collect(),
-        vec![vec![Value::Text(w.stage.to_string()), w.detail.clone().map_or(Value::Null, Value::Json), Value::Int(w.csn as i64), Value::Int(w.explain_version as i64)]],
+        vec![vec![Value::Text(w.stage.to_string()), w.detail.clone().map_or(Value::Null, Value::json), Value::Int(w.csn as i64), Value::Int(w.explain_version as i64)]],
     ))
 }
 
@@ -5883,7 +5883,7 @@ pub fn rebuild_retrieval(db: &Database, st: &State, ov: &mut Overlay, index: &st
     }
     let number = ov.catalog.generations.get(index).map_or(2, |g| g.next);
     let def = define_retrieval(db, st, ov, &full, &format!("{index}#{number}"))?;
-    ov.generation(TableOp::CreateGeneration { index: index.to_string(), number, def });
+    ov.generation(TableOp::CreateGeneration { index: index.to_string(), number, def: Box::new(def) });
     Ok(Rows::ok())
 }
 
@@ -5945,7 +5945,7 @@ pub fn tables(cx: &Ctx) -> Rows {
             def.indexes.iter().map(|ix| serde_json::json!({ "name": ix.name, "unique": ix.unique, "columns": ix.columns.iter().map(|&c| def.columns.get(c as usize).map_or_else(|| def.more.parts.get((c.wrapping_sub(EXPR)) as usize).map_or("", |p| p.as_str()), |c| c.name.as_str())).collect::<Vec<_>>() })).collect();
         let catalog = cx.view().catalog();
         let retrieval: Vec<String> = catalog.index_names().into_iter().filter(|n| catalog.serving(n).is_some_and(|r| r.table == def.id)).collect();
-        rows.push(vec![Value::Text(def.name.clone()), Value::Int(cx.view().rows(def.id) as i64), Value::Json(columns.into()), Value::Json(pk.into()), Value::Json(indexes.into()), Value::Json(retrieval.into())]);
+        rows.push(vec![Value::Text(def.name.clone()), Value::Int(cx.view().rows(def.id) as i64), Value::json(columns.into()), Value::json(pk.into()), Value::json(indexes.into()), Value::json(retrieval.into())]);
     }
     rows_of(["name", "rows", "columns", "primary_key", "indexes", "retrieval_indexes"].iter().map(|c| c.to_string()).collect(), rows)
 }

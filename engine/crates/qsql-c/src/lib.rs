@@ -1007,7 +1007,7 @@ pub unsafe extern "C" fn qsql_bind_vector(stmt: *mut qsql_stmt, index: c_int, va
 pub unsafe extern "C" fn qsql_bind_json(stmt: *mut qsql_stmt, index: c_int, json: *const c_char, nbytes: i64) -> c_int {
     bind(stmt, index, || {
         let text = text_arg(json, nbytes, "the JSON text")?;
-        serde_json::from_str(text).map(Value::Json).map_err(|e| Fail::new(QSQL_ERROR, format!("the text is not JSON ({e})")))
+        serde_json::from_str(text).map(Value::json).map_err(|e| Fail::new(QSQL_ERROR, format!("the text is not JSON ({e})")))
     })
 }
 
@@ -1678,7 +1678,7 @@ pub unsafe extern "C" fn qsql_result_vector(cx: *mut qsql_context, values: *cons
 #[no_mangle]
 pub unsafe extern "C" fn qsql_result_json(cx: *mut qsql_context, json: *const c_char, nbytes: i64) {
     guard((), || {
-        let r = text_arg(json, nbytes, "the result").map_err(|f| f.message).and_then(|t| serde_json::from_str(t).map(Value::Json).map_err(|e| format!("the result is not JSON ({e})")));
+        let r = text_arg(json, nbytes, "the result").map_err(|f| f.message).and_then(|t| serde_json::from_str(t).map(Value::json).map_err(|e| format!("the result is not JSON ({e})")));
         set_result(cx, r)
     });
 }

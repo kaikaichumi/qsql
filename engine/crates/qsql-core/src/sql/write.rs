@@ -260,6 +260,13 @@ impl<'a> Writer<'a> {
     /// are taken back, but for those before a RAISE(FAIL) of a trigger that a CASCADE and the
     /// like set off (`Overlay::after` says which).
     fn finish(&mut self) -> Result<()> {
+        // (most statements leave nothing: no row that refers to another, none to follow)
+        if self.work.is_empty() && self.owed.is_empty() {
+            if self.beside != 0 {
+                super::eval::changed_beside(self.beside);
+            }
+            return Ok(());
+        }
         let after = self.ov.after.take();
         self.drain()?;
         self.ov.after = after;
