@@ -74,16 +74,43 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   (`outcome: None | 'no such table: main.t1'`): writes to a table of which a reference
   or a trigger names a table that was dropped, which SQLite refuses only where the
   statement checks a key it can meet a row by (`tests/sql/fkey.test`, its last block).
-  Three kinds are left, one database in some 3,000 each (ROADMAP.md): `error: 'no such
-  table: main.t1' | 'no such table: main.t3'`, both refuse and name another of two
-  tables that are gone; an `UPDATE OR REPLACE` that Qsql refuses and SQLite does
-  not, where a unique index is partial or holds a generated column and the UPDATE sets
-  nothing that index reads; and the other way round, `outcome: None | 'no such table:
-  main.t1'` for an `UPDATE OR REPLACE` after the table it refers to was dropped (seed
-  50654 of 50040 to 53039, the same with the build before; both SQLite versions refuse).
-  `funcfuzz.py` has one that is not among its `KNOWN` yet: `julianday(5, 'utc')` and
-  `'localtime'` of a day number thousands of years back, where both SQLite versions
-  apply the machine's offset and Qsql leaves the number as it is (seed 9921).
+  Four kinds are left, all of them on such tables (ROADMAP.md). The report's left side
+  is SQLite's (`outcome: SQLITE | QSQL`): a small script that runs the statements with
+  each module says which, and seed 50654 was written down the wrong way round for three
+  days without one. `error: 'no such table: main.t1' | 'no such table: main.t3'`, both
+  refuse and name another of two tables that are gone; an `UPDATE OR REPLACE` that Qsql
+  refuses and SQLite does not, where a unique index is partial or holds a generated
+  column and the UPDATE sets nothing that index reads (`outcome: None | 'no such table:
+  main.t1'`, seed 50654); an `UPDATE` of a key that another table refers to with `ON
+  UPDATE SET NULL`, where that table's trigger names the dropped one and no row is
+  changed, which SQLite refuses and Qsql does not (seed 61744); and `ALTER TABLE ...
+  RENAME` of a temporary table or of its column, which Qsql refuses for a trigger in the
+  file that names a dropped table and SQLite does not (seed 62288). The last two came in
+  1,200 databases (61200 to 62399), the same with the build before and with both SQLite
+  versions.
+  `funcfuzz.py` draws `'localtime'` beside `'utc'` since its seed 9921 showed
+  `julianday(' 5 ', 'utc')` as not known (it had filed every `'utc'` of a year outside
+  1970 to 2037 as a difference on purpose, and did not read a number with spaces around
+  it): what it files there now is a number that counts no day, where SQLite goes on from
+  2000-01-01 and Qsql answers NULL. The next item is the check of the rest.
+- Local time (`flows/local_time.py [MOMENTS] [SEED]`, with an interpreter of each SQLite
+  version): `'localtime'` and `'utc'` beside sqlite3 in the machine's own time zone and in
+  child processes under `TZ` values with summer time, half hours and the other half of the
+  world. `ok` for each and `BAD: []` (6,000 moments: 114,627 answers a zone). The time zone
+  is asked of the C library as SQLite asks it (`src/sql/zone.rs`; `_localtime64_s` on
+  Windows, which reads `TZ` in the form `EST5EDT`: a name of three letters, so of
+  `AEST-10AEDT` it reads `AES` and no hours, which is UTC with summer time, and Qsql and
+  SQLite agree on that too; the script holds each zone's hours against what was meant
+  since a first version drove that one for Sydney), and only about moments from 1970 to
+  2038-01-18: a moment outside them is asked about as the same day of a year from 1997 to
+  2003 and set back by as many years (`date.rs`, `local`), so 1900-02-28 20:00 is written
+  `1900-02-29 04:00:00` eight hours east of UTC, as SQLite writes it. The build before
+  this (834ae64) differs in some 11,000 of them in this machine's own zone (no offset at all
+  before the year 1601 on Windows) and in 66,000 to 81,000 under any `TZ` (not read
+  there). This machine has no summer time and CI runs in UTC: the children under `TZ` are
+  the only place where a change to this code meets one, on Windows here and on Linux and
+  macOS in CI (`test_local_time_in_other_time_zones`). Left out on purpose (docs/sql.md):
+  the first and the last day there is, and a number that counts no day.
 - `qsql.dbapi2` beside `sqlite3`: the same script run with each module prints the same
   (rows, `description`, `rowcount`, `lastrowid`, the class and words of every exception,
   and since 0.14.0 `sqlite_errorcode`/`sqlite_errorname` of a violated constraint: 2067,
@@ -550,6 +577,7 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
 | `processes.py DIR [ROUNDS] [SEED]` | several processes on one file: reads and writes across them, a held transaction, writers killed at random |
 | `upgrade.py FIXTURE DIR` | a file of 0.13.0 under what this version added, then `VACUUM` |
+| `local_time.py [MOMENTS] [SEED]` | `'localtime'` and `'utc'` beside sqlite3, in the machine's time zone and in children under other `TZ` values: run it with each SQLite version |
 | `reads_as_loaded.py DIR [ROUNDS]` | queries on rows that were loaded and not yet checkpointed, and after a checkpoint, beside sqlite3: run it with two builds in turn |
 | `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a Python process that reads and writes beside the server, a replica that follows, `VACUUM`, both killed and started |
 | `log_after_restart.py EXE DIR STEPS` | what a primary hands out of its log around a kill |

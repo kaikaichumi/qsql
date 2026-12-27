@@ -12,6 +12,7 @@ differs on purpose is tested as the difference it is.
 INSERT, ...); the comparisons run there, the rest of the tests on every Python.
 """
 
+import ast
 import datetime
 import gc
 import os
@@ -400,8 +401,59 @@ def test_local_time_is_the_machines():
     for moment in ["2024-01-15 10:20:30", "2024-07-15 23:59:59", "2024-03-31 01:30:00", "2024-11-03 01:30:00", "1999-12-31 23:00:00", "2024-03-15 24:00"]:
         sql = "SELECT datetime(?, 'localtime'), datetime(?, 'utc'), datetime(?, 'utc', 'localtime'), strftime('%s', ?, 'utc'), date(?, '+1 month', 'utc')"
         assert mine.execute(sql, (moment,) * 5).fetchall() == lite.execute(sql, (moment,) * 5).fetchall(), moment
+    # years the C library is not asked about: SQLite asks about a year near 2000 instead
+    for moment in ["0801-01-01", "1900-03-01 00:00:00", "1900-02-28 20:00:00", "1965-04-10 12:00:00", "1969-12-31 23:59:59", "2038-01-18 00:00:01", "2040-07-01 12:00:00", "2100-02-28 23:59:59.999", 5, 2460000.5]:
+        sql = "SELECT datetime(?, 'localtime'), datetime(?, 'utc'), julianday(?, 'utc'), julianday(?, 'localtime'), datetime(?, 'localtime', 'utc')"
+        assert mine.execute(sql, (moment,) * 5).fetchall() == lite.execute(sql, (moment,) * 5).fetchall(), moment
     lite.close()
     mine.close()
+
+
+_ZONES = r"""
+import random, sqlite3
+from qsql import dbapi2
+
+r = random.Random(7)
+lite, mine = sqlite3.connect(":memory:"), dbapi2.connect(":memory:")
+queries = ["datetime(?, 'localtime')", "datetime(?, 'utc')", "julianday(?, 'utc')", "julianday(?, 'localtime')", "datetime(?, 'utc', 'localtime')", "datetime(?, 'localtime', 'utc')",
+           "strftime('%s', ?, 'utc')", "date(?, '+1 month', 'utc')", "datetime(?, 'localtime', '+1 day', 'utc')", "strftime('%Y-%m-%d %H:%M:%f', ?, 'subsec', 'localtime')"]
+# the hours summer time leaves out and has twice, the ends of what the C library is asked about,
+# and the 29th of February that 1900 and 2100 do not have
+moments = ["2024-01-15 10:20:30", "2024-07-15 23:59:59", "2024-03-10 02:30:00", "2024-03-31 01:30:00", "2024-11-03 01:30:00", "2024-10-27 02:30:00", "2024-03-15 24:00",
+           "1900-03-01 00:00:00", "1900-02-28 23:30:00", "2100-02-28 23:59:59.999", "2100-03-01 03:00:00", "0801-01-01", "0001-01-02 00:00:00", "1969-12-31 23:59:59",
+           "1970-01-01 00:00:00", "2038-01-17 23:59:59", "2038-01-18 00:00:01", "2040-03-11 07:30:00", "1965-04-10 12:00:00", "9998-12-31 20:00:00", 2460000.5, 2440587.5, 2465443.5, 5, 1000.5]
+for _ in range(400):
+    y = r.choice([r.randint(1, 9998), r.randint(1890, 2110), r.randint(1960, 2045)])
+    text = f"{y:04d}-{r.randint(1, 12):02d}-{r.randint(1, 28):02d} {r.randint(0, 23):02d}:{r.randint(0, 59):02d}:{r.randint(0, 59):02d}"
+    moments.append(r.choice([text, text + f".{r.randint(0, 999):03d}", round(r.uniform(2, 5373483), r.choice([0, 1, 5]))]))
+differ = []
+for m in moments:
+    for sql in queries:
+        a, b = (c.execute("SELECT " + sql, (m,)).fetchone()[0] for c in (lite, mine))
+        if a != b:
+            differ.append((sql, m, a, b))
+ahead = [lite.execute("SELECT round((julianday(?, 'localtime') - julianday(?)) * 24, 2)", (d, d)).fetchone()[0] for d in ("2024-01-15 12:00:00", "2024-07-15 12:00:00")]
+print(repr((ahead, len(moments) * len(queries), differ[:8])))
+"""
+
+
+def test_local_time_in_other_time_zones():
+    """The same under time zones with summer time, half hours and the other half of the world
+    (`TZ`, which the C library reads on every system: as `EST5EDT` on Windows, by the name of
+    the zone elsewhere), for years from 1 to 9998: before 1970 and after 2037 SQLite asks
+    about the same day of a year near 2000."""
+    windows = os.name == "nt"
+    zones = ["EST5EDT", "CET-1CEST", "NST3:30NDT", "UTC0"] if windows else ["America/New_York", "Europe/Berlin", "Australia/Sydney", "Asia/Kathmandu", "UTC"]
+    moved = []
+    for zone in zones:
+        p = subprocess.run([sys.executable, "-c", _ZONES], env={**os.environ, "TZ": zone}, capture_output=True, text=True, timeout=300)
+        assert p.returncode == 0, (zone, p.stderr[-2000:])
+        ahead, answers, differ = ast.literal_eval(p.stdout.strip().splitlines()[-1])
+        assert answers > 4000 and differ == [], (zone, differ)
+        moved.append(ahead)
+    # (the zones were in force: a system without their files takes every name for UTC)
+    if windows or os.path.exists("/usr/share/zoneinfo/America/New_York"):
+        assert moved[0] == [-5.0, -4.0] and moved[1] == [1.0, 2.0], moved
 
 
 # ---- cursors ----

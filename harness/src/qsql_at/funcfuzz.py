@@ -41,7 +41,7 @@ if sqlite3.sqlite_version_info >= (3, 52):
 TEXTS = ["", "a", "abc", "ABC", "Hello World", "  pad ", "xxabcxx", "中文字", "é", "a,b,c", "1", "12", "3.5", "1e3", "it's", "naïve", "%", "_", "a\nb", "0x1F", "\U0001f600z", " 5 ", "5x", "-0", "1e400", "9223372036854775808", "-9223372036854775808", ".5", "1.5e", "+7"]
 BLOBS = [b"", b"\x00", b"abc", b"\xff\x00\x10", "中".encode(), b"12", b"-1.5"]
 DATES = ["2024-01-31", "2024-02-29", "2023-12-31 23:59:59", "2024-03-10T08:30", "2024-06-15 12:00:00.123", "2000-01-01 00:00:00Z", "2024-01-01 10:00:00+08:00", "12:34", "12:34:56", "12:34:56.789", "0801-01-01", "9989-12-31", "2024-13-01", "2024-1-1", "hello", "1969-12-31", "2024-12-30", "2021-01-03", "1900-03-01"]
-MODS = ["+1 day", "-1 day", "+1 month", "-1 month", "+13 months", "+1 year", "-4 years", "+1.5 days", "90 minutes", "-30 seconds", "+2 hours", "+0.5 hours", "start of month", "start of year", "start of day", "weekday 0", "weekday 1", "weekday 6", "utc", "ceiling", "floor", "+01:30", "-00:00:30", "+0001-02-03", "-0000-01-00 12:00", "sideways", "START OF MONTH", "+1 DAY", "subsec", "auto"]
+MODS = ["+1 day", "-1 day", "+1 month", "-1 month", "+13 months", "+1 year", "-4 years", "+1.5 days", "90 minutes", "-30 seconds", "+2 hours", "+0.5 hours", "start of month", "start of year", "start of day", "weekday 0", "weekday 1", "weekday 6", "utc", "localtime", "ceiling", "floor", "+01:30", "-00:00:30", "+0001-02-03", "-0000-01-00 12:00", "sideways", "START OF MONTH", "+1 DAY", "subsec", "auto"]
 JSONS = ['{"a":1,"b":[1,2,{"c":"x"}],"d":null,"e":1.5,"f":true,"g":{"h":[]}}', "[1,2.0,\"3\",null,false,[4,5]]", "null", "true", "3", "-2.5", '"str"', '"q\\"uoéte"', "{}", "[]", "[1,2", "nope", '{"a":{"a":{"a":1}}}', '{"x y":1,"z.w":2}', "  [ 1 , 2 ]  ", "0.1"]
 PATHS = ["$", "$.a", "$.b", "$.b[0]", "$.b[2].c", "$.b[#-1]", "$.b[#]", "$[0]", "$[5]", "$[#-1]", "$.g.h", "$.g.h[0]", "$.zz", "$.zz.y", "$.\"x y\"", "$.\"z.w\"", "a", "b", "$.a.a", "$[1]", "$.e", "$.f", "$.d"]
 FORMATS = ["%d", "%5d", "%-5d|", "%05d", "%+d", "%,d", "% d", "%x", "%X", "%#x", "%o", "%s", "%10s", "%-10s|", "%.2s", "%f", "%.2f", "%8.3f", "%-8.1f|", "%e", "%.3e", "%g", "%.3g", "%G", "%%", "%c", "%q", "%Q", "%w", "%5c", "%.0f", "%+.1f", "%,.2f", "%010.2f", "%i", "%u", "a%db%sc", "%!.15g", "%*d", "%z"]
@@ -187,18 +187,17 @@ def _first_date(name: str, sql: str):
 def _day_number(name: str, sql: str) -> float | None:
     """The day number a call starts from, if it starts from a number that is one."""
     d = _first_date(name, sql)
+    # (a text with spaces around a number is that number)
+    d = d.strip() if isinstance(d, str) else d
     if d is None or not re.fullmatch(r"[-+]?[\d.]+(e\+?\d+)?", d) or "'unixepoch'" in sql or "'auto'" in sql:
         return None
     return float(d)
 
 
-def _far_year(name: str, sql: str) -> bool:
-    """Whether a call starts from a day number or from a date before 1970 or after 2037: for
-    those SQLite takes the offset of the time zone in a year near 2000."""
-    if _day_number(name, sql) is not None:
-        return True
-    m = re.match(r"(\d{4})-", _first_date(name, sql) or "")
-    return bool(m) and not 1970 <= int(m.group(1)) <= 2037
+def _no_day(name: str, sql: str) -> bool:
+    """Whether a call starts from a number that counts no day (SQLite has 5373484.5 of them)."""
+    day = _day_number(name, sql)
+    return day is not None and not 0 <= day < 5373484.5
 
 
 def _before_year_one(name: str, sql: str) -> bool:
@@ -234,8 +233,9 @@ KNOWN = [
     # (a BLOB that is no UTF-8 is a text with replaced bytes in Qsql; SQLite's text of it cannot be
     # read by Python)
     ("a BLOB that is not UTF-8 as a text", True, lambda n, sql, q, s: isinstance(q, str) and "\ufffd" in q and isinstance(s, str) and s.startswith("error: Could not decode")),
-    # (Qsql takes the offset of the time zone of the year itself)
-    ("'utc' of a day number or of a year outside 1970..2037: SQLite takes the offset of a year near 2000 (on a machine not on UTC)", True, lambda n, sql, q, s: n in TIME_FUNCTIONS and "'utc'" in sql and _far_year(n, sql)),
+    # (Qsql answers NULL once a step has no time to start from; where a 'utc' or a 'localtime'
+    # comes after it, SQLite goes on from 2000-01-01)
+    ("'utc' or 'localtime' after a step from a number that counts no day: SQLite goes on from 2000-01-01", True, lambda n, sql, q, s: n in TIME_FUNCTIONS and q is None and ("'utc'" in sql or "'localtime'" in sql) and _no_day(n, sql)),
 ]
 
 

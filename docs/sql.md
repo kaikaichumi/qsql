@@ -347,6 +347,8 @@ EXPLAIN SELECT count(*) FROM users
 | 上一個敘述 | `changes()`、`total_changes()`、`last_insert_rowid()` |
 | Qsql 自己的 | `vector_distance(a, b[, 方式])`（`'l2'` 是預設，另有 `'l1'`、`'cosine'`（1 減餘弦）、`'dot'`（內積的負值））、`vector_dims(v)`、`least`／`greatest`（多個參數的 `min`／`max`）、`char_length`（`length`）、`now()`（`current_timestamp`）、`qsql_version()` |
 
+`'localtime'` 與 `'utc'` 依這台機器的時區換算，設了 `TZ` 環境變數就依它（Windows 上寫成 `EST5EDT` 這種形式：三個字母的名稱加上比 UTC 晚幾小時，東八區是 `CST-8`；其他系統寫時區的名稱，例如 `Asia/Taipei`），算法和 SQLite 相同：1970 年以前與 2037 年以後的日期，用 2000 年前後某一年同一天的時差。
+
 程式自己的函式、彙總函式與排序規則見 [Python 介面](python.md#sql-函式彙總函式與排序規則)。
 
 SQLite 有而 Qsql 沒有的函式：`sqlite_version()`、`sqlite_source_id()`、`sqlite_compileoption_get()`／`used()`、`sqlite_offset()`、`load_extension()`、`subtype()`、`json_error_position()`，以及二進位 JSON 的 `jsonb` 系列。呼叫它們會得到 `unknown function` 的錯誤。
@@ -725,6 +727,7 @@ users 4 ['id'] ['sqlite_autoindex_users_1', 'users_age', 'users_email_lower']
 | `STRING` 型別 | `NUMERIC`：`'12'` 存成 12 | `TEXT` | 寫 `STRING` 的人要的是文字 |
 | `BOOLEAN`、`JSON`、`VECTOR(n)` | 沒有這些型別 | 真正的型別，存入時檢查。`typeof()` 是 `'boolean'`、`'json'`、`'vector'`；`TRUE`、`FALSE` 也是 `BOOLEAN` | 檢索與應用程式需要它們 |
 | `upper('é')`、`lower('É')` | 只轉換 A 到 Z | 轉換每個字母 | 英文以外的文字也要能轉大小寫 |
+| 不是日期的值後面接 `'localtime'` 或 `'utc'`，例如少寫了 `'unixepoch'` 的 `datetime(1704067200.0, 'localtime')` | 從 2000-01-01 算起，回傳一個日期 | `NULL` | 不是日期的值不該變成看起來正常的日期 |
 | JSON 物件裡重複的名稱 | 全部保留，取值時取第一個 | 只留最後一個 | 和大多數 JSON 程式庫相同 |
 | JSON 裡的數字與跳脫 | 照原樣寫回（`1e3`、`-2.50`、`\u00e9`） | 重寫（`1000.0`、`-2.5`、`é`） | Qsql 解析後再寫出 JSON |
 | JSON5（`{a:1}`、結尾的逗號） | 接受 | 錯誤 | 只接受標準的 JSON |

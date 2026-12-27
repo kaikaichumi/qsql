@@ -14,6 +14,8 @@ const DAY: i64 = 86_400_000;
 pub const EPOCH: i64 = 210_866_760_000_000;
 /// 9999-12-31 23:59:59.999: nothing later is a date.
 const LAST: i64 = 464_269_060_799_999;
+/// 2038-01-18: the machine is asked about no later moment.
+const ASKED_UNTIL: i64 = 213_014_145_600_000;
 
 /// A date and a time as they were written, while no modifier has computed them anew: SQLite
 /// writes them back as they are (the hour 24, the seconds cut rather than rounded).
@@ -69,6 +71,27 @@ pub fn from_civil(y: i64, m: i64, d: i64, time_ms: i64) -> i64 {
     let x2 = 306_001 * (mm + 1) / 10_000;
     // (the day number is a half more than a whole: days start at noon)
     ((x1 + x2 + d + b - 1524) * 2 - 1) * (DAY / 2) + time_ms
+}
+
+/// The local time of the moment `jd`, as SQLite works it out, where `ahead` says how far local
+/// time is ahead of UTC at a moment counted from 1970. It is asked about moments from 1970 to
+/// 2038 only, which is what the C library is sure to know. A moment outside them is asked about
+/// as the same day and time of a year from 1997 to 2003 (the one as far from a multiple of four
+/// as its own), and the answer is set as many years back again. That can be the 29th of
+/// February of a year that has none (1900 is asked about as 2000): the day after the 28th,
+/// and the date to write while nothing computes it anew, which comes second.
+fn local(jd: i64, ahead: impl Fn(i64) -> i64) -> (i64, Option<(i64, i64, i64)>) {
+    if (EPOCH..=ASKED_UNTIL).contains(&jd) {
+        return (jd + ahead(jd - EPOCH), None);
+    }
+    let time = |c: &Civil| (c.h * 60 + c.min) * 60_000 + c.ms;
+    let c = to_civil(jd);
+    let years = 2000 + c.y % 4 - c.y;
+    let there = from_civil(c.y + years, c.m, c.d, time(&c));
+    let l = to_civil(there + ahead(there - EPOCH));
+    let at = from_civil(l.y - years, l.m, l.d, time(&l));
+    let none_such = (l.m, l.d) == (2, 29) && to_civil(at).d != 29;
+    (at, none_such.then_some((l.y - years, 2, 29)))
 }
 
 pub fn to_civil(jd: i64) -> Civil {
@@ -299,9 +322,15 @@ impl Time {
             // these move a time that is not there yet by the machine's offset from UTC
             "localtime" => {
                 CLOCK.with(|c| c.set(true));
+                // (a number that counts no day has no local time; SQLite goes on from
+                // 2000-01-01 there)
+                if !self.valid() {
+                    return None;
+                }
                 if !self.local {
-                    self.given = None;
-                    self.jd += super::zone::offset_ms(self.jd - EPOCH);
+                    let (jd, date) = local(self.jd, super::zone::offset_ms);
+                    self.jd = jd;
+                    self.given = date.map(|d| Given { date: Some(d), time: None });
                     (self.local, self.utc) = (true, false);
                 }
                 return self.valid().then_some(());
@@ -311,9 +340,27 @@ impl Time {
                 CLOCK.with(|c| c.set(true));
                 // (SQLite starts the time anew here: a 'subsec' before it is forgotten)
                 (self.local, self.utc, self.given, self.over, self.subsec) = (false, true, None, 0, false);
-                let unix = self.jd - EPOCH;
-                let guess = unix - super::zone::offset_ms(unix);
-                self.jd = EPOCH + unix - super::zone::offset_ms(guess);
+                // the moment whose local time this is, looked for as SQLite does: a guess is
+                // set right by what its own local time is off, four times at the most (an hour
+                // that summer time leaves out has no such moment)
+                let (mut guess, mut off) = (self.jd, 0);
+                for _ in 0..4 {
+                    guess -= off;
+                    if !(0..=LAST).contains(&guess) {
+                        return None;
+                    }
+                    let (there, _) = local(guess, super::zone::offset_ms);
+                    // (a local time after the year 9999 is no time to SQLite, and it finds
+                    // none from there)
+                    if there > LAST {
+                        return None;
+                    }
+                    off = there - self.jd;
+                    if off == 0 {
+                        break;
+                    }
+                }
+                self.jd = guess;
                 return self.valid().then_some(());
             }
             "ceiling" => {
@@ -615,6 +662,36 @@ mod tests {
             Value::Null => "NULL".into(),
             other => format!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_far_year_is_asked_about_as_a_year_near_2000() {
+        // a time zone an hour ahead of UTC in the July of 2001 and two in that of 1997, and
+        // with UTC the rest of the time
+        let july = |y| from_civil(y, 7, 1, 0)..from_civil(y, 8, 1, 0);
+        let ahead = |unix_ms: i64| match unix_ms + EPOCH {
+            jd if july(2001).contains(&jd) => 3_600_000,
+            jd if july(1997).contains(&jd) => 7_200_000,
+            _ => 0,
+        };
+        let noon = 12 * 3_600_000;
+        // (1945 and 2041 are one year after a multiple of four, as 2001 is; a year before the
+        // year 0 counts from the multiple of four after it: -4711 is three before one, as 1997)
+        for (y, hours) in [(2001, 1), (2002, 0), (1997, 2), (1945, 1), (1946, 0), (1601, 1), (801, 1), (2041, 1), (2042, 0), (9997, 1), (-4711, 2), (-4712, 0), (-3, 2)] {
+            let at = from_civil(y, 7, 15, noon);
+            assert_eq!(local(at, ahead), (at + hours * 3_600_000, None), "the July of {y}");
+            let at = from_civil(y, 1, 15, noon);
+            assert_eq!(local(at, ahead), (at, None), "the January of {y}");
+        }
+        // what comes back is set back by years, not by days: the hours that end a year
+        let east = |_: i64| 8 * 3_600_000;
+        assert_eq!(local(from_civil(1899, 12, 31, 20 * 3_600_000), east), (from_civil(1900, 1, 1, 4 * 3_600_000), None));
+        // and so the first of March of 1900 comes out a day late west of UTC, as in SQLite: 2000
+        // has a 29th of February to go back to, and 1900 has none
+        let west = |_: i64| -5 * 3_600_000;
+        assert_eq!(local(from_civil(1900, 3, 1, 0), west), (from_civil(1900, 3, 1, 19 * 3_600_000), Some((1900, 2, 29))));
+        assert_eq!(local(from_civil(1900, 2, 28, 20 * 3_600_000), east), (from_civil(1900, 3, 1, 4 * 3_600_000), Some((1900, 2, 29))));
+        assert_eq!(local(from_civil(1904, 3, 1, 0), west), (from_civil(1904, 2, 29, 19 * 3_600_000), None));
     }
 
     #[test]

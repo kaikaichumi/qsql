@@ -1,5 +1,5 @@
-//! The machine's time zone, asked of the operating system: how far local time is ahead of UTC
-//! at a given moment (daylight saving time counted).
+//! The machine's time zone, asked of the C library as SQLite asks it: how far local time is
+//! ahead of UTC at a given moment (daylight saving time counted).
 
 /// Milliseconds local time is ahead of UTC at `unix_ms`; 0 when the system does not say.
 pub fn offset_ms(unix_ms: i64) -> i64 {
@@ -34,30 +34,31 @@ fn offset(unix: i64) -> Option<i64> {
 
 #[cfg(windows)]
 fn offset(unix: i64) -> Option<i64> {
+    use std::ffi::c_int;
+    // `struct tm` of the C runtime
     #[repr(C)]
     #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        ms: u16,
+    struct Tm {
+        sec: c_int,
+        min: c_int,
+        hour: c_int,
+        mday: c_int,
+        mon: c_int,
+        year: c_int,
+        rest: [c_int; 3],
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SystemTimeToTzSpecificLocalTime(zone: *const u8, utc: *const SystemTime, local: *mut SystemTime) -> i32;
+    extern "C" {
+        // (what `localtime_s` is there, the function SQLite calls: it reads the `TZ` variable
+        // of the environment once, and goes by the system's time zone without one)
+        fn _localtime64_s(out: *mut Tm, time: *const i64) -> c_int;
     }
-    let c = super::date::to_civil(unix * 1000 + super::date::EPOCH);
-    let utc = SystemTime { year: u16::try_from(c.y).ok()?, month: c.m as u16, day_of_week: 0, day: c.d as u16, hour: c.h as u16, minute: c.min as u16, second: (c.ms / 1000) as u16, ms: 0 };
-    let mut local = SystemTime::default();
-    // SAFETY: the zone may be null (the machine's own); the other two live through the call.
-    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+    let mut tm = Tm::default();
+    // SAFETY: both pointers are to values that live through the call.
+    if unsafe { _localtime64_s(&mut tm, &unix) } != 0 {
         return None;
     }
-    let l = super::date::from_civil(local.year as i64, local.month as i64, local.day as i64, ((local.hour as i64 * 60 + local.minute as i64) * 60 + local.second as i64) * 1000);
+    let time = ((tm.hour as i64 * 60 + tm.min as i64) * 60 + tm.sec as i64) * 1000;
+    let l = super::date::from_civil(tm.year as i64 + 1900, tm.mon as i64 + 1, tm.mday as i64, time);
     Some((l - super::date::EPOCH) / 1000 - unix)
 }
 
