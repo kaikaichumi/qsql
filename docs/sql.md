@@ -118,7 +118,7 @@ SELECT 1 = '1', '5x' + 1, 1 / 0, 9223372036854775807 + 1, CAST('12abc' AS INTEGE
 (False, 6, None, 9.223372036854776e+18, 12, True, True, False, True)
 ```
 
-Qsql 自己的型別在運算裡：`TRUE`、`FALSE` 和 `BOOLEAN` 欄位當成 1 與 0 計算，`typeof()` 是 `'boolean'`。`JSON` 欄位的值給 JSON 函式時是 JSON，其他地方是它的文字。向量可以用 `=` 比較，距離用 `vector_distance()`。
+Qsql 自己的型別在運算裡：`TRUE`、`FALSE` 和 `BOOLEAN` 欄位當成 1 與 0 計算，`typeof()` 是 `'boolean'`。比較（`=`、`<`、`BETWEEN`、`IN`、`LIKE`、`GLOB`、`IS NULL`）、`AND`／`OR`／`NOT` 與 `EXISTS` 的結果也是 `BOOLEAN`：`SELECT 1 = 1` 在 `qsql.connect()` 是 `True`、命令列印成 `true`、server 回傳 JSON 的 `true`，在 `qsql.dbapi2` 是 `1`（和 `sqlite3` 相同）；`(1 = 1) + 1` 是整數 2。`JSON` 欄位的值給 JSON 函式時是 JSON，其他地方是它的文字。向量可以用 `=` 比較，距離用 `vector_distance()`。
 
 ### 運算子
 
@@ -725,7 +725,7 @@ users 4 ['id'] ['sqlite_autoindex_users_1', 'users_age', 'users_email_lower']
 | 把不合型別的值存進欄位：`'12abc'` 或 `1.5` 存進 `INTEGER` 欄位、文字存進 `BLOB` 欄位 | 照存 | 錯誤，和 SQLite 的 `STRICT` 資料表相同 | 型別寫錯時當場知道，不會存進去以後才發現 |
 | `ANY`、`DATE`、`DATETIME`、`TIMESTAMP` 等 SQLite 歸為 `NUMERIC` 的型別名稱 | `'12'` 存成整數 12 | 任何值原樣存 | 日期常存成文字，原樣存才不會被改掉 |
 | `STRING` 型別 | `NUMERIC`：`'12'` 存成 12 | `TEXT` | 寫 `STRING` 的人要的是文字 |
-| `BOOLEAN`、`JSON`、`VECTOR(n)` | 沒有這些型別 | 真正的型別，存入時檢查。`typeof()` 是 `'boolean'`、`'json'`、`'vector'`；`TRUE`、`FALSE` 也是 `BOOLEAN` | 檢索與應用程式需要它們 |
+| `BOOLEAN`、`JSON`、`VECTOR(n)` | 沒有這些型別 | 真正的型別，存入時檢查。`typeof()` 是 `'boolean'`、`'json'`、`'vector'`；`TRUE`、`FALSE` 與比較的結果也是 `BOOLEAN`（SQLite 的 `typeof(1 = 1)` 是 `'integer'`） | 檢索與應用程式需要它們 |
 | `upper('é')`、`lower('É')` | 只轉換 A 到 Z | 轉換每個字母 | 英文以外的文字也要能轉大小寫 |
 | 不是日期的值後面接 `'localtime'` 或 `'utc'`，例如少寫了 `'unixepoch'` 的 `datetime(1704067200.0, 'localtime')` | 從 2000-01-01 算起，回傳一個日期 | `NULL` | 不是日期的值不該變成看起來正常的日期 |
 | JSON 物件裡重複的名稱 | 全部保留，取值時取第一個 | 只留最後一個 | 和大多數 JSON 程式庫相同 |

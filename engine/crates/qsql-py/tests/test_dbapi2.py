@@ -433,7 +433,7 @@ for m in moments:
         if a != b:
             differ.append((sql, m, a, b))
 ahead = [lite.execute("SELECT round((julianday(?, 'localtime') - julianday(?)) * 24, 2)", (d, d)).fetchone()[0] for d in ("2024-01-15 12:00:00", "2024-07-15 12:00:00")]
-print(repr((ahead, len(moments) * len(queries), differ[:8])))
+print(repr((ahead, len(moments) * len(queries), differ[:80], len(differ))))
 """
 
 
@@ -448,8 +448,11 @@ def test_local_time_in_other_time_zones():
     for zone in zones:
         p = subprocess.run([sys.executable, "-c", _ZONES], env={**os.environ, "TZ": zone}, capture_output=True, text=True, timeout=300)
         assert p.returncode == 0, (zone, p.stderr[-2000:])
-        ahead, answers, differ = ast.literal_eval(p.stdout.strip().splitlines()[-1])
-        assert answers > 4000 and differ == [], (zone, differ)
+        ahead, answers, differ, count = ast.literal_eval(p.stdout.strip().splitlines()[-1])
+        # (every one of them on a line of its own: what pytest shows of a long list leaves the middle out)
+        for row in differ:
+            print(zone, row)
+        assert answers > 4000 and count == 0, f"{zone}: {count} of {answers} answers are not those of SQLite {sqlite3.sqlite_version} (statement, moment, SQLite's, Qsql's above)"
         moved.append(ahead)
     # (the zones were in force: a system without their files takes every name for UTC)
     if windows or os.path.exists("/usr/share/zoneinfo/America/New_York"):

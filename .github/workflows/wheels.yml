@@ -100,6 +100,8 @@ jobs:
             # so that a release of theirs does not stop one of ours
             extra=""
             if [ "$py" = "3.13" ]; then extra="--with sqlalchemy==2.1.10 --with pandas==3.1.2"; fi
+            # (which SQLite the tests compare with: it differs between the systems, and its versions between themselves)
+            uv run --isolated --no-project --python "$py" python -c "import sqlite3, sys; print(sys.version.split()[0], sys.executable, 'SQLite', sqlite3.sqlite_version)"
             uv run --isolated --no-project --python "$py" --with "$wheel" --with pytest $extra python -m pytest -q engine/crates/qsql-py/tests
             echo "::endgroup::"
           done
