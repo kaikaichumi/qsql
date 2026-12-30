@@ -15,7 +15,9 @@ INSERT, ...); the comparisons run there, the rest of the tests on every Python.
 import ast
 import datetime
 import gc
+import inspect
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -393,23 +395,66 @@ def test_complete_statement():
             assert sqlite3.complete_statement(text) == complete, text
 
 
+def _as_this_sqlite(lite, answer):
+    """A date of Qsql's as the SQLite at hand writes it, in the two places where SQLite's own
+    versions write a local time differently and Qsql writes what those up to 3.53 do (asked
+    of 3.43, 3.49, 3.50 and 3.53; ROADMAP.md). SQLite 3.55 writes a 29th of February in a
+    year that has none as the 1st of March (the local time of a far year is that of a year
+    near 2000, and 1900 is asked about as 2000), and the year before 1 that strftime's %Y
+    writes has four digits there. The SQLite at hand is asked which of the two it does."""
+    if not isinstance(answer, str):
+        return answer
+    day = re.match(r"(-?\d+)-02-29(.*)", answer, re.S)
+    if day and (int(day[1]) % 4 != 0 or int(day[1]) % 400 in (100, 200, 300)) and lite.execute("SELECT date('2023-02-29', 'start of day')").fetchone()[0] == "2023-03-01":
+        answer = f"{day[1]}-03-01{day[2]}"
+    year = re.match(r"-(\d{1,3})-(.*)", answer, re.S)
+    if year and lite.execute("SELECT strftime('%Y', 1721058)").fetchone()[0] == "-0001":
+        answer = f"-{int(year[1]):04d}-{year[2]}"
+    return answer
+
+
 def test_local_time_is_the_machines():
     """`localtime` and `utc` go by the time zone of the machine, which SQLite reads too: the
     same answers on any machine (the files of statements with SQLite's answers hold none
     that depend on it)."""
     lite, mine = sqlite3.connect(":memory:"), dbapi2.connect(":memory:")
+
+    def same(sql, moment):
+        ours = [tuple(_as_this_sqlite(lite, v) for v in row) for row in mine.execute(sql, (moment,) * 5).fetchall()]
+        assert ours == lite.execute(sql, (moment,) * 5).fetchall(), (moment, sqlite3.sqlite_version)
+
     for moment in ["2024-01-15 10:20:30", "2024-07-15 23:59:59", "2024-03-31 01:30:00", "2024-11-03 01:30:00", "1999-12-31 23:00:00", "2024-03-15 24:00"]:
-        sql = "SELECT datetime(?, 'localtime'), datetime(?, 'utc'), datetime(?, 'utc', 'localtime'), strftime('%s', ?, 'utc'), date(?, '+1 month', 'utc')"
-        assert mine.execute(sql, (moment,) * 5).fetchall() == lite.execute(sql, (moment,) * 5).fetchall(), moment
+        same("SELECT datetime(?, 'localtime'), datetime(?, 'utc'), datetime(?, 'utc', 'localtime'), strftime('%s', ?, 'utc'), date(?, '+1 month', 'utc')", moment)
     # years the C library is not asked about: SQLite asks about a year near 2000 instead
     for moment in ["0801-01-01", "1900-03-01 00:00:00", "1900-02-28 20:00:00", "1965-04-10 12:00:00", "1969-12-31 23:59:59", "2038-01-18 00:00:01", "2040-07-01 12:00:00", "2100-02-28 23:59:59.999", 5, 2460000.5]:
-        sql = "SELECT datetime(?, 'localtime'), datetime(?, 'utc'), julianday(?, 'utc'), julianday(?, 'localtime'), datetime(?, 'localtime', 'utc')"
-        assert mine.execute(sql, (moment,) * 5).fetchall() == lite.execute(sql, (moment,) * 5).fetchall(), moment
+        same("SELECT datetime(?, 'localtime'), datetime(?, 'utc'), julianday(?, 'utc'), julianday(?, 'localtime'), datetime(?, 'localtime', 'utc')", moment)
     lite.close()
     mine.close()
 
 
-_ZONES = r"""
+def test_a_date_as_this_sqlite_writes_it():
+    """The two rewritings above change nothing else: a date as an older SQLite writes it stays
+    as it is, whichever SQLite is at hand, and so does what both write alike."""
+
+    class Lite:
+        """A SQLite that answers the two questions as one before 3.54 does, or as 3.55."""
+
+        def __init__(self, later):
+            self.later = later
+
+        def execute(self, sql):
+            answers = {"SELECT date('2023-02-29', 'start of day')": ("2023-02-29", "2023-03-01"), "SELECT strftime('%Y', 1721058)": ("-001", "-0001")}
+            return type("Rows", (), {"fetchone": lambda rows: (answers[sql][self.later],)})()
+
+    for text in ["1900-02-29 19:00:00", "2100-02-29 22:00:00.000", "-447-11-01 07:52:02.496", "-1-01-01", "2024-02-29 10:00:00", "2000-02-29", "1900-02-28 23:00:00", "-0447-11-01 12:52:02", "-4713-11-24", "0000-02-29", 5, None, 2415080.29]:
+        assert _as_this_sqlite(Lite(0), text) == text, text
+    later = {"1900-02-29 19:00:00": "1900-03-01 19:00:00", "2100-02-29 22:00:00.000": "2100-03-01 22:00:00.000", "0001-02-29": "0001-03-01", "-447-11-01 07:52:02.496": "-0447-11-01 07:52:02.496", "-1-01-01": "-0001-01-01",
+             "2024-02-29 10:00:00": "2024-02-29 10:00:00", "2000-02-29": "2000-02-29", "0000-02-29": "0000-02-29", "1900-02-28 23:00:00": "1900-02-28 23:00:00", "-0447-11-01 12:52:02": "-0447-11-01 12:52:02", "-4713-11-24": "-4713-11-24"}
+    for text, wanted in later.items():
+        assert _as_this_sqlite(Lite(1), text) == wanted, text
+
+
+_ZONES = "import re\n\n\n" + inspect.getsource(_as_this_sqlite) + r"""
 import random, sqlite3
 from qsql import dbapi2
 
@@ -426,14 +471,16 @@ for _ in range(400):
     y = r.choice([r.randint(1, 9998), r.randint(1890, 2110), r.randint(1960, 2045)])
     text = f"{y:04d}-{r.randint(1, 12):02d}-{r.randint(1, 28):02d} {r.randint(0, 23):02d}:{r.randint(0, 59):02d}:{r.randint(0, 59):02d}"
     moments.append(r.choice([text, text + f".{r.randint(0, 999):03d}", round(r.uniform(2, 5373483), r.choice([0, 1, 5]))]))
-differ = []
+differ, by_version = [], 0
 for m in moments:
     for sql in queries:
         a, b = (c.execute("SELECT " + sql, (m,)).fetchone()[0] for c in (lite, mine))
-        if a != b:
+        if a != b and a == _as_this_sqlite(lite, b):
+            by_version += 1
+        elif a != b:
             differ.append((sql, m, a, b))
 ahead = [lite.execute("SELECT round((julianday(?, 'localtime') - julianday(?)) * 24, 2)", (d, d)).fetchone()[0] for d in ("2024-01-15 12:00:00", "2024-07-15 12:00:00")]
-print(repr((ahead, len(moments) * len(queries), differ[:80], len(differ))))
+print(repr((ahead, len(moments) * len(queries), differ[:80], len(differ), by_version)))
 """
 
 
@@ -448,11 +495,13 @@ def test_local_time_in_other_time_zones():
     for zone in zones:
         p = subprocess.run([sys.executable, "-c", _ZONES], env={**os.environ, "TZ": zone}, capture_output=True, text=True, timeout=300)
         assert p.returncode == 0, (zone, p.stderr[-2000:])
-        ahead, answers, differ, count = ast.literal_eval(p.stdout.strip().splitlines()[-1])
+        ahead, answers, differ, count, by_version = ast.literal_eval(p.stdout.strip().splitlines()[-1])
         # (every one of them on a line of its own: what pytest shows of a long list leaves the middle out)
         for row in differ:
             print(zone, row)
         assert answers > 4000 and count == 0, f"{zone}: {count} of {answers} answers are not those of SQLite {sqlite3.sqlite_version} (statement, moment, SQLite's, Qsql's above)"
+        # (what SQLite's versions write differently is a few answers in a thousand, and none before 3.54)
+        assert by_version < answers / 100 and (by_version == 0 or sqlite3.sqlite_version_info >= (3, 54)), (zone, by_version, sqlite3.sqlite_version)
         moved.append(ahead)
     # (the zones were in force: a system without their files takes every name for UTC)
     if windows or os.path.exists("/usr/share/zoneinfo/America/New_York"):

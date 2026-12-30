@@ -349,6 +349,8 @@ EXPLAIN SELECT count(*) FROM users
 
 `'localtime'` 與 `'utc'` 依這台機器的時區換算，設了 `TZ` 環境變數就依它（Windows 上寫成 `EST5EDT` 這種形式：三個字母的名稱加上比 UTC 晚幾小時，東八區是 `CST-8`；其他系統寫時區的名稱，例如 `Asia/Taipei`），算法和 SQLite 相同：1970 年以前與 2037 年以後的日期，用 2000 年前後某一年同一天的時差。
 
+SQLite 自己的版本之間答案不同的地方，Qsql 和 3.49 到 3.53 相同。3.54 新增的 `'weekday -1'`、`'end of month'` 等修飾詞與 `printf` 的 `%j` 還不認得（回傳 `NULL`）；3.55 另外改了十幾個邊角寫法的答案（例如 `datetime('2024-03-15 24:00:00')` 不再照原樣寫回、`printf('')` 是空字串），完整的對照表在[工作清單](../ROADMAP.md#和-sqlite-不同的地方)。
+
 程式自己的函式、彙總函式與排序規則見 [Python 介面](python.md#sql-函式彙總函式與排序規則)。
 
 SQLite 有而 Qsql 沒有的函式：`sqlite_version()`、`sqlite_source_id()`、`sqlite_compileoption_get()`／`used()`、`sqlite_offset()`、`load_extension()`、`subtype()`、`json_error_position()`，以及二進位 JSON 的 `jsonb` 系列。呼叫它們會得到 `unknown function` 的錯誤。

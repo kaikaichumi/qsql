@@ -104,7 +104,10 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   since a first version drove that one for Sydney), and only about moments from 1970 to
   2038-01-18: a moment outside them is asked about as the same day of a year from 1997 to
   2003 and set back by as many years (`date.rs`, `local`), so 1900-02-28 20:00 is written
-  `1900-02-29 04:00:00` eight hours east of UTC, as SQLite writes it. The build before
+  `1900-02-29 04:00:00` eight hours east of UTC, as SQLite up to 3.53 writes it (3.55
+  writes `1900-03-01 04:00:00`, and a year before 1 in `%Y` with four digits: run the
+  script with interpreters of 3.49 and 3.53, under 3.55 it counts those as differences;
+  the tests know the two, `_as_this_sqlite` in `tests/test_dbapi2.py`). The build before
   this (834ae64) differs in some 11,000 of them in this machine's own zone (no offset at all
   before the year 1601 on Windows) and in 66,000 to 81,000 under any `TZ` (not read
   there). This machine has no summer time and CI runs in UTC: the children under `TZ` are
@@ -615,10 +618,21 @@ A budget of `-` names none. Run them with `-X utf8`.
     wrong there: write it as a comparison that holds anywhere
     (`datetime(x, 'utc') = datetime(y, 'utc')`); `test_local_time_is_the_machines`
     compares the conversions themselves with `sqlite3` in the same process.
-  - SQLite: the Python 3.13 that uv installs on Linux has a newer SQLite than any here
-    (it keeps the sign of `-0.0` in a REAL column, and says `select 1; -- x` is not
-    complete). A test that compares with `sqlite3` holds for the versions it was run
-    with; the header of a pytest run says which one it had (`tests/conftest.py`).
+  - SQLite: every job compares with the `sqlite3` of the Python it runs, and they are not
+    the same one. On 2026-12-30: 3.55.0 on Linux under Python 3.13 (the 3.13.18 that uv
+    installs there), 3.50.4 under the other Pythons that uv installs, 3.43.2 under the
+    Python 3.9 of macOS; the wheel jobs print it before each test run, and so does the
+    header of a pytest run (`tests/conftest.py`). 3.55 answers otherwise than 3.49 to
+    3.53 in some twenty corners (a date written back as it was given, `floor`,
+    `printf('')`, `substr`, `round`, `excluded` in an upsert, `-0.0` in a REAL column,
+    `select 1; -- x` as not complete; the table is in ROADMAP.md), and Qsql answers as
+    3.49 to 3.53 do. So a test that compares with `sqlite3` holds for the versions it was
+    run with: 85145e0 passed everything here and failed on Linux in CI, on a 29th of
+    February that 3.55 writes as the 1st of March. To have 3.55 at hand, take the Python
+    3.13.18 of python-build-standalone (its release 20261215; a uv that does not know
+    that version yet does not install it, the archive of the release does), make a
+    virtual environment of it and run the tests, `funcfuzz` and `sql_golden.py` on a
+    copy of `tests/sql` with it.
 - A build of another commit for a before/after comparison needs its own `CARGO_TARGET_DIR`:
   with a shared one cargo took the other copy's artifacts for fresh, and "before" ran the
   new code (same numbers on both sides is the sign).
