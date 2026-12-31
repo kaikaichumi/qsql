@@ -254,6 +254,13 @@ pub trait Coord: Send + Sync {
     /// that it cannot be had in `mode`.
     fn try_lock(&self, byte: u64, mode: Mode) -> io::Result<bool>;
     fn unlock(&self, byte: u64) -> io::Result<()>;
+    /// Find the shared block by its name. Called with INIT held, before the block is first
+    /// looked at: where the last process to close takes the name away (POSIX), a block
+    /// found before INIT may be the one of a process that was closing then, which no later
+    /// process finds by that name.
+    fn attach(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn block(&self) -> &Block;
     /// This process, as the slots record it.
     fn pid(&self) -> u64;
@@ -344,7 +351,10 @@ enum Held {
 /// The machine of a simulation: its lock table and its shared block. Each simulated process
 /// has a `SimCoord` of it.
 pub struct SimWorld {
-    block: Box<Block>,
+    /// The block its name leads to now. As on POSIX, the last process to close takes the
+    /// name away (`forget`): who has the block keeps it, and the next one to look for the
+    /// name finds a new block.
+    named: Mutex<Arc<Block>>,
     locks: Mutex<std::collections::HashMap<u64, Held>>,
     changed: Condvar,
     next: AtomicU64,
@@ -352,20 +362,23 @@ pub struct SimWorld {
 
 impl SimWorld {
     pub fn new() -> Arc<SimWorld> {
+        Arc::new(SimWorld { named: Mutex::new(Self::new_block()), locks: Mutex::new(Default::default()), changed: Condvar::new(), next: AtomicU64::new(1) })
+    }
+
+    fn new_block() -> Arc<Block> {
         // SAFETY: every field of a block is an atomic integer, for which zero is a value
-        let block = unsafe { Box::<Block>::new_zeroed().assume_init() };
-        Arc::new(SimWorld { block, locks: Mutex::new(Default::default()), changed: Condvar::new(), next: AtomicU64::new(1) })
+        Arc::from(unsafe { Box::<Block>::new_zeroed().assume_init() })
     }
 
     /// A process of this machine.
     pub fn process(self: &Arc<Self>) -> Arc<SimCoord> {
-        Arc::new(SimCoord { world: self.clone(), id: self.next.fetch_add(1, Ordering::Relaxed), dead: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(SimCoord { world: self.clone(), id: self.next.fetch_add(1, Ordering::Relaxed), dead: std::sync::atomic::AtomicBool::new(false), block: std::sync::OnceLock::new() })
     }
 
     /// The machine went down: every lock and the shared memory are gone.
     pub fn crash(&self) {
         self.locks.lock().unwrap().clear();
-        self.block.magic.store(0, Ordering::SeqCst);
+        *self.named.lock().unwrap() = Self::new_block();
         self.changed.notify_all();
     }
 }
@@ -374,6 +387,8 @@ pub struct SimCoord {
     world: Arc<SimWorld>,
     id: u64,
     dead: std::sync::atomic::AtomicBool,
+    /// The block this process found by its name (`attach`).
+    block: std::sync::OnceLock<Arc<Block>>,
 }
 
 impl SimCoord {
@@ -451,12 +466,21 @@ impl Coord for SimCoord {
         Ok(())
     }
 
+    fn attach(&self) -> io::Result<()> {
+        self.block.get_or_init(|| self.world.named.lock().unwrap().clone());
+        Ok(())
+    }
+
     fn block(&self) -> &Block {
-        &self.world.block
+        self.block.get().expect("the shared block is looked at before the file's INIT lock was taken for it")
     }
 
     fn pid(&self) -> u64 {
         self.id
+    }
+
+    fn forget(&self) {
+        *self.world.named.lock().unwrap() = SimWorld::new_block();
     }
 
     fn alive(&self) -> bool {
@@ -652,9 +676,14 @@ mod os {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
     use super::{Block, Coord, Mode, BASE};
+
+    /// How long a process waits for a new block to get its length from another one that
+    /// found it at the same moment (see `open_shared`).
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const SIZED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
     // the kinds of a lock, as numbers of one type: `c_short` on macOS and the BSDs, `c_int`
     // on Linux
@@ -698,12 +727,18 @@ mod os {
     /// Linux and macOS (they belong to the descriptor, not the process, and a fork does not
     /// share them), classic fcntl locks elsewhere (they belong to the process, and every
     /// close of any descriptor of the file by this process drops them all: the descriptors
-    /// are kept until the database closes). The shared block is a POSIX shared memory object.
+    /// are kept until the database closes). The shared block is a POSIX shared memory object,
+    /// found by its name once INIT is held (`attach`): the last process to close takes the
+    /// name away under INIT, so the block a name leads to under INIT is the one the
+    /// processes that have the file share, or a new one when there are none.
     pub struct OsCoord {
         file: File,
-        view: *mut Block,
+        /// Null until `attach`.
+        view: AtomicPtr<Block>,
         len: usize,
         name: String,
+        /// Whoever may write the database may share its block.
+        mode: u32,
         identity: (u64, u64),
         /// The kernel has no open file description locks (before Linux 3.15).
         classic: AtomicBool,
@@ -728,24 +763,8 @@ mod os {
             }
             let name = format!("qsql-{h:016x}");
             let len = std::mem::size_of::<Block>();
-            // whoever may write the database may share its block
             let mode = meta.mode() & 0o666;
-            let shm = match open_shared(&name, mode, len) {
-                Ok(f) => f,
-                Err(e) => {
-                    super::unclaim(identity);
-                    return Err(e);
-                }
-            };
-            // SAFETY: a shared mapping of the whole object, which is `len` long
-            let view = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, shm.as_raw_fd(), 0) };
-            if view == libc::MAP_FAILED {
-                super::unclaim(identity);
-                return Err(io::Error::last_os_error());
-            }
-            // the mapping stays after its descriptor is closed
-            drop(shm);
-            Ok(OsCoord { file, view: view as *mut Block, len, name, identity, classic: AtomicBool::new(cfg!(not(any(target_os = "linux", target_os = "android", target_os = "macos")))) })
+            Ok(OsCoord { file, view: AtomicPtr::new(std::ptr::null_mut()), len, name, mode, identity, classic: AtomicBool::new(cfg!(not(any(target_os = "linux", target_os = "android", target_os = "macos")))) })
         }
 
         /// The file's identity: (device, inode).
@@ -782,6 +801,31 @@ mod os {
         }
     }
 
+    /// The block of that name, mapped: a new one when there is none.
+    fn map_shared(name: &str, mode: u32, len: usize) -> io::Result<*mut Block> {
+        let shm = open_shared(name, mode, len)?;
+        // SAFETY: a shared mapping of the whole object, which is `len` long
+        let view = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, shm.as_raw_fd(), 0) };
+        if view == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // (the mapping stays after its descriptor is closed)
+        Ok(view as *mut Block)
+    }
+
+    /// Take the name away: whoever has the block mapped keeps it, and the next one to ask
+    /// for the name gets a new block.
+    fn unlink_shared(name: &str) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _ = std::fs::remove_file(format!("/dev/shm/{name}"));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let c = std::ffi::CString::new(format!("/{name}")).unwrap();
+            // SAFETY: a valid name
+            unsafe { libc::shm_unlink(c.as_ptr()) };
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn open_shared(name: &str, mode: u32, len: usize) -> io::Result<File> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -808,9 +852,16 @@ mod os {
         let f = unsafe { File::from_raw_fd(fd) };
         // SAFETY: fchmod of a valid descriptor
         unsafe { libc::fchmod(fd, mode as libc::mode_t) };
-        // an object's length can be set once on macOS
-        if f.metadata()?.len() < len as u64 {
-            f.set_len(len as u64)?;
+        // An object's length is set once on macOS, and of those that find a new object at
+        // the same moment one sets it: the others are refused (EINVAL) from the moment it
+        // begins, and the object shows its length, and can be mapped, when it is done.
+        let until = std::time::Instant::now() + SIZED_WITHIN;
+        while f.metadata()?.len() < len as u64 {
+            match f.set_len(len as u64) {
+                Ok(()) => break,
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_micros(200)),
+                Err(e) => return Err(e),
+            }
         }
         Ok(f)
     }
@@ -893,9 +944,24 @@ mod os {
             self.fcntl(byte, UNLCK).map(|_| ())
         }
 
+        fn attach(&self) -> io::Result<()> {
+            if !self.view.load(Ordering::Acquire).is_null() {
+                return Ok(());
+            }
+            let view = map_shared(&self.name, self.mode, self.len)?;
+            if self.view.compare_exchange(std::ptr::null_mut(), view, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                // (another thread of the opener was here first)
+                // SAFETY: the mapping just made, which nobody else has seen
+                unsafe { libc::munmap(view as *mut _, self.len) };
+            }
+            Ok(())
+        }
+
         fn block(&self) -> &Block {
+            let view = self.view.load(Ordering::Acquire);
+            assert!(!view.is_null(), "the shared block is looked at before the file's INIT lock was taken for it");
             // SAFETY: as on Windows
-            unsafe { &*self.view }
+            unsafe { &*view }
         }
 
         fn pid(&self) -> u64 {
@@ -903,22 +969,56 @@ mod os {
         }
 
         fn forget(&self) {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let _ = std::fs::remove_file(format!("/dev/shm/{}", self.name));
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            {
-                let c = std::ffi::CString::new(format!("/{}", self.name)).unwrap();
-                // SAFETY: a valid name
-                unsafe { libc::shm_unlink(c.as_ptr()) };
-            }
+            unlink_shared(&self.name);
         }
     }
 
     impl Drop for OsCoord {
         fn drop(&mut self) {
-            // SAFETY: the mapping made in `open`, not used after this
-            unsafe { libc::munmap(self.view as *mut _, self.len) };
+            let view = *self.view.get_mut();
+            if !view.is_null() {
+                // SAFETY: the mapping made in `attach`, not used after this
+                unsafe { libc::munmap(view as *mut _, self.len) };
+            }
             super::unclaim(self.identity);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// Threads that ask for a new block at the same moment all get it, and it is one
+        /// block. (On macOS one of them gives the object its length, and the others used
+        /// to end there with "Invalid argument".)
+        #[test]
+        fn a_new_block_asked_for_by_several_at_once_is_one_block() {
+            let len = std::mem::size_of::<super::Block>();
+            for round in 0..300u64 {
+                let name = format!("qsql-t{}-{round}", std::process::id());
+                let start = std::sync::Barrier::new(8);
+                let views: Vec<usize> = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..8)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                super::map_shared(&name, 0o600, len).map(|v| v as usize)
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|h| h.join().unwrap().unwrap_or_else(|e| panic!("round {round}: {e}"))).collect()
+                });
+                super::unlink_shared(&name);
+                // what one writes the others read
+                // SAFETY: mappings of `len` bytes made above, used by this thread alone
+                unsafe {
+                    (views[0] as *mut u64).write_volatile(round + 1);
+                    for v in &views {
+                        assert_eq!((*v as *const u64).read_volatile(), round + 1, "round {round}");
+                    }
+                    for v in views {
+                        libc::munmap(v as *mut _, len);
+                    }
+                }
+            }
         }
     }
 }
@@ -983,6 +1083,7 @@ mod tests {
     fn a_pin_is_read_whole() {
         let world = SimWorld::new();
         let block = world.process();
+        block.attach().unwrap();
         let slot = &block.block().slots[3];
         assert!(slot.pins().is_empty());
         let dir = BlobRef { page: 7, off: 0, len: 100, crc: 9 };
@@ -1020,6 +1121,8 @@ mod tests {
         // a second handle of this process, as another process would have one
         unclaim(a.identity());
         let b = OsCoord::open(&path).unwrap();
+        a.attach().unwrap();
+        b.attach().unwrap();
         assert!(a.try_lock(PRESENT, Mode::Shared).unwrap());
         assert!(b.try_lock(PRESENT, Mode::Shared).unwrap());
         assert!(!b.try_lock(PRESENT, Mode::Exclusive).unwrap());

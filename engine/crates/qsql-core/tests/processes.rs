@@ -563,6 +563,35 @@ fn processes_killed_at_random_writes_leave_the_others_going() {
     assert!(killed > 10 && crashes > 5, "{killed} kills, {crashes} crashes");
 }
 
+/// The last process to close takes the shared block's name with it, and whoever opens the
+/// file next finds a new block under that name. So a process looks for the block once it
+/// holds INIT, when nobody can be closing. One that had found it before, while the last
+/// process was still closing, has the file alone with a block nobody else finds: every
+/// later process is refused for as long as that one stays (what a process on Linux or
+/// macOS did until the order was this one).
+#[test]
+fn the_shared_block_is_looked_for_when_no_process_can_be_closing() {
+    let mut m = Machine::new(1);
+    let last = m.create();
+    // a process is about to open as the last one closes: it has the file alone, and the
+    // next one shares it with that one
+    let (options, _io) = m.options(false);
+    drop(last);
+    let a = Database::open_with("shared.qsql", options).unwrap();
+    let b = m.open(false).unwrap();
+    assert_eq!(a.sharing_counts().unwrap().members, 2);
+    drop(b);
+    // the same with the block found before the last one closed
+    let (options, _io) = m.options(false);
+    options.coord.as_ref().unwrap().attach().unwrap();
+    drop(a);
+    let _alone = Database::open_with("shared.qsql", options).unwrap();
+    match m.open(false) {
+        Err(Error::Busy(e)) => assert!(e.contains("shares no memory"), "{e}"),
+        other => panic!("a process that shares no block with the one that has the file: {:?}", other.map(|_| ())),
+    }
+}
+
 // ---- real processes: this test binary run again as a child (`child` below) ----
 
 fn shared_options() -> Options {
