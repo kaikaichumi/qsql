@@ -687,6 +687,20 @@ fn child() {
             db.stop_background();
             out(SENT.load(Ordering::SeqCst).to_string());
         }
+        // the file opened when the parent says so, and closed when it says so again
+        "opener" => {
+            out("ready".into());
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            match Database::open_with(path, shared_options()) {
+                Ok(db) => {
+                    out(format!("opened {}", int(&db, "SELECT count(*) FROM t")));
+                    let _ = std::io::stdin().read_line(&mut line);
+                    drop(db);
+                }
+                Err(e) => out(format!("failed: {e}")),
+            }
+        }
         // what `api_two_processes` of the SQLite comparison does in the second process
         "second" => {
             let db = Database::open_with(path, shared_options()).unwrap_or_else(|e| panic!("open: {e}"));
@@ -853,6 +867,87 @@ fn writers_in_eight_processes_take_turns() {
     assert_eq!(int(&db, "SELECT count(*) FROM log"), all as i64);
     assert_eq!(int(&db, "SELECT total FROM counter"), all as i64);
     db.check().unwrap();
+}
+
+/// A process in the role `opener`, waiting to be told to open the file.
+fn opener(path: &std::path::Path) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>) {
+    let mut c = spawn("opener", &[path.to_str().unwrap()]);
+    let mut r = std::io::BufReader::new(c.stdout.take().unwrap());
+    assert_eq!(line(&mut c, &mut r), "ready");
+    (c, r)
+}
+
+/// Tell an `opener` to go on (to open, then to close). One that has ended is not told.
+fn go(c: &mut std::process::Child) {
+    use std::io::Write;
+    let _ = writeln!(c.stdin.as_mut().unwrap());
+}
+
+/// A file nobody has open is opened by eight processes at the same moment, time after
+/// time: each of them gets it. (On macOS the block they share is given its length once, by
+/// one of them, and another that found it new at the same moment ended with "Invalid
+/// argument".)
+#[test]
+fn processes_that_open_a_file_at_the_same_moment_all_get_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("at-once.qsql");
+    let db = Database::create_with(&path, schema(), shared_options()).unwrap();
+    db.sql("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)", &[]).unwrap();
+    // (the last process to leave takes the shared block with it: the next ones make it anew)
+    drop(db);
+    let rounds: usize = std::env::var("QSQL_OPEN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    for round in 0..rounds {
+        let mut children: Vec<_> = (0..8).map(|_| opener(&path)).collect();
+        for (c, _) in &mut children {
+            go(c);
+        }
+        let answers: Vec<String> = children.iter_mut().map(|(c, r)| line(c, r)).collect();
+        for (c, _) in &mut children {
+            go(c);
+        }
+        for (mut c, _) in children {
+            assert!(c.wait().unwrap().success());
+        }
+        assert!(answers.iter().all(|a| a == "opened 1"), "round {round}: {answers:?}");
+    }
+    let db = Database::open(&path).unwrap();
+    db.check().unwrap();
+}
+
+/// A process opens the file while the last one that had it is closing: it has the file
+/// alone then, and the next process to open it shares it with that one. (On Linux and
+/// macOS the last process to close takes the shared block's name away as it goes. One that
+/// had found the block before that was left with a block nobody else could find, and every
+/// later process was refused, `shares no memory`, for as long as that one had the file.)
+#[test]
+fn a_process_that_opens_as_the_last_one_closes_shares_the_file_with_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    // how long after the close has begun the other process is told to open, in microseconds
+    let after = [0u64, 100, 300, 600, 1_000, 2_000, 4_000];
+    let rounds: usize = std::env::var("QSQL_OPEN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(21);
+    for round in 0..rounds {
+        let path = dir.path().join(format!("as-it-closes-{round}.qsql"));
+        let db = Database::create_with(&path, schema(), shared_options()).unwrap();
+        db.sql("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)", &[]).unwrap();
+        // something for the close to do: commits that no checkpoint holds yet
+        db.sql("CREATE TABLE filler (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        for i in 0..200 {
+            db.sql("INSERT INTO filler (body) VALUES ($1)", &[Value::Text(format!("{i:0>400}"))]).unwrap();
+        }
+        let (mut a, mut ra) = opener(&path);
+        let closing = std::thread::spawn(move || drop(db));
+        std::thread::sleep(Duration::from_micros(after[round % after.len()]));
+        go(&mut a);
+        closing.join().unwrap();
+        assert_eq!(line(&mut a, &mut ra), "opened 1", "round {round}: the one that opened as the file was closed");
+        let (mut b, mut rb) = opener(&path);
+        go(&mut b);
+        let second = line(&mut b, &mut rb);
+        go(&mut a);
+        go(&mut b);
+        assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+        assert_eq!(second, "opened 1", "round {round}: the next one");
+    }
 }
 
 static SENT: AtomicU64 = AtomicU64::new(0);
