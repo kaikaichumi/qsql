@@ -8,10 +8,11 @@
 //! every allocation until they move on (re-base) or end.
 //!
 //! What a process does here, protocol by protocol, and what its death at any point leaves:
-//! - Open: under INIT, alone (PRESENT taken exclusively) it recovers the file as one process
-//!   always did, makes what it replayed durable and publishes it, and makes the shared block
-//!   new; otherwise it joins the block the others share. Either way it takes a slot and pins
-//!   the published checkpoint. Dead in the middle: INIT and the slot are free again.
+//! - Open: under INIT, where it finds the shared block by its name; alone (PRESENT taken
+//!   exclusively) it recovers the file as one process always did, makes what it replayed
+//!   durable and publishes it, and makes the shared block new; otherwise it joins the block
+//!   the others share. Either way it takes a slot and pins the published checkpoint. Dead
+//!   in the middle: INIT and the slot are free again.
 //! - A statement: one load of the published commit, and when it is ahead of the state, the
 //!   frames up to it are read and applied (`fresh`). When the log it was reading was taken
 //!   again, the state is built anew from the newest checkpoint (`rebase`).
@@ -22,7 +23,8 @@
 //! - A checkpoint: from a state at the newest commit and checkpoint, with the pages pinned
 //!   by others excluded; published after its superblock is durable.
 //! - Close: under INIT, the last process to leave does what one process alone did at close
-//!   (a checkpoint, a compaction); the others leave the log to whoever stays.
+//!   (a checkpoint, a compaction), and takes the shared block's name away where it would
+//!   outlive every process; the others leave the log to whoever stays.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -114,7 +116,11 @@ impl<'a> Init<'a> {
         if !lock_until(coord, INIT, Mode::Exclusive, Instant::now() + timeout)? {
             return Err(Error::Busy(format!("{}: another process has been opening or closing the file for {timeout:?}", path.display())));
         }
-        Ok(Init(coord))
+        let init = Init(coord);
+        // the block the file's processes share is found now and not before: a process that
+        // was the last to close while this one waited has taken the block's name with it
+        coord.attach()?;
+        Ok(init)
     }
 }
 

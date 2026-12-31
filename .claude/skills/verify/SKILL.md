@@ -58,6 +58,19 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   killed between two particular writes: `cargo test -p qsql-core --test processes` has a
   simulation for that (`QSQL_SEED`; one seed in some thousand found a commit written
   over a log link that no commit followed, which no flow at the surface ever met).
+  Two more that no flow here reaches, because Windows has neither: on Linux and macOS
+  the block of memory the processes share has a name that the last process to close
+  takes away, so a process looks for it once it holds INIT (`Coord::attach`), when
+  nobody can be closing. One that found it before had the file alone with a block
+  nobody else found, and every later process was refused (`shares no memory`) while
+  it stayed; and on macOS, of several processes that found the block new at the same
+  moment, one gives it its length and another could end with `Invalid argument` (a
+  block's length is set once there). Three tests of that program hold them: the
+  simulated machine has such a name
+  (`the_shared_block_is_looked_for_when_no_process_can_be_closing`, which fails here
+  too when a process finds the block as early as it used to), and real processes open
+  a file at the same moment and while the last one closes (on Windows those two tell
+  nothing: only CI's Linux and macOS do).
 - Queries against SQLite: what a query answers is SQLite's answer, so a change to the SQL
   layer is checked against SQLite itself, not against expectations written by hand.
   `cargo test -p qsql-core --test sql_golden` (answers written by SQLite 3.55.0 through
@@ -587,6 +600,7 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `lexical_edges.py DIR FIXTURES OUT.json` | commits of more chunks than a batch holds, one row of 68,000 chunks, very frequent terms, rows without a term, files of 0.13.0 written to and vacuumed; run it with two builds and `cmp` what they wrote |
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
 | `processes.py DIR [ROUNDS] [SEED]` | several processes on one file: reads and writes across them, a held transaction, writers killed at random |
+| `unix_typecheck.py REPO DIR [TARGET]` | no flow: type-checks the Unix half of `store/coord.rs`, which Windows does not compile, for an installed Unix target |
 | `upgrade.py FIXTURE DIR` | a file of 0.13.0 under what this version added, then `VACUUM` |
 | `as_sqlite_355.py [EXE DIR]` | what SQLite's versions answer differently (a REAL as a text, dates, `printf`, `inf`, IN, `x.*`, an upsert's `excluded`), asked through `qsql.connect`, `qsql.dbapi2` and the server, and of `sqlite3` where it is 3.55 |
 | `local_time.py [MOMENTS] [SEED]` | `'localtime'` and `'utc'` beside sqlite3, in the machine's time zone and in children under other `TZ` values: run it with each SQLite version |
@@ -621,7 +635,12 @@ A budget of `-` names none. Run them with `-X utf8`.
   this machine could show:
   - macOS: nothing here compiles for it. `libc`'s types differ there (`F_RDLCK` is a
     `c_short`, a `c_int` on Linux): code under `#[cfg(unix)]` gives such a number its
-    type itself (`store/coord.rs`, `RDLCK`).
+    type itself (`store/coord.rs`, `RDLCK`). `flows/unix_typecheck.py REPO DIR` at
+    least type-checks the Unix half of that file here, its Linux arms and its other
+    arms, for an installed Android target. And a test that passed five runs in a row
+    failed the sixth (2026-12-31, `writers_in_eight_processes_take_turns`: eight
+    processes open a file nobody has, and one got `Invalid argument`): a job that
+    fails there in a test of several processes is read before it is run again.
   - The time zone: CI runs in UTC, this machine does not. A statement of `tests/sql`
     whose answer depends on it (`'utc'`, `'localtime'` shown as a time) is right here and
     wrong there: write it as a comparison that holds anywhere

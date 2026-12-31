@@ -563,6 +563,35 @@ fn processes_killed_at_random_writes_leave_the_others_going() {
     assert!(killed > 10 && crashes > 5, "{killed} kills, {crashes} crashes");
 }
 
+/// The last process to close takes the shared block's name with it, and whoever opens the
+/// file next finds a new block under that name. So a process looks for the block once it
+/// holds INIT, when nobody can be closing. One that had found it before, while the last
+/// process was still closing, has the file alone with a block nobody else finds: every
+/// later process is refused for as long as that one stays (what a process on Linux or
+/// macOS did until the order was this one).
+#[test]
+fn the_shared_block_is_looked_for_when_no_process_can_be_closing() {
+    let mut m = Machine::new(1);
+    let last = m.create();
+    // a process is about to open as the last one closes: it has the file alone, and the
+    // next one shares it with that one
+    let (options, _io) = m.options(false);
+    drop(last);
+    let a = Database::open_with("shared.qsql", options).unwrap();
+    let b = m.open(false).unwrap();
+    assert_eq!(a.sharing_counts().unwrap().members, 2);
+    drop(b);
+    // the same with the block found before the last one closed
+    let (options, _io) = m.options(false);
+    options.coord.as_ref().unwrap().attach().unwrap();
+    drop(a);
+    let _alone = Database::open_with("shared.qsql", options).unwrap();
+    match m.open(false) {
+        Err(Error::Busy(e)) => assert!(e.contains("shares no memory"), "{e}"),
+        other => panic!("a process that shares no block with the one that has the file: {:?}", other.map(|_| ())),
+    }
+}
+
 // ---- real processes: this test binary run again as a child (`child` below) ----
 
 fn shared_options() -> Options {
@@ -686,6 +715,20 @@ fn child() {
             std::io::stdin().read_line(&mut line).unwrap();
             db.stop_background();
             out(SENT.load(Ordering::SeqCst).to_string());
+        }
+        // the file opened when the parent says so, and closed when it says so again
+        "opener" => {
+            out("ready".into());
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            match Database::open_with(path, shared_options()) {
+                Ok(db) => {
+                    out(format!("opened {}", int(&db, "SELECT count(*) FROM t")));
+                    let _ = std::io::stdin().read_line(&mut line);
+                    drop(db);
+                }
+                Err(e) => out(format!("failed: {e}")),
+            }
         }
         // what `api_two_processes` of the SQLite comparison does in the second process
         "second" => {
@@ -853,6 +896,87 @@ fn writers_in_eight_processes_take_turns() {
     assert_eq!(int(&db, "SELECT count(*) FROM log"), all as i64);
     assert_eq!(int(&db, "SELECT total FROM counter"), all as i64);
     db.check().unwrap();
+}
+
+/// A process in the role `opener`, waiting to be told to open the file.
+fn opener(path: &std::path::Path) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>) {
+    let mut c = spawn("opener", &[path.to_str().unwrap()]);
+    let mut r = std::io::BufReader::new(c.stdout.take().unwrap());
+    assert_eq!(line(&mut c, &mut r), "ready");
+    (c, r)
+}
+
+/// Tell an `opener` to go on (to open, then to close). One that has ended is not told.
+fn go(c: &mut std::process::Child) {
+    use std::io::Write;
+    let _ = writeln!(c.stdin.as_mut().unwrap());
+}
+
+/// A file nobody has open is opened by eight processes at the same moment, time after
+/// time: each of them gets it. (On macOS the block they share is given its length once, by
+/// one of them, and another that found it new at the same moment ended with "Invalid
+/// argument".)
+#[test]
+fn processes_that_open_a_file_at_the_same_moment_all_get_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("at-once.qsql");
+    let db = Database::create_with(&path, schema(), shared_options()).unwrap();
+    db.sql("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)", &[]).unwrap();
+    // (the last process to leave takes the shared block with it: the next ones make it anew)
+    drop(db);
+    let rounds: usize = std::env::var("QSQL_OPEN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    for round in 0..rounds {
+        let mut children: Vec<_> = (0..8).map(|_| opener(&path)).collect();
+        for (c, _) in &mut children {
+            go(c);
+        }
+        let answers: Vec<String> = children.iter_mut().map(|(c, r)| line(c, r)).collect();
+        for (c, _) in &mut children {
+            go(c);
+        }
+        for (mut c, _) in children {
+            assert!(c.wait().unwrap().success());
+        }
+        assert!(answers.iter().all(|a| a == "opened 1"), "round {round}: {answers:?}");
+    }
+    let db = Database::open(&path).unwrap();
+    db.check().unwrap();
+}
+
+/// A process opens the file while the last one that had it is closing: it has the file
+/// alone then, and the next process to open it shares it with that one. (On Linux and
+/// macOS the last process to close takes the shared block's name away as it goes. One that
+/// had found the block before that was left with a block nobody else could find, and every
+/// later process was refused, `shares no memory`, for as long as that one had the file.)
+#[test]
+fn a_process_that_opens_as_the_last_one_closes_shares_the_file_with_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    // how long after the close has begun the other process is told to open, in microseconds
+    let after = [0u64, 100, 300, 600, 1_000, 2_000, 4_000];
+    let rounds: usize = std::env::var("QSQL_OPEN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(21);
+    for round in 0..rounds {
+        let path = dir.path().join(format!("as-it-closes-{round}.qsql"));
+        let db = Database::create_with(&path, schema(), shared_options()).unwrap();
+        db.sql("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)", &[]).unwrap();
+        // something for the close to do: commits that no checkpoint holds yet
+        db.sql("CREATE TABLE filler (id INTEGER PRIMARY KEY, body TEXT)", &[]).unwrap();
+        for i in 0..200 {
+            db.sql("INSERT INTO filler (body) VALUES ($1)", &[Value::Text(format!("{i:0>400}"))]).unwrap();
+        }
+        let (mut a, mut ra) = opener(&path);
+        let closing = std::thread::spawn(move || drop(db));
+        std::thread::sleep(Duration::from_micros(after[round % after.len()]));
+        go(&mut a);
+        closing.join().unwrap();
+        assert_eq!(line(&mut a, &mut ra), "opened 1", "round {round}: the one that opened as the file was closed");
+        let (mut b, mut rb) = opener(&path);
+        go(&mut b);
+        let second = line(&mut b, &mut rb);
+        go(&mut a);
+        go(&mut b);
+        assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+        assert_eq!(second, "opened 1", "round {round}: the next one");
+    }
 }
 
 static SENT: AtomicU64 = AtomicU64::new(0);
