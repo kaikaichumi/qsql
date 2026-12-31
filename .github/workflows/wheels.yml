@@ -159,7 +159,9 @@ jobs:
         working-directory: engine
         shell: bash
         run: |
-          libs=$(cargo rustc --release -p qsql-c --lib --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/^.*native-static-libs: //p' | tail -1)
+          # (without colours: the line would end in the code that turns them off)
+          esc=$(printf '\033')
+          libs=$(cargo rustc --color never --release -p qsql-c --lib --crate-type staticlib -- --print native-static-libs 2>&1 | sed "s/${esc}\[[0-9;]*m//g" | sed -n 's/^.*native-static-libs: //p' | tail -1)
           echo "$libs"
           test -n "$libs"
           echo "QSQL_C_STATIC_LIBS=$libs" >> "$GITHUB_ENV"
