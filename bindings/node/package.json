@@ -13,7 +13,9 @@
   "types": "lib/index.d.ts",
   "files": [
     "lib/",
-    "prebuilds/"
+    "prebuilds/",
+    "NOTICE",
+    "THIRD-PARTY.md"
   ],
   "engines": {
     "node": ">=18"

@@ -166,9 +166,50 @@ macOS 上曾經不能用：整個檔案的鎖和單一位元組的鎖在 macOS �
 - [x] 升級測試：0.13.0 寫的檔案（正常關閉的、留著日誌沒關的各一個）用新版開啟，跑 0.13.0 沒有的查詢，加檢視、觸發器、外鍵、`ALTER TABLE`，讓另一個行程一起讀寫，經 `qsql.dbapi2` 讀，`VACUUM` 轉成新格式，前後答案相同（`.claude/skills/verify/flows/upgrade.py`，加上引擎與 Python 原有的升級測試）
 - [x] 發布說明列出新功能、不相容的地方，以及和 SQLite 仍然不同的地方：[CHANGELOG.md](CHANGELOG.md)
 - [x] 跟上 SQLite 3.55.0：它在二十幾個邊角情形改了答案，並新增 `weekday -N`、`end of month`、`%j`。Qsql 的答案現在和 3.55.0 相同，`tests/sql` 的答案改由 3.55.0 寫，3.49 與 3.53 不同的地方列在下面「和 SQLite 不同的地方」的表裡；沒有跟的兩項（`REAL` 欄位裡的 `-0.0`、JSON5）也列在那裡
-- [ ] 發布前請使用者決定
+- [x] 發布前請使用者決定：2026-12-31 的答覆是「幫我把這些改進完再發佈」，「這些」指當時列出的、和 SQLite 相比還差的地方，整理成下面的階段 13
 
-0.14.0 還沒有發布。要在哪個階段之後發布由使用者決定；每次詢問時，會把當時還缺的項目一起列出來。
+0.14.0 還沒有發布。階段 13 做完、`/verify` 與 CI 都通過之後發布。
+
+## 階段 13：發布前補上的差距
+
+2026-12-31 列給使用者的差距，逐項的處理方式如下。做完一項勾一項；決定不改的寫明理由。
+
+功能：
+
+- [ ] `ATTACH`／`DETACH`：一個連線同時讀寫幾個檔案，`別名.資料表`、跨檔案的 join 與 `INSERT ... SELECT`、`PRAGMA database_list`；`VACUUM INTO`。和 SQLite 逐句比對（對照測試與隨機查詢都加上附加的資料庫）
+- [ ] JSON 照 SQLite 的做法重寫（內部用 SQLite 的 JSONB 格式）：JSON5、`jsonb` 系列函式、數字與跳脫照原樣寫回、重複的名稱全部保留、無限大、`-0`、`json_each`／`json_tree` 的 `id`；另外補 `unistr()`、`unistr_quote()`
+- 虛擬資料表（`CREATE VIRTUAL TABLE`）與擴充模組（`load_extension`）不做：兩者都是用 C 寫、直接接在 SQLite 引擎內部的外掛機制，換了引擎就接不上。它們最常見的用途 Qsql 已經有對應的做法：全文檢索（FTS5）與向量用檢索索引，`qsql import` 會把 FTS5 資料表的內容搬過來並建議對應的檢索索引；自訂函式用 `create_function`、`create_aggregate`、`create_window_function`、`create_collation`；`json_each`、`generate_series`、`pragma_table_info()` 這些以資料表形式出現的函式本來就有
+
+套件：
+
+- [ ] C 函式庫與 Node.js 原生模組由 CI 在五個平台（Linux x86_64 與 arm64、Windows x64、macOS arm64 與 x86_64）編譯並執行各自的測試；發布時附在 GitHub release：C 是標頭檔加動態與靜態函式庫，Node.js 是一個含各平台原生模組的 `.tgz`，`npm install 網址` 就能用，不需要 Rust
+
+記憶體與速度：
+
+- [ ] 載入時的記憶體：一次交易寫入幾千段文字時的最高用量（8,000 段文字加向量約 210 MiB，SQLite 26 MiB）
+- [ ] 沒有索引的大量寫入（每秒約 97 萬列，SQLite 約 135 萬列）
+
+和 SQLite 答案不同、還沒修的：
+
+- [ ] 對照測試裡標成已知的 5 個（暫存資料表不能和檔案裡的資料表同名 4 個；`DEFAULT` 的常數和欄位型別不合 1 個）
+- [ ] 隨機寫入比對剩下的四種，都發生在參照或觸發器提到已刪除資料表的資料表上
+- [ ] 觸發器裡 `RAISE` 的錯誤碼（SQLite 是 1811，Qsql 是 19）
+- [ ] `REAL` 欄位裡的 `-0.0`（SQLite 3.55 保留負號）
+
+多個行程：
+
+- [ ] macOS：被強制終止的行程留下的共用區塊，大小和現在這一版不同時開檔失敗
+- [ ] CI 在 Linux 與 macOS 上也跑「三個行程寫入、隨機終止其中一個」的流程（原本只在 Windows 上跑過）；模擬測試多跑幾千個種子
+
+不改的，和理由：
+
+- 寫入時檢查型別、`BOOLEAN`／`JSON`／`VECTOR` 是真正的型別：2026-12-17 的決定（查詢照 SQLite，存入維持嚴格）
+- 0.14.0 寫過的檔案 0.13.0 打不開：檔案格式換了，舊版程式讀不懂新格式；反過來 0.14.0 能開 0.13.0 的檔案
+- 0.13.0 的複本在主節點重啟後停止更新：已經修好，發布 0.14.0 就是解法
+
+最後：
+
+- [ ] 文件、CHANGELOG 與本清單更新；`/verify` 通過後提交；CI 全部通過；發布 0.14.0（PyPI 與 GitHub release）
 
 ## 和 SQLite 不同的地方
 
