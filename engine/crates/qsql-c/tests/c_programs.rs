@@ -13,18 +13,29 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Where cargo put the library: beside this test program, where `cargo test` writes it each
-/// time (the copy in the directory above is renewed by `cargo build` only).
+/// Where cargo put the library that this `cargo test` built. Cargo has laid its files out
+/// in two ways: the library beside the test programs (`target/release/deps`), or every
+/// target in a directory of its own (`target/release/build/qsql-c/HASH/out`, the test
+/// program in one and the library in another). Either way `target/release` has a copy that
+/// `cargo build` alone renews. So the directories above this program and the `out` of their
+/// neighbours are looked through, and of the copies found the newest is the one just built.
 fn library_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let deps = exe.parent().unwrap().to_path_buf();
     let name = if cfg!(windows) { "qsql.dll.lib" } else if cfg!(target_os = "macos") { "libqsql.dylib" } else { "libqsql.so" };
-    for d in [&deps, &deps.parent().unwrap().to_path_buf()] {
-        if d.join(name).exists() {
-            return d.clone();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in exe.ancestors().skip(1).take(5) {
+        if dir.join(name).exists() {
+            found.push(dir.to_path_buf());
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let out = entry.path().join("out");
+            if out.join(name).exists() {
+                found.push(out);
+            }
         }
     }
-    panic!("no {name} beside {}: build the library first (cargo build -p qsql-c)", deps.display());
+    let written = |dir: &PathBuf| dir.join(name).metadata().and_then(|m| m.modified()).ok();
+    found.into_iter().max_by_key(written).unwrap_or_else(|| panic!("no {name} near {}: build the library first (cargo build -p qsql-c)", exe.display()))
 }
 
 /// The system libraries the static library needs (what `cargo rustc -p qsql-c --lib
