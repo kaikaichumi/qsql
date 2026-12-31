@@ -723,7 +723,6 @@ impl<'a> Writer<'a> {
     fn insert_row(&mut self, def: &Arc<TableDef>, mut row: Row, or: Option<OnFail>, fires: &Fires, upserts: &[Upsert], highest: &mut Option<i64>) -> Result<Option<(Row, bool)>> {
         let n = def.columns.len();
         let number = def.int_key().then(|| def.pk.first().map_or(n, |&c| c as usize));
-        let given = (!upserts.is_empty()).then(|| row.clone());
         settle(def, &mut row)?;
         if !fires.before.is_empty() {
             let mut shown = row.clone();
@@ -759,10 +758,12 @@ impl<'a> Writer<'a> {
                 let Some(at) = conflicts.iter().position(|(which, _)| u.target.is_none_or(|t| t == *which)) else { continue };
                 return match &u.update {
                     None => Ok(None),
+                    // (`excluded.*` names the row as the columns' types have converted it:
+                    // SQLite up to 3.53 showed it as it was given where the conflict was over
+                    // the row's number)
                     Some((cols, sets, filter)) => {
-                        let (which, pk) = conflicts.swap_remove(at);
-                        let excluded = excluded(def, &row, given.as_deref(), which, upserts[0].target);
-                        Ok(self.upsert(def, pk, &excluded, (cols, sets, filter.as_ref()), or)?.map(|r| (r, false)))
+                        let (_, pk) = conflicts.swap_remove(at);
+                        Ok(self.upsert(def, pk, &row, (cols, sets, filter.as_ref()), or)?.map(|r| (r, false)))
                     }
                 };
             }
@@ -1513,25 +1514,6 @@ pub fn settle(def: &TableDef, row: &mut [Value]) -> Result<()> {
         def.compiled()?.generate(def, row)?;
     }
     Ok(())
-}
-
-/// The row `excluded.*` names in a DO UPDATE, as SQLite has it where it finds the conflict.
-/// Before it looks at an index (first at the one an ON CONFLICT names first), or where a
-/// CHECK or a generated column is to see the row, the columns' types convert it; a conflict
-/// over the row's number is found before that, and sees the row as `given` then, but for
-/// that number, and with a REAL column reading an integer as a real.
-fn excluded(def: &TableDef, row: &[Value], given: Option<&[Value]>, which: Unique, first: Option<Unique>) -> Row {
-    let early = which == Unique::Key && def.int_key() && !matches!(first, Some(Unique::Index(_))) && def.more.checks.is_empty() && def.columns.iter().all(|c| c.more.generated.is_none());
-    let Some(given) = given.filter(|_| early) else { return row.to_vec() };
-    let mut out = given.to_vec();
-    let number = def.pk.first().map_or(def.columns.len(), |&c| c as usize);
-    out[number] = row[number].clone();
-    for (v, c) in out.iter_mut().zip(&def.columns) {
-        if let (Type::Real, Value::Int(i)) = (&c.ty, &*v) {
-            *v = Value::Float(*i as f64);
-        }
-    }
-    out
 }
 
 /// A row that is changed keeps a number: no OR IGNORE and no default helps where its INTEGER

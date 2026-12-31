@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Date and time functions: the forms of time values, every modifier, strftime's conversions,
 # timediff, and the values of a table. The current time is left out: it is never the same.
 
@@ -41,7 +41,7 @@ SELECT date('2023-02-29'), date('2024-02-29'), date('2024-04-31'), time('25:00')
 
 SELECT datetime('2024-03-15 24:00:00');
 ----
-"2024-03-15 24:00:00"
+"2024-03-16 00:00:00"
 
 SELECT datetime(' 2024-03-15 '), date('0000-01-01'), date('9999-12-31'), time('10:20:30.4'), strftime('%f', '10:20:30.5');
 ----
@@ -123,7 +123,7 @@ SELECT date('2024-03-15', 'weekday 0'), date('2024-03-15', 'weekday 5'), date('2
 
 SELECT date('2024-03-15', 'weekday 7'), date('2024-03-15', 'weekday -1'), date('2024-03-15', 'START OF MONTH'), date('2024-03-15', 'start of week');
 ----
-NULL NULL "2024-03-01" NULL
+NULL "2024-03-11" "2024-03-01" NULL
 
 SELECT date('2024-03-15', 'start of month', 'weekday 1'), date('2024-12-31', 'start of year', 'weekday 0');
 ----
@@ -304,11 +304,11 @@ SELECT id, round((julianday(at) - julianday('2024-01-15 08:30:00')) * 24, 2) FRO
 ## the ISO year of a date before the year 1
 SELECT strftime('%Y|%G|%g|%j|%V|%u', 0), strftime('%g|%G|%Y', 100000), strftime('%g|%G|%Y', '0000-01-01'), strftime('%g|%G|%Y', '0001-01-01');
 ----
-"-4713|-4713|-13|328|48|1" "-39|-4439|-4439" "-1|-001|0000" "01|0001|0001"
+"-4713|-4713|13|328|48|1" "39|-4439|-4439" "01|-0001|0000" "01|0001|0001"
 
 SELECT strftime('%g|%G|%Y|%V', 1721059.5), strftime('%g|%G|%Y|%V', 1721058), strftime('%G %g', '0000-01-03', '-5 days'), strftime('%g', '2024-12-30'), strftime('%g', '1905-01-01');
 ----
-"-1|-001|0000|52" "-1|-001|-001|52" "-001 -1" "25" "04"
+"01|-0001|0000|52" "01|-0001|-0001|52" "-0001 01" "25" "04"
 
 ## steps that leave the range of dates and come back
 SELECT date(1e-05, '-00:00:30', '90 minutes', '-30 seconds'), datetime(0, '-1 day', '+2 days'), date(0, '-1 day'), date(0, '-1 day', '+1 month'), date(0, '-1 day', 'start of day', '+2 days');

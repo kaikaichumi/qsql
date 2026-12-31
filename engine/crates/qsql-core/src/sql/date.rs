@@ -17,12 +17,17 @@ const LAST: i64 = 464_269_060_799_999;
 /// 2038-01-18: the machine is asked about no later moment.
 const ASKED_UNTIL: i64 = 213_014_145_600_000;
 
-/// A date and a time as they were written, while no modifier has computed them anew: SQLite
-/// writes them back as they are (the hour 24, the seconds cut rather than rounded).
+/// A date and a time as they were written, while no modifier has computed them anew: the
+/// modifiers that count in months and years, and `start of` and `end of`, go on from them (the
+/// 31st of February and a month is the 31st of March), and the seconds are written cut as they
+/// stand rather than rounded. What is written in the end is a date there is: SQLite up to 3.53
+/// wrote the 30th of February and the hour 24 back as they were, and since 3.55 it does not.
 #[derive(Clone, Copy)]
 struct Given {
+    /// None with a time of day alone: one of 2000-01-01 to `start of` and `end of`.
     date: Option<(i64, i64, i64)>,
-    /// The hour, the minute and the seconds with their fraction.
+    /// The hour, the minute and the seconds with their fraction; None when a time zone
+    /// moved it.
     time: Option<(i64, i64, f64)>,
 }
 
@@ -145,7 +150,8 @@ fn day_ms((h, m, s): (i64, i64, f64)) -> i64 {
 
 /// `HH:MM[:SS[.fff]]`, with an optional time zone (`Z`, `+08:00`) after it: the hour, the
 /// minute and the seconds as written (a fraction beyond .999 cut to it, as SQLite does), and
-/// the zone's minutes east of UTC (None without one).
+/// the zone's minutes east of UTC (None without one). The hour 24 is the end of the day and
+/// nothing after it: `24:00:00`.
 fn clock(s: &str) -> Option<((i64, i64, f64), Option<i64>)> {
     let (h, s) = digits(s, 2, 0, 24)?;
     let (m, s) = digits(s.strip_prefix(':')?, 2, 0, 59)?;
@@ -165,6 +171,9 @@ fn clock(s: &str) -> Option<((i64, i64, f64), Option<i64>)> {
             s = &frac[n..];
         }
     }
+    if h == 24 && (m, sec) != (0, 0.0) {
+        return None;
+    }
     let zone = s.trim_start_matches(space);
     if zone.is_empty() {
         return Some(((h, m, sec), None));
@@ -181,8 +190,8 @@ fn clock(s: &str) -> Option<((i64, i64, f64), Option<i64>)> {
 }
 
 /// A date, a time or both: the time in Julian milliseconds, what was written (unless a time
-/// zone other than UTC was given: then it is computed anew), whether there was a time zone,
-/// and by how many days the date runs over the end of its month.
+/// zone other than UTC was given, or the hour 24 after a date: then it is computed anew),
+/// whether there was a time zone, and by how many days the date runs over the end of its month.
 fn full(s: &str) -> Option<(i64, Option<Given>, bool, i64)> {
     let (neg, body) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -207,7 +216,16 @@ fn full(s: &str) -> Option<(i64, Option<Given>, bool, i64)> {
         None => return None,
     };
     let jd = from_civil(y, m, d, time.map_or(0, day_ms)) - zone.unwrap_or(0) * 60_000;
-    let given = (zone.unwrap_or(0) == 0).then_some(Given { date: date.map(|_| (y, m, d)), time });
+    // (the hour 24 of a date is the next day from here on, and no date when there is no next)
+    if date.is_some() && time.is_some_and(|(h, _, _)| h == 24) {
+        return (jd <= LAST).then_some((jd, None, zone.is_some(), 0));
+    }
+    let given = match (date, zone.unwrap_or(0)) {
+        (_, 0) => Some(Given { date: date.map(|_| (y, m, d)), time }),
+        // (a time of day that a zone moved is still one of 2000-01-01 to `start of`)
+        (None, _) => Some(Given { date: None, time: None }),
+        _ => None,
+    };
     Some((jd, given, zone.is_some(), if date.is_some() { (d - month_days(y, m)).max(0) } else { 0 }))
 }
 
@@ -267,6 +285,15 @@ impl Time {
                 let c = self.civil();
                 (c.y, c.m, c.d)
             }
+        }
+    }
+
+    /// The date `start of` and `end of` go on from: a time of day alone that nothing has
+    /// computed is one of 2000-01-01 to them, also where a time zone made it another day.
+    fn day(&self) -> (i64, i64, i64) {
+        match self.given {
+            Some(Given { date: None, .. }) => (2000, 1, 1),
+            _ => self.ymd(),
         }
     }
 
@@ -338,8 +365,7 @@ impl Time {
             "utc" if self.utc => return Some(()),
             "utc" => {
                 CLOCK.with(|c| c.set(true));
-                // (SQLite starts the time anew here: a 'subsec' before it is forgotten)
-                (self.local, self.utc, self.given, self.over, self.subsec) = (false, true, None, 0, false);
+                (self.local, self.utc, self.given, self.over) = (false, true, None, 0);
                 // the moment whose local time this is, looked for as SQLite does: a guess is
                 // set right by what its own local time is off, four times at the most (an hour
                 // that summer time leaves out has no such moment)
@@ -370,6 +396,7 @@ impl Time {
             "floor" => {
                 self.given = None;
                 self.jd -= self.over * DAY;
+                self.over = 0;
                 return Some(());
             }
             _ => {}
@@ -380,31 +407,43 @@ impl Time {
         // is checked by `of`.
         let in_range = self.valid();
         // (a number that is no day, and that no 'unixepoch' has read as seconds, is no time)
-        if !in_range && (self.raw.is_some() || m.starts_with("start of ") || m.starts_with("weekday ")) {
+        if !in_range && (self.raw.is_some() || m.starts_with("start of ") || m.starts_with("end of ") || m.starts_with("weekday ")) {
             return None;
         }
         self.raw = None;
-        if let Some(what) = m.strip_prefix("start of ") {
-            // (the date as it stands, at midnight: one written as the 30th of February stays one)
-            let (y, mo, d) = self.ymd();
-            let (mo, d) = match what {
-                "day" => (mo, d),
-                "month" => (mo, 1),
-                "year" => (1, 1),
+        let (start, end) = (m.strip_prefix("start of "), m.strip_prefix("end of "));
+        if let Some(what) = start.or(end) {
+            // (the date as it stands, at midnight or at the last millisecond before the next:
+            // one written as the 30th of February stays one, and its month is February)
+            let (y, mo, d) = self.day();
+            let (mo, d) = match (what, end.is_some()) {
+                ("day", _) => (mo, d),
+                ("month", false) => (mo, 1),
+                ("month", true) => (mo, month_days(y, mo)),
+                ("year", false) => (1, 1),
+                ("year", true) => (12, 31),
                 _ => return None,
             };
-            self.given = Some(Given { date: Some((y, mo, d)), time: Some((0, 0, 0.0)) });
-            self.jd = from_civil(y, mo, d, 0);
+            // (the days a change of month ran over are forgotten with the day they were of)
+            if what != "day" {
+                self.over = 0;
+            }
+            let time = if end.is_some() { (23, 59, 59.999) } else { (0, 0, 0.0) };
+            self.given = Some(Given { date: Some((y, mo, d)), time: Some(time) });
+            self.jd = from_civil(y, mo, d, if end.is_some() { DAY - 1 } else { 0 });
             return Some(());
         }
         if let Some(day) = m.strip_prefix("weekday ") {
+            // the next day of the week that is this one, or with a - anywhere in the number
+            // the last one that was (today, if it is today)
             let (r, code) = crate::value::atof(day.as_bytes());
-            if code <= 0 || !(0.0..7.0).contains(&r) || r.fract() != 0.0 {
+            if code <= 0 || r.abs() >= 7.0 || r.fract() != 0.0 {
                 return None;
             }
-            self.given = None;
+            (self.given, self.over) = (None, 0);
             let today = (self.jd + DAY * 3 / 2).div_euclid(DAY) % 7;
-            self.jd += (r as i64 - today).rem_euclid(7) * DAY;
+            let wanted = r.abs() as i64;
+            self.jd += if day.contains('-') { -(today - wanted).rem_euclid(7) } else { (wanted - today).rem_euclid(7) } * DAY;
             return Some(());
         }
         let b = m.as_bytes();
@@ -437,10 +476,8 @@ impl Time {
             let (d, rest) = digits(rest.strip_prefix('-')?, 2, 0, 30)?;
             let shift = match rest.strip_prefix(space) {
                 _ if rest.is_empty() => 0,
-                Some(t) => {
-                    let (t, zone) = clock(t)?;
-                    day_ms(t) - zone.unwrap_or(0) * 60_000
-                }
+                // (a time, and no time zone behind it)
+                Some(t) => day_ms(clock(t).filter(|(_, zone)| zone.is_none())?.0),
                 None => return None,
             };
             let (y, mo) = (y0 + sign * y, mo0 + sign * mo);
@@ -449,9 +486,10 @@ impl Time {
             return self.valid().then_some(());
         }
         if b.get(n) == Some(&b':') {
-            // [+-]HH:MM[:SS[.fff]]: that much more or less within a day
-            let (t, zone) = clock(m.trim_start_matches(['+', '-']))?;
-            self.jd += sign * (day_ms(t) - zone.unwrap_or(0) * 60_000).rem_euclid(DAY);
+            // [+-]HH:MM[:SS[.fff]]: that much more or less, up to 24:00, and no time zone
+            let (t, _) = clock(m.trim_start_matches(['+', '-'])).filter(|(_, zone)| zone.is_none())?;
+            self.jd += sign * day_ms(t);
+            self.over = 0;
             return Some(());
         }
         // NNN units
@@ -508,11 +546,14 @@ impl Time {
             };
             t.modify(&m, i == 0)?;
         }
-        // (a date written past the end of its month is written as the day it is, unless a
-        // modifier kept it, as SQLite has it)
-        if let (true, Some(g)) = (modifiers.is_empty(), &mut t.given) {
+        // (a date past the end of its month is written as the day it is, and the hour 24 of
+        // a time alone as the start of the next day)
+        if let Some(g) = &mut t.given {
             if g.date.is_some_and(|(_, _, d)| d > 28) {
                 g.date = None;
+            }
+            if g.time.is_some_and(|(h, _, _)| h == 24) {
+                g.time = None;
             }
         }
         t.valid().then_some(t)
@@ -541,7 +582,7 @@ fn seconds(s: f64, subsec: bool) -> String {
 
 /// A float as SQLite's printf() writes it (the seconds of `%f`, the day number of `%J`).
 fn printed(format: &str, f: f64) -> String {
-    super::printf::printf(format, &[Value::Float(f)]).ok().flatten().unwrap_or_default()
+    super::printf::printf(format, &[Value::Float(f)]).unwrap_or_default()
 }
 
 /// The date functions. What cannot be read as a time, and NULL, give NULL.
@@ -576,6 +617,8 @@ fn iso_week(jd: i64) -> (i64, i64) {
 pub fn strftime(format: &str, args: &[Value]) -> Option<Value> {
     let Some(t) = Time::of(args) else { return Some(Value::Null) };
     let (c, s) = t.fields();
+    // (a year before the year 1 has its sign before its four digits, as date() writes it)
+    let year = |y: i64| if y < 0 { format!("-{:04}", -y) } else { format!("{y:04}") };
     let day_of_year = || (from_civil(c.y, c.m, c.d, 0) - from_civil(c.y, 1, 1, 0)) / DAY + 1;
     let weekday = (t.jd + DAY * 3 / 2).div_euclid(DAY) % 7;
     let hour12 = (c.h + 11) % 12 + 1;
@@ -590,10 +633,10 @@ pub fn strftime(format: &str, args: &[Value]) -> Option<Value> {
             'd' => format!("{:02}", c.d),
             'e' => format!("{:2}", c.d),
             'f' => printed("%06.3f", s.min(59.999)),
-            'F' => format!("{:04}-{:02}-{:02}", c.y, c.m, c.d),
-            'G' => format!("{:04}", iso_week(t.jd).0),
-            // (the remainder keeps the year's sign, as C's does: -13 for the year -4713)
-            'g' => format!("{:02}", iso_week(t.jd).0 % 100),
+            'F' => format!("{}-{:02}-{:02}", year(c.y), c.m, c.d),
+            'G' => year(iso_week(t.jd).0),
+            // (the last two digits, whatever the sign: 13 for the year -4713)
+            'g' => format!("{:02}", iso_week(t.jd).0.abs() % 100),
             'V' => format!("{:02}", iso_week(t.jd).1),
             'H' => format!("{:02}", c.h),
             'k' => format!("{:2}", c.h),
@@ -615,7 +658,7 @@ pub fn strftime(format: &str, args: &[Value]) -> Option<Value> {
             // the week of the year, its first day being a Sunday (U) or a Monday (W)
             'U' => format!("{:02}", (day_of_year() + 6 - weekday) / 7),
             'W' => format!("{:02}", (day_of_year() + 6 - (weekday + 6) % 7) / 7),
-            'Y' => format!("{:04}", c.y),
+            'Y' => year(c.y),
             '%' => "%".to_string(),
             _ => return None,
         };

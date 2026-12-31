@@ -53,8 +53,8 @@ paramstyle = "qmark"
 threadsafety = 3
 # The version of SQLite whose SQL Qsql is compared with. Libraries look at it to decide what
 # they may send (SQLAlchemy: RETURNING from 3.35); there is no SQLite library here.
-sqlite_version = "3.45.0"
-sqlite_version_info = (3, 45, 0)
+sqlite_version = "3.55.0"
+sqlite_version_info = (3, 55, 0)
 PARSE_DECLTYPES = 1
 PARSE_COLNAMES = 2
 LEGACY_TRANSACTION_CONTROL = -1
@@ -294,7 +294,9 @@ class _Text:
         for m in _TOKEN.finditer(sql):
             kind = m.lastgroup
             if kind in ("sp", "c"):
-                if kind == "c" and m.group().startswith("/*") and not m.group().endswith("*/"):
+                # (a comment that the text ends in the middle of: one that has no */, and
+                # since SQLite 3.54 one from -- that no end of line closes)
+                if kind == "c" and (not m.group().endswith("*/") if m.group().startswith("/*") else m.end() == len(sql)):
                     unterminated = True
                 continue
             if ended:
@@ -370,7 +372,8 @@ def _writes_(sql: str) -> bool:
 
 def complete_statement(statement):
     """Whether `statement` ends with a complete SQL statement (a semicolon outside strings,
-    comments and the body of a trigger), as sqlite3's."""
+    comments and the body of a trigger, and no comment left open after it), as sqlite3's
+    with SQLite 3.55: `select 1; -- x` is complete once its line has ended."""
     if not isinstance(statement, str):
         raise TypeError(f"complete_statement() argument 'statement' must be str, not {type(statement).__name__}")
     return _Text(statement).complete

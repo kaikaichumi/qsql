@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Constraints and the exact texts of their errors: NOT NULL, UNIQUE, PRIMARY KEY, CHECK, their
 # ON CONFLICT clauses; DEFAULT; generated columns; STRICT and WITHOUT ROWID tables.
 

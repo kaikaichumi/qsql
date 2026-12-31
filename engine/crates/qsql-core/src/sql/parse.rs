@@ -201,7 +201,7 @@ fn lex(src: &str) -> Result<(Vec<(usize, Tok)>, Vec<usize>, Vec<String>)> {
             } else {
                 let mut float = false;
                 digits(&mut i, false);
-                if b.get(i) == Some(&b'.') && !b.get(i + 1).is_some_and(|&n| word_start(n)) {
+                if b.get(i) == Some(&b'.') {
                     float = true;
                     i += 1;
                     digits(&mut i, false);
@@ -217,7 +217,8 @@ fn lex(src: &str) -> Result<(Vec<(usize, Tok)>, Vec<usize>, Vec<String>)> {
                 let text = src[start..i].replace('_', "");
                 match text.parse::<i64>() {
                     Ok(v) if !float => Tok::Int(v),
-                    _ => Tok::Float(text.parse::<f64>().map_err(|_| bad(start, format!("bad number {text}")))?),
+                    // (the float SQLite reads, which is the nearest one to the first 19 digits)
+                    _ => Tok::Float(crate::value::atof(text.as_bytes()).0),
                 }
             };
             // 12abc is a slip, not a 12 and the name abc

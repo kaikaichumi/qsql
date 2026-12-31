@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # JSON: the functions, -> and ->>, paths, the aggregates, json_each and json_tree.
 
 ## json and json_valid
@@ -351,3 +351,8 @@ SELECT json_object(1, 2);
 ----
 error: json_object() labels must be TEXT
 
+
+## the zero of JSON that has a sign
+SELECT json('[-0.0]'), json('[0.0, -0.0, 0, -0.5]'), json_array(-0.0), json_extract('[-0.0]', '$[0]'), typeof(json_extract('[-0.0]', '$[0]')), json_quote(-0.0);
+----
+"[-0.0]" "[0.0,-0.0,0,-0.5]" "[0.0]" -0.0 "real" "0.0"

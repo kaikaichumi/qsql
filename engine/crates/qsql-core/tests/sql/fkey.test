@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Foreign keys with every action, deferred ones, foreign_key_check and foreign_key_list; and
 # transactions: BEGIN, COMMIT, ROLLBACK, savepoints, and what a failing statement leaves.
 

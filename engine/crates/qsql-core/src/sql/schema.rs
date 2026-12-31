@@ -649,6 +649,9 @@ pub fn create_trigger(ov: &mut Overlay, t: &TriggerSpec) -> Result<Rows> {
         (None, None) => return Err(in_schema(err(format!("no such table: {}", t.table)), t.temp)),
     };
     let temp = temp || t.temp;
+    if t.qualified && !temp {
+        return Err(err("qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers"));
+    }
     let def = ObjectDef { name: t.name.clone(), table, made: ov.catalog.next_object(ObjectKind::Trigger), sql: t.sql.clone(), temp, parsed: Default::default(), kept: Default::default() };
     ov.set_object(ObjectKind::Trigger, &t.name, Some(&def), temp)?;
     Ok(Rows::ok())
@@ -730,6 +733,12 @@ impl Rename<'_> {
     }
 }
 
+/// Whether `name` is one of the names of the number of a row in `def`. ALTER TABLE makes no
+/// column of such a name, and changes none that CREATE TABLE made (SQLite since 3.55).
+fn row_number_name(def: &TableDef, name: &str) -> bool {
+    !def.more.without_rowid && ["rowid", "oid", "_rowid_"].iter().any(|n| same_name(n, name))
+}
+
 pub fn alter(db: &Database, st: &State, ov: &mut Overlay, name: &str, action: &AlterTable, temp: Option<bool>) -> Result<Rows> {
     if let (Some(t), Some(def)) = (temp, ov.catalog.get(name)) {
         if t != def.is_temp() {
@@ -755,6 +764,11 @@ pub fn alter(db: &Database, st: &State, ov: &mut Overlay, name: &str, action: &A
         }
         AlterTable::RenameColumn(from, to, quoted) => {
             let at = def.col(from).ok_or_else(|| err(format!("no such column: \"{from}\"")))?;
+            for (way, name) in [("from", from), ("to", to)] {
+                if row_number_name(&def, name) {
+                    return Err(err(format!("cannot rename {way} rowid alias: {name}")));
+                }
+            }
             check_name("column", to)?;
             if def.col(to).is_some_and(|i| i != at) {
                 return Err(err(format!("duplicate column name: {to}")));
@@ -778,6 +792,9 @@ pub fn alter(db: &Database, st: &State, ov: &mut Overlay, name: &str, action: &A
 fn add_column(st: &State, ov: &mut Overlay, def: &Arc<TableDef>, spec: &ColumnSpec, checks: &[parse::CheckSpec], references: &[parse::ReferenceSpec], text: &str) -> Result<()> {
     if def.col(&spec.name).is_some() {
         return Err(err(format!("duplicate column name: {}", spec.name)));
+    }
+    if row_number_name(def, &spec.name) {
+        return Err(err(format!("cannot add rowid alias: {}", spec.name)));
     }
     let c = column_def(&def.name, spec, def.more.strict)?;
     let filled = View { base: &st.tables, overlay: Some(&*ov) }.rows(def.id) > 0;
@@ -836,6 +853,9 @@ fn add_column(st: &State, ov: &mut Overlay, def: &Arc<TableDef>, spec: &ColumnSp
 
 fn drop_column(ov: &mut Overlay, def: &Arc<TableDef>, name: &str) -> Result<()> {
     let at = def.col(name).ok_or_else(|| err(format!("no such column: \"{name}\"")))?;
+    if row_number_name(def, name) {
+        return Err(err(format!("cannot drop rowid alias: {name}")));
+    }
     let code = at as u32;
     let name = &def.columns[at].name;
     if def.pk.contains(&code) {
@@ -1785,7 +1805,7 @@ impl Pragma {
                 } else if let Some(v) = catalog.view(&name) {
                     let (q, columns) = v.view()?;
                     let plan = Binder::new(cx).query(&q)?;
-                    let names = columns.unwrap_or_else(|| plan.names.clone());
+                    let names = columns.unwrap_or_else(|| exec::unique(plan.names.iter().map(String::as_str)));
                     for (i, (n, ty)) in names.iter().zip(plan.types()).enumerate() {
                         let ty = ty.map_or(String::new(), |t| if t == Type::Any { String::new() } else { t.name() });
                         let mut row = vec![int(i), text(n), Value::Text(ty), int(0), Value::Null, int(0)];

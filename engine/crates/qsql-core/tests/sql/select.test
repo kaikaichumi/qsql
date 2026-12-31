@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Queries: every kind of join, USING and NATURAL, subqueries (correlated, EXISTS, IN with rows),
 # compound SELECTs, WITH and WITH RECURSIVE, DISTINCT, ORDER BY with NULLS, LIMIT and OFFSET,
 # VALUES, and names of columns and tables.
@@ -1093,3 +1093,310 @@ SELECT name FROM emp WHERE salary >= 300 ORDER BY salary DESC, name;
 "cat"
 "dan"
 "amy"
+
+## which of equal rows a set operation keeps, and by which collation a chain of them compares
+SELECT 'a' UNION SELECT 'A' UNION SELECT 'b' COLLATE NOCASE;
+----
+"A"
+"b"
+
+SELECT 'a' AS x UNION SELECT 'A' UNION SELECT 'B' COLLATE NOCASE UNION SELECT 'b' ORDER BY x;
+----
+"A"
+"b"
+
+SELECT 'A' COLLATE NOCASE UNION SELECT 'a' UNION SELECT 'b';
+----
+"a"
+"b"
+
+SELECT 1 UNION SELECT 1.0 UNION SELECT 2;
+----
+1.0
+2
+
+SELECT 1.0 UNION SELECT 1 UNION SELECT 2;
+----
+1
+2
+
+SELECT typeof(x) FROM (SELECT 1 AS x UNION SELECT 1.0);
+----
+"real"
+
+SELECT typeof(x) FROM (SELECT 1.0 AS x UNION SELECT 1);
+----
+"integer"
+
+SELECT 'a' COLLATE NOCASE INTERSECT SELECT 'A';
+----
+"a"
+
+SELECT 'A' INTERSECT SELECT 'a' COLLATE NOCASE;
+----
+"A"
+
+SELECT 'a' COLLATE NOCASE EXCEPT SELECT 'A';
+----
+
+SELECT 'a' UNION ALL SELECT 'A' EXCEPT SELECT 'a' COLLATE NOCASE;
+----
+
+SELECT 'a' EXCEPT SELECT 'b' UNION SELECT 'A' COLLATE NOCASE;
+----
+"A"
+
+VALUES ('a'), ('A') UNION SELECT 'a' COLLATE NOCASE;
+----
+"a"
+
+SELECT 'a' COLLATE NOCASE UNION VALUES ('A'), ('b');
+----
+"A"
+"b"
+
+## a column of a query in FROM has a collation of its own: BINARY where its expression has none
+SELECT x = 'A', x = 'A' COLLATE NOCASE, y = 'A', y = x, x = y FROM (SELECT 'a' AS x, 'a' COLLATE NOCASE AS y);
+----
+0 1 1 1 1
+
+SELECT x = y, y = x FROM (SELECT 'a' AS x) AS p, (SELECT 'A' COLLATE NOCASE AS y) AS q;
+----
+0 1
+
+WITH c(x) AS (SELECT 'a' COLLATE NOCASE) SELECT x = 'A', 'A' = x, x IN ('A'), 'A' IN (x) FROM c;
+----
+1 1 1 0
+
+SELECT x = 'A' FROM (SELECT 'a' COLLATE NOCASE AS x UNION ALL SELECT 'a');
+----
+1
+1
+
+SELECT x = 'A' FROM (SELECT 'a' AS x UNION ALL SELECT 'a' COLLATE NOCASE);
+----
+0
+0
+
+SELECT count(*) FROM (SELECT 'a' AS x UNION ALL SELECT 'A') GROUP BY x COLLATE NOCASE;
+----
+2
+
+SELECT x FROM (SELECT 'b' AS x UNION ALL SELECT 'A' UNION ALL SELECT 'a' COLLATE NOCASE) ORDER BY x;
+----
+"A"
+"a"
+"b"
+
+SELECT column1 = 'A' FROM (VALUES ('a' COLLATE NOCASE), ('a'));
+----
+1
+1
+
+SELECT column1 = 'A' FROM (VALUES ('a'), ('a' COLLATE NOCASE));
+----
+0
+0
+
+## IN compares by the collation of its left side alone, also with one value
+SELECT 'a' IN ('A' COLLATE NOCASE), 'a' COLLATE NOCASE IN ('A'), 'a' IN ('A' COLLATE NOCASE, 'b'), 'a' COLLATE NOCASE IN ('A', 'b'), 'a' NOT IN ('A' COLLATE NOCASE), ('a' COLLATE NOCASE) NOT IN ('A');
+----
+0 1 0 1 1 0
+
+SELECT x IN (y), y IN (x), x = y, y = x FROM (SELECT 'a' AS x, 'A' COLLATE NOCASE AS y);
+----
+0 1 0 1
+
+SELECT 'a' IN (VALUES ('A' COLLATE NOCASE)), 'a' IN (SELECT 'A' COLLATE NOCASE), 'a' COLLATE NOCASE IN (SELECT 'A'), ('a', 1) IN (VALUES ('A' COLLATE NOCASE, 1));
+----
+1 1 1 1
+
+## the columns a.* stands for beside a join by name, and their values where a side has no row
+CREATE TABLE ja (id INTEGER PRIMARY KEY, s TEXT, n INTEGER);
+----
+ok
+
+CREATE TABLE jb (id INTEGER PRIMARY KEY, s TEXT, m INTEGER);
+----
+ok
+
+INSERT INTO ja VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30);
+----
+changes 3
+
+INSERT INTO jb VALUES (2, 'b', 200), (3, 'x', 300), (4, 'd', 400);
+----
+changes 3
+
+SELECT x.* FROM ja x JOIN jb y USING (id) ORDER BY 1;
+----
+2 "b" 20
+3 "c" 30
+
+SELECT y.* FROM ja x JOIN jb y USING (id) ORDER BY 1;
+----
+2 "b" 200
+3 "x" 300
+
+SELECT y.*, x.n FROM ja x LEFT JOIN jb y USING (id) ORDER BY x.n;
+----
+NULL NULL NULL 10
+2 "b" 200 20
+3 "x" 300 30
+
+SELECT x.*, y.m FROM ja x RIGHT JOIN jb y USING (id) ORDER BY y.m;
+----
+2 "b" 20 200
+3 "c" 30 300
+NULL NULL NULL 400
+
+SELECT x.*, y.* FROM ja x FULL JOIN jb y USING (id) ORDER BY coalesce(x.id, y.id);
+----
+1 "a" 10 NULL NULL NULL
+2 "b" 20 2 "b" 200
+3 "c" 30 3 "x" 300
+NULL NULL NULL 4 "d" 400
+
+SELECT * FROM ja x FULL JOIN jb y USING (id) ORDER BY id;
+----
+1 "a" 10 NULL NULL
+2 "b" 20 "b" 200
+3 "c" 30 "x" 300
+4 NULL NULL "d" 400
+
+SELECT x.*, y.* FROM ja x NATURAL FULL JOIN jb y ORDER BY coalesce(x.id, y.id);
+----
+1 "a" 10 NULL NULL NULL
+2 "b" 20 2 "b" 200
+3 "c" 30 NULL NULL NULL
+NULL NULL NULL 3 "x" 300
+NULL NULL NULL 4 "d" 400
+
+SELECT * FROM ja x NATURAL RIGHT JOIN jb y ORDER BY id;
+----
+2 "b" 20 200
+3 "x" NULL 300
+4 "d" NULL 400
+
+SELECT y.*, x.* FROM ja x RIGHT JOIN jb y USING (id, s) ORDER BY y.id;
+----
+2 "b" 200 2 "b" 20
+3 "x" 300 NULL NULL NULL
+4 "d" 400 NULL NULL NULL
+
+SELECT id, x.id, y.id, s, x.s, y.s FROM ja x FULL JOIN jb y USING (id, s) ORDER BY coalesce(x.id, y.id);
+----
+1 1 NULL "a" "a" NULL
+2 2 2 "b" "b" "b"
+3 3 NULL "c" "c" NULL
+3 NULL 3 "x" NULL "x"
+4 NULL 4 "d" NULL "d"
+
+## ORDER BY a bare name is the first select item of that name
+SELECT * FROM ja, jb WHERE ja.id = jb.id ORDER BY id DESC;
+----
+3 "c" 30 3 "x" 300
+2 "b" 20 2 "b" 200
+
+SELECT * FROM ja, jb WHERE ja.id + 1 = jb.id ORDER BY id DESC;
+----
+3 "c" 30 4 "d" 400
+2 "b" 20 3 "x" 300
+1 "a" 10 2 "b" 200
+
+SELECT jb.*, ja.* FROM ja, jb WHERE ja.id + 1 = jb.id ORDER BY id DESC;
+----
+4 "d" 400 3 "c" 30
+3 "x" 300 2 "b" 20
+2 "b" 200 1 "a" 10
+
+SELECT ja.n AS id, jb.id FROM ja, jb WHERE ja.id = jb.id ORDER BY id DESC;
+----
+30 3
+20 2
+
+SELECT ja.id, jb.id FROM ja, jb WHERE ja.id = jb.id ORDER BY id + 0;
+----
+error: ambiguous column name: id
+
+SELECT id FROM ja, jb;
+----
+error: ambiguous column name: id
+
+SELECT n AS s, s FROM ja ORDER BY s DESC;
+----
+30 "c"
+20 "b"
+10 "a"
+
+SELECT s, n AS s FROM ja ORDER BY s DESC;
+----
+"c" 30
+"b" 20
+"a" 10
+
+SELECT -n AS n FROM ja ORDER BY n;
+----
+-30
+-20
+-10
+
+SELECT -n AS n FROM ja ORDER BY n + 0;
+----
+-10
+-20
+-30
+
+## columns of the same name in a query in FROM
+SELECT "id:1", id FROM (SELECT 1 AS id, 2 AS id);
+----
+2 1
+
+SELECT * FROM (SELECT 1 AS id, 2 AS id, 3 AS id, 4 AS "id:1");
+----
+1 2 3 4
+
+SELECT "id:1", "s:1", m, n FROM (SELECT * FROM ja, jb WHERE ja.id = jb.id) ORDER BY 1;
+----
+2 "b" 200 20
+3 "x" 300 30
+
+WITH c AS (SELECT ja.id, jb.id, jb.s FROM ja, jb WHERE ja.id + 1 = jb.id) SELECT id, "id:1", s FROM c ORDER BY id;
+----
+1 2 "b"
+2 3 "x"
+3 4 "d"
+
+SELECT id FROM (SELECT ja.id, jb.id FROM ja, jb WHERE ja.id + 1 = jb.id) ORDER BY id;
+----
+1
+2
+3
+
+CREATE VIEW jv AS SELECT ja.id, jb.id, ja.s, jb.s FROM ja, jb WHERE ja.id = jb.id;
+----
+ok
+
+SELECT id, "id:1", s, "s:1" FROM jv ORDER BY id;
+----
+2 2 "b" "b"
+3 3 "c" "x"
+
+SELECT name FROM pragma_table_info('jv') ORDER BY cid;
+----
+"id"
+"id:1"
+"s"
+"s:1"
+
+DROP VIEW jv;
+----
+ok
+
+DROP TABLE ja;
+----
+ok
+
+DROP TABLE jb;
+----
+ok

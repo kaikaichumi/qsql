@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Aggregates: count, sum, total, avg, min, max, group_concat and string_agg with DISTINCT,
 # FILTER and ORDER BY; GROUP BY and HAVING; aggregates over nothing and over NULL.
 

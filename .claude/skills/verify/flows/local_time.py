@@ -9,8 +9,12 @@ holds the hours each zone is ahead of UTC against what it was meant to be, so a 
 was read as something else is `BAD`. A child asks `qsql.dbapi2` and `sqlite3`
 about the same moments (the hours summer time leaves out and has twice, the ends of what the
 C library is asked about, the 29th of February that 1900 and 2100 do not have, and MOMENTS
-drawn from the years 1 to 9998) and prints what differs. Run it with an interpreter of each
-SQLite version. Ends in `BAD: []`.
+drawn from the years 1 to 9998) and prints what differs. Ends in `BAD: []`.
+
+Qsql answers as SQLite 3.55 does: run it with an interpreter of that version first. Up to
+3.53 SQLite wrote two things otherwise, which the script rewrites before it compares and
+counts apart (`by version`): a 29th of February in a year that has none (3.55: the 1st of
+March) and a year before 1 with fewer than four digits.
 
 What it leaves out, because Qsql answers NULL there on purpose: the first and the last day
 there is (day number 0, 9999-12-31), where a local time or a step leaves the range and
@@ -19,9 +23,23 @@ SQLite goes on from 2000-01-01 or from the year 0.
 import ast
 import os
 import random
+import re
 import sqlite3
 import subprocess
 import sys
+
+
+def as_sqlite_does_now(answer):
+    """A date as SQLite 3.55 writes it, made of what an older one answers (the rewriting of
+    `_as_sqlite_does_now` in engine/crates/qsql-py/tests/test_dbapi2.py, and a year in the
+    middle of a text)."""
+    if not isinstance(answer, str):
+        return answer
+    day = re.match(r"(-?\d+)-02-29(.*)", answer, re.S)
+    if day and (int(day[1]) % 4 != 0 or int(day[1]) % 400 in (100, 200, 300)):
+        answer = f"{day[1]}-03-01{day[2]}"
+    # (a year before 1, at the start or after a space: `%G` in the middle of a strftime)
+    return re.sub(r"(^| )-(\d{1,3})-", lambda m: f"{m[1]}-{int(m[2]):04d}-", answer)
 
 QUERIES = ["datetime(?, 'localtime')", "datetime(?, 'utc')", "julianday(?, 'utc')", "julianday(?, 'localtime')", "datetime(?, 'utc', 'localtime')",
            "datetime(?, 'localtime', 'utc')", "strftime('%s', ?, 'utc')", "date(?, '+1 month', 'utc')", "datetime(?, 'localtime', '+1 day', 'utc')",
@@ -44,14 +62,16 @@ def child(count: int, seed: int) -> None:
         y = r.choice([r.randint(1, 9998), r.randint(1890, 2110), r.randint(1960, 2045)])
         text = f"{y:04d}-{r.randint(1, 12):02d}-{r.randint(1, 28):02d} {r.randint(0, 23):02d}:{r.randint(0, 59):02d}:{r.randint(0, 59):02d}"
         moments.append(r.choice([text, text, text + f".{r.randint(0, 999):03d}", round(r.uniform(2, 5373483), r.choice([0, 1, 5]))]))
-    differ = []
+    differ, by_version = [], 0
     for m in moments:
         for sql in QUERIES:
             a, b = (c.execute("SELECT " + sql, (m,)).fetchone()[0] for c in (lite, mine))
-            if a != b:
+            if a != b and sqlite3.sqlite_version_info < (3, 54) and as_sqlite_does_now(a) == b:
+                by_version += 1
+            elif a != b:
                 differ.append((sql, m, a, b))
     ahead = [lite.execute("SELECT round((julianday(?, 'localtime') - julianday(?)) * 24, 2)", (d, d)).fetchone()[0] for d in ("2024-01-15 12:00:00", "2024-07-15 12:00:00")]
-    print(repr((ahead, len(moments) * len(QUERIES), differ[:6], len(differ))))
+    print(repr((ahead, len(moments) * len(QUERIES), differ[:6], len(differ), by_version)))
 
 
 def main() -> None:
@@ -73,9 +93,9 @@ def main() -> None:
         if p.returncode != 0:
             bad.append((name, p.stderr[-600:]))
             continue
-        ahead, answers, differ, n = ast.literal_eval(p.stdout.strip().splitlines()[-1])
+        ahead, answers, differ, n, by_version = ast.literal_eval(p.stdout.strip().splitlines()[-1])
         meant = hours is None or ahead == hours
-        print(f"{'ok ' if n == 0 and meant else 'BAD'} {name}: {ahead[0]} hours ahead of UTC in January, {ahead[1]} in July; {answers} answers, {n} differ")
+        print(f"{'ok ' if n == 0 and meant else 'BAD'} {name}: {ahead[0]} hours ahead of UTC in January, {ahead[1]} in July; {answers} answers, {n} differ{f' ({by_version} more as this older SQLite writes them)' if by_version else ''}")
         for row in differ:
             print("      ", row)
         if n:

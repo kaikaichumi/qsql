@@ -172,6 +172,9 @@ pub struct TriggerSpec {
     pub body: Vec<Stmt>,
     pub if_not_exists: bool,
     pub temp: bool,
+    /// An INSERT, UPDATE or DELETE of the body names its table with a schema, which only a
+    /// trigger of the temporary schema may (SQLite since 3.53; before, none might).
+    pub qualified: bool,
     pub sql: String,
 }
 
@@ -784,18 +787,18 @@ impl Parser<'_> {
         let when = if self.take_kw("WHEN") { Some(self.expr()?) } else { None };
         self.expect_kw("BEGIN")?;
         let mut body = Vec::new();
+        let mut qualified = false;
         while !self.take_kw("END") {
             let at = self.at();
-            // (the table a statement of a trigger writes is the one of the trigger's schema)
+            // (the table a statement of a trigger writes is the one of the trigger's schema,
+            // unless that is the temporary one: what makes the trigger knows which it is)
             let target = match self.peek() {
                 Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("REPLACE") => (1..8).find(|&i| self.kw_at(i, "INTO")).map(|i| i + 2),
                 Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("UPDATE") => Some(if self.kw_at(1, "OR") { 4 } else { 2 }),
                 Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("DELETE") => Some(3),
                 _ => None,
             };
-            if target.is_some_and(|i| matches!(self.peek_at(i), Some(Tok::Punct(".")))) {
-                return Err(Error::Invalid("sql: qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers".into()));
-            }
+            qualified |= target.is_some_and(|i| matches!(self.peek_at(i), Some(Tok::Punct("."))));
             let s = self.statement()?;
             if !matches!(s, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Query(_)) {
                 return Err(bad(at, "a trigger runs INSERT, UPDATE, DELETE and SELECT"));
@@ -807,7 +810,7 @@ impl Parser<'_> {
             return Err(bad(self.at(), "a trigger needs a statement between BEGIN and END"));
         }
         let sql = format!("CREATE TRIGGER {}", self.text_from(from));
-        Ok(Stmt::CreateTrigger(Box::new(TriggerSpec { name, table, timing, event, when, body, if_not_exists, temp, sql })))
+        Ok(Stmt::CreateTrigger(Box::new(TriggerSpec { name, table, timing, event, when, body, if_not_exists, temp, qualified, sql })))
     }
 
     fn create(&mut self) -> Result<Stmt> {

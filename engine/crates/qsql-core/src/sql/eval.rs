@@ -340,7 +340,7 @@ pub fn glob(text: &str, pattern: &str) -> bool {
     )
 }
 
-/// A float as text: 15 significant digits, as in SQLite.
+/// A float as text, as SQLite writes it: the digits it is read back from, 17 at the most.
 pub fn float_text(f: f64) -> String {
     super::printf::real_text(f)
 }
@@ -570,7 +570,7 @@ fn signature(name: &str) -> Option<(Func, usize, usize)> {
         "instr" => (Func::Instr, 2, 2),
         "concat" => (Func::Concat, 1, MANY),
         "concat_ws" => (Func::ConcatWs, 2, MANY),
-        "coalesce" => (Func::Coalesce, 1, MANY),
+        "coalesce" => (Func::Coalesce, 2, MANY),
         "ifnull" => (Func::Coalesce, 2, 2),
         "nullif" => (Func::Nullif, 2, 2),
         "iif" | "if" => (Func::Iif, 2, MANY),
@@ -600,7 +600,7 @@ fn signature(name: &str) -> Option<(Func, usize, usize)> {
         "current_time" => (Func::Date(Kind::Time), 0, 0),
         "strftime" => (Func::Strftime, 1, MANY),
         "timediff" => (Func::TimeDiff, 2, 2),
-        "printf" | "format" => (Func::Printf, 1, MANY),
+        "printf" | "format" => (Func::Printf, 0, MANY),
         "hex" => (Func::Hex, 1, 1),
         "unhex" => (Func::Unhex, 1, 2),
         "quote" => (Func::Quote, 1, 1),
@@ -765,8 +765,8 @@ pub fn quote(v: &Value) -> Result<String> {
     Ok(match v {
         Value::Null => "NULL".into(),
         Value::Bool(_) | Value::Int(_) | Value::Vector(_) => text_of(v)?,
-        // the shortest text that gives the same float back (SQLite's own differs between its
-        // versions: 3.49 writes 20 digits after the first, 3.53 writes 17 in all)
+        // the text of the REAL, which gives the same float back (SQLite 3.49 wrote 20 digits
+        // after the first where 15 did not; should 17 ever not do, the shortest that does)
         Value::Float(f) if f.is_finite() => {
             let s = float_text(*f);
             if s.parse::<f64>() == Ok(*f) {
@@ -777,7 +777,8 @@ pub fn quote(v: &Value) -> Result<String> {
         }
         Value::Float(f) => (if *f > 0.0 { "9.0e+999" } else { "-9.0e+999" }).into(),
         Value::Blob(b) => format!("X'{}'", hex(b)),
-        Value::Text(_) | Value::Json(_) => format!("'{}'", text_of(v)?.replace('\'', "''")),
+        // (a text up to a NUL, where SQLite's literal of it ends)
+        Value::Text(_) | Value::Json(_) => format!("'{}'", text_of(v)?.split('\0').next().unwrap_or_default().replace('\'', "''")),
     })
 }
 
@@ -834,8 +835,13 @@ fn real(f: f64) -> Value {
 /// for a negative start; a negative count takes what lies before the start.
 fn span(len: usize, start: i64, count: Option<i64>) -> (usize, usize) {
     let len = len as i64;
-    // (without a count: as many as the longest text SQLite holds)
-    let (mut p1, mut p2) = (start, count.unwrap_or(1_000_000_000));
+    // without a count: from the start to the end, and from the beginning where the start
+    // lies before it, however far (SQLite up to 3.53 gave nothing from 2^31 before it on)
+    let Some(count) = count else {
+        let from = if start < 0 { start.saturating_add(len).max(0) } else { (start - 1).max(0) };
+        return (from.min(len) as usize, len as usize);
+    };
+    let (mut p1, mut p2) = (start, count);
     if p1 < 0 {
         p1 = p1.saturating_add(len);
         if p1 < 0 {
@@ -913,9 +919,9 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         Func::Replace if !args[0].is_null() && !args[1].is_null() && as_text(&args[1]).is_some_and(|p| p.is_empty() || p.starts_with('\0')) => return Ok(Value::Text(text_arg("replace", &args[0])?.into_owned())),
         Func::Quote => return Ok(Value::Text(quote(&args[0])?)),
         Func::Printf => {
-            return Ok(match &args[0] {
-                Value::Null => Value::Null,
-                f => super::printf::printf(&text_arg("printf", f)?, &args[1..])?.map_or(Value::Null, Value::Text),
+            return Ok(match args.first() {
+                None | Some(Value::Null) => Value::Null,
+                Some(f) => Value::Text(super::printf::printf(&text_arg("printf", f)?, &args[1..])?),
             })
         }
         Func::Char => {
@@ -963,7 +969,8 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
     let trim = |name: &str, left: bool, right: bool| -> Result<Value> {
         let s = text_arg(name, &args[0])?;
         let chars: Vec<char> = match args.get(1) {
-            Some(c) => text_arg(name, c)?.chars().collect(),
+            // (the characters up to a NUL, where SQLite's text of them ends)
+            Some(c) => text_arg(name, c)?.chars().take_while(|c| *c != '\0').collect(),
             None => vec![' '],
         };
         let mut out = &*s;
@@ -992,10 +999,6 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
             let start = int_arg("substr", &args[1])?;
             let count = args.get(2).map(|l| int_arg("substr", l)).transpose()?;
             if let Value::Blob(b) = &args[0] {
-                // (of a BLOB of no bytes SQLite makes NULL)
-                if b.is_empty() {
-                    return Ok(Value::Null);
-                }
                 let (from, to) = span(b.len(), start, count);
                 return Ok(Value::Blob(b[from..to].to_vec()));
             }
@@ -1040,8 +1043,10 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
             if x.is_nan() || x.abs() > 4_503_599_627_370_496.0 {
                 Value::Float(x)
             } else if digits == 0 {
-                // (what lies at a half and a little below it is taken up, as SQLite adds a half)
-                Value::Float((x + if x < 0.0 { -0.5 } else { 0.5 }) as i64 as f64)
+                // (a half goes away from zero, and what lies below a half does not: SQLite up
+                // to 3.53 added a half, which took 0.49999999999999994 up to 1; through a
+                // whole number, so that nothing is -0.0)
+                Value::Float(x.round() as i64 as f64)
             } else {
                 Value::Float(super::printf::round(x, digits as usize))
             }
@@ -1081,11 +1086,13 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
             _ => Value::Null,
         },
         Func::Log => match number_arg(&args[0]) {
-            // of 0 and less there is none, and in a base of 1 and less neither
+            // of 0 and less there is none, and in a base of 0 and less, or of 1, neither (a
+            // base below 1 had none in SQLite up to 3.53, which also took the number a text
+            // or a BLOB begins with for the second argument)
             Some(x) if x > 0.0 => match args.get(1) {
                 None => Value::Float(x.log10()),
-                Some(v) if x.ln() > 0.0 => match float_arg("log", v)? {
-                    y if y > 0.0 => real(y.ln() / x.ln()),
+                Some(v) if x.ln() != 0.0 => match number_arg(v) {
+                    Some(y) if y > 0.0 => real(y.ln() / x.ln()),
                     _ => Value::Null,
                 },
                 Some(_) => Value::Null,
@@ -1543,7 +1550,8 @@ mod tests {
     #[test]
     fn numbers_as_text() {
         let t = |f: f64| float_text(f);
-        assert_eq!([t(1.0), t(0.1 + 0.2), t(1e20), t(-1.5e-7), t(123456789012345.0), t(1e15), t(0.0001), t(f64::INFINITY)], ["1.0", "0.3", "1.0e+20", "-1.5e-07", "123456789012345.0", "1.0e+15", "0.0001", "Inf"]);
+        assert_eq!([t(1.0), t(0.1 + 0.2), t(1e20), t(-1.5e-7), t(123456789012345.0), t(1e15), t(0.0001), t(f64::INFINITY)], ["1.0", "0.30000000000000004", "1.0e+20", "-1.5e-07", "123456789012345.0", "1000000000000000.0", "0.0001", "Inf"]);
+        assert_eq!([t(0.1), t(1e16), t(1e17), t(1.0 / 3.0), t(4.35), t(5e-324)], ["0.1", "10000000000000000.0", "1.0e+17", "0.33333333333333332", "4.35", "4.9406564584124654e-324"]);
     }
 
     #[test]

@@ -75,7 +75,10 @@ pub fn text(j: &Json) -> String {
             Json::Number(n) if n.is_f64() => {
                 let f = n.as_f64().unwrap_or(0.0);
                 let s = float_text(f);
-                if s.parse::<f64>() == Ok(f) {
+                if f == 0.0 && f.is_sign_negative() {
+                    // (the text of a REAL has one zero; JSON has two)
+                    out.push_str("-0.0");
+                } else if s.parse::<f64>() == Ok(f) {
                     out.push_str(&s);
                 } else {
                     out.push_str(&n.to_string());

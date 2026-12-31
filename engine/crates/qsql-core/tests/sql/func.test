@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Scalar functions: texts, numbers and how they are written as text, printf and format, BLOBs,
 # NULL, mathematics.
 
@@ -139,7 +139,7 @@ SELECT typeof(max(1, 2.0)), typeof(min(1, 2.0)), typeof(max(1, 2));
 ## numbers
 SELECT abs(-5), abs(5), abs(-1.5), abs(0), abs(NULL), abs(-0.0);
 ----
-5 5 1.5 0 NULL -0.0
+5 5 1.5 0 NULL 0.0
 
 SELECT round(2.5), round(-2.5), round(1.4999), round(0.5), round(1.25, 1), round(1.35, 1), round(-1.35, 1);
 ----
@@ -192,11 +192,11 @@ SELECT typeof(sqrt(16)), typeof(power(2, 2)), typeof(mod(7, 3)), typeof(exp(0));
 ## reals written as text
 SELECT CAST(1.0 AS TEXT), CAST(0.1 AS TEXT), CAST(1.0 / 3 AS TEXT), CAST(2.0 / 3 AS TEXT), CAST(1e15 AS TEXT), CAST(1e16 AS TEXT);
 ----
-"1.0" "0.1" "0.333333333333333" "0.666666666666667" "1.0e+15" "1.0e+16"
+"1.0" "0.1" "0.33333333333333332" "0.66666666666666663" "1000000000000000.0" "10000000000000000.0"
 
 SELECT CAST(123456789012345.0 AS TEXT), CAST(1234567890123456.0 AS TEXT), CAST(0.000001 AS TEXT), CAST(1e-7 AS TEXT), CAST(-1.5e-10 AS TEXT);
 ----
-"123456789012345.0" "1.23456789012346e+15" "1.0e-06" "1.0e-07" "-1.5e-10"
+"123456789012345.0" "1234567890123456.0" "1.0e-06" "1.0e-07" "-1.5e-10"
 
 SELECT CAST(100.0 AS TEXT), CAST(1e100 AS TEXT), CAST(-0.0 AS TEXT), CAST(3.14159265358979 AS TEXT), CAST(1e308 * 10 AS TEXT);
 ----
@@ -208,7 +208,7 @@ SELECT 1.0 || '', 0.5 || '', 1e20 || '', 12.25 || 'x', (2.0 / 4) || '';
 
 SELECT '' || 9007199254740993.0, '' || 1.7976931348623157e308, '' || 4.9e-324;
 ----
-"9.00719925474099e+15" "1.79769313486232e+308" "4.94065645841247e-324"
+"9007199254740992.0" "1.7976931348623157e+308" "4.9406564584124654e-324"
 
 ## printf
 SELECT printf('%d', 42), printf('%5d|', 42), printf('%-5d|', 42), printf('%05d', 42), printf('%+d', 42), printf('% d', 42);
@@ -386,7 +386,7 @@ SELECT printf('%q', x'00');
 
 SELECT printf(''), typeof(printf(''));
 ----
-NULL "null"
+"" "text"
 
 SELECT replace('a,b,c', x'', NULL), replace('abc', '', NULL);
 ----
@@ -402,7 +402,7 @@ SELECT round(436.81635, 4), round(2.5e-5, 5), round(1.0005, 3);
 
 SELECT substr('1e3', -9223372036854775807 - 1), substr('abc', -9223372036854775807);
 ----
-"" ""
+"1e3" "abc"
 
 SELECT CAST(1.0 AS NUMERIC), typeof(CAST(1.0 AS NUMERIC));
 ----
@@ -416,19 +416,15 @@ SELECT json('1e3'), json('-2.50'), json('[1.0, 1e-2]');
 
 SELECT concat_ws(',', 'a', '', 'b'), concat_ws('-', '', 'x');
 ----
-"a,b" "x"
----- qsql meant: concat_ws() keeps an empty text, as SQLite 3.53 does; 3.49, which wrote this file, drops it (funcfuzz.py)
 "a,,b" "-x"
 
 SELECT quote(0.1 + 0.2), quote(1.0 / 3);
 ----
-"3.000000000000000445e-01" "3.333333333333333148e-01"
----- qsql meant: quote() of a REAL writes the shortest text that reads back as the same REAL; SQLite 3.49 writes 20 digits and 3.53 writes 17 (funcfuzz.py)
-"0.30000000000000004" "0.3333333333333333"
+"0.30000000000000004" "0.33333333333333332"
 
 SELECT substr(x'', 1, 2), typeof(substr(x'', 1, 2));
 ----
-NULL "null"
+x'' "blob"
 
 SELECT date(3, 'start of month', '+1 year'), date('0001-01-01', '-1 day');
 ----
@@ -439,9 +435,43 @@ NULL "0000-12-31"
 ## a BLOB of no bytes
 SELECT substr(x'', 1), typeof(substr(x'', 1)), substr(x'', 1, 2), substr(x'', 0), substr(x'', -1), typeof(substring(x'', 1, 1));
 ----
-NULL "null" NULL NULL NULL "null"
+x'' "blob" x'' x'' x'' "blob"
 
 SELECT typeof(substr(x'61', 2)), typeof(substr(x'61', 5)), typeof(substr(x'6162', 1, 0)), typeof(substr('', 1)), hex(substr(x'616263', -1));
 ----
 "blob" "blob" "blob" "text" "63"
 
+
+## log() in a base below 1, and what counts as a number there
+SELECT log(0.5, 8), log(0.25, 0.125), log(2, 8), log(10, 0.001), log(1, 8), log(0, 8), log(-2, 8), log(2, 0), log(2, -1), log(8), log(0.5);
+----
+-3.0 1.5 3.0 -2.9999999999999996 NULL NULL NULL NULL NULL 0.9030899869919435 -0.3010299956639812
+
+SELECT log(10, '100'), log(10, ' 100 '), log(10, '100x'), log(10, 'abc'), log(10, x'313030'), log('10', 100), log('10x', 100), log(x'3130', 100), log(2, 'inf'), log('8x'), log(x'38'), log(NULL, 2), log(2, NULL);
+----
+2.0 2.0 NULL NULL NULL 2.0 NULL NULL NULL NULL NULL NULL NULL
+
+SELECT coalesce(1, 2), coalesce(NULL, 2), coalesce(NULL, NULL, 3), coalesce(NULL, NULL), ifnull(NULL, 4);
+----
+1 2 3 NULL 4
+
+SELECT coalesce(1);
+----
+error: wrong number of arguments to function coalesce()
+
+SELECT coalesce();
+----
+error: wrong number of arguments to function coalesce()
+
+## a NUL ends the characters trim() takes away and the text quote() writes
+SELECT trim('abcabc', x'610062'), trim('abcabc', x'006162'), hex(rtrim(x'61620061', x'6100')), hex(trim(x'00616200', x'00')), trim('xxaxx', 'x' || char(0) || 'a'), hex(ltrim(x'ff0010', x'ff0010'));
+----
+"bcabc" "abcabc" "616200" "00616200" "a" "0010"
+
+SELECT quote('a' || char(0) || 'b'), quote(char(0)), quote('it''s' || char(0) || 'x'), length(quote('a' || char(0) || 'b')), length('a' || char(0) || 'b'), hex('a' || char(0) || 'b');
+----
+"'a'" "''" "'it''s'" 3 1 "610062"
+
+SELECT printf('%#.2f|%#.0f|%#+.2f|%#.2f|%.2f|%#.2e', -0.004, -0.4, -0.004, -0.006, -0.004, -0.004), printf('%!.20g|%!.17g|%.17g|%!.3f', 0.1, 0.1, 0.1, 0.1), printf('%!.30f', 1.0 / 3), printf('%.30f', 1.0 / 3);
+----
+"0.00|0.|-0.00|-0.01|-0.00|-4.00e-03" "0.1000000000000000056|0.1|0.1|0.1" "0.333333333333333315" "0.333333333333333300000000000000"

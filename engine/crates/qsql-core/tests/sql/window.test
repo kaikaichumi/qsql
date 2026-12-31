@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Window functions: ranking, offsets, aggregates over windows, every kind of frame (ROWS, RANGE,
 # GROUPS, their bounds and EXCLUDE), named windows, FILTER, and windows over groups.
 

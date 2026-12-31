@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Writing: the forms of INSERT, DEFAULT VALUES, INSERT ... SELECT, UPSERT with several clauses,
 # REPLACE and the conflict clauses, UPDATE (with FROM, row values, OR ...), DELETE, RETURNING,
 # AUTOINCREMENT and sqlite_sequence, changes(), total_changes() and last_insert_rowid().
@@ -596,7 +596,7 @@ changes 1
 
 SELECT k, a, w FROM ux;
 ----
-1 1 "integertextrealtext2.0"
+1 1 "integerintegerrealinteger2.0"
 
 INSERT INTO ux (k, a, c, n) VALUES (2, '1', '2', '7') ON CONFLICT (a) DO UPDATE SET w = typeof(excluded.k) || typeof(excluded.a) || typeof(excluded.c) || typeof(excluded.n);
 ----
@@ -620,7 +620,7 @@ changes 1
 
 SELECT k, a, w FROM ux;
 ----
-1 1 "textinteger"
+1 1 "integerinteger"
 
 CREATE TABLE uy (k INTEGER PRIMARY KEY, a INTEGER CHECK (a <> 0), w TEXT);
 ----
@@ -652,7 +652,7 @@ changes 1
 
 SELECT k, a, w FROM uz;
 ----
-1 1 "text"
+1 1 "integer"
 
 DROP TABLE ux;
 ----

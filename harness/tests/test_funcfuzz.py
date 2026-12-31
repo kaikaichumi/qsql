@@ -18,8 +18,10 @@ def test_known_differences_are_told_from_new_ones():
     assert funcfuzz.known(("upper", "SELECT upper('é')", "É", "é")) == ("upper() and lower() of letters beyond A to Z", True)
     assert funcfuzz.known(("json", "SELECT json('1e3')", "1000.0", "1e3"))[1] is True
     assert funcfuzz.known(("cast TEXT", "SELECT CAST(x'ff' AS TEXT)", "\ufffd", "error: Could not decode to UTF-8 column"))[1] is True
-    # what was a defect once and is fixed is no known difference any more
-    assert funcfuzz.known(("printf", "SELECT printf('')", "", None)) is None
+    # what SQLite answered otherwise before 3.55 is known beside such a one, and new beside 3.55
+    older = funcfuzz.known(("printf", "SELECT printf('')", "", None))
+    assert (older is None) == (funcfuzz.SQLITE >= (3, 55)), older
+    assert funcfuzz.known(("printf", "SELECT printf('')", None, "")) is None
     assert funcfuzz.own_refusal("invalid input: sql: JSON cannot hold a BLOB; use hex() or CAST it to TEXT")
     assert not funcfuzz.own_refusal("invalid input: sql: cannot compare INTEGER with TEXT")
     assert funcfuzz.known(("abs", "SELECT abs(-1)", 1, -1)) is None

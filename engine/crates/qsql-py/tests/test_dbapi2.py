@@ -385,30 +385,31 @@ def test_the_exceptions_are_pep_249s():
 
 
 def test_complete_statement():
-    # (a comment after the last statement, with no end of line: complete to SQLite up to
-    # 3.53, and to qsql.dbapi2; not to the SQLite of a later Python, which the comparison
-    # therefore leaves out)
-    answers = {"SELECT 1": False, "SELECT 1;": True, "SELECT 'a;": False, "SELECT 'a'';';": True, "select 1 -- x;": False, "select 1; -- x": True, "select 1; -- x\n": True, "/* ; */": False, "select 1; /* x */": True, "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1;": False, "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 2 END; END;": True, ";": True, "": False}
+    # (a comment after the last statement, with no end of line: not complete to SQLite since
+    # 3.54, and to qsql.dbapi2; complete to the SQLite of an earlier Python, which the
+    # comparison therefore leaves out)
+    open_comment = ("select 1; -- x", "select 1; --", "select 1; /* x */ -- y")
+    answers = {"SELECT 1": False, "SELECT 1;": True, "SELECT 'a;": False, "SELECT 'a'';';": True, "select 1 -- x;": False, "select 1; -- x\n": True, "-- x\nselect 1;": True, "/* ; */": False, "select 1; /* x */": True, "select 1; /* x": False, "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1;": False, "CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 2 END; END;": True, ";": True, "": False, **dict.fromkeys(open_comment, False)}
     for text, complete in answers.items():
         assert dbapi2.complete_statement(text) == complete, text
-        if COMPARED and (sqlite3.sqlite_version_info < (3, 54) or text != "select 1; -- x"):
+        if COMPARED and (sqlite3.sqlite_version_info >= (3, 54) or text not in open_comment):
             assert sqlite3.complete_statement(text) == complete, text
 
 
-def _as_this_sqlite(lite, answer):
-    """A date of Qsql's as the SQLite at hand writes it, in the two places where SQLite's own
-    versions write a local time differently and Qsql writes what those up to 3.53 do (asked
-    of 3.43, 3.49, 3.50 and 3.53; ROADMAP.md). SQLite 3.55 writes a 29th of February in a
-    year that has none as the 1st of March (the local time of a far year is that of a year
-    near 2000, and 1900 is asked about as 2000), and the year before 1 that strftime's %Y
-    writes has four digits there. The SQLite at hand is asked which of the two it does."""
+def _as_sqlite_does_now(answer):
+    """A date as SQLite 3.55 writes it, which is what Qsql writes, made of what an older one
+    answers in the two places where SQLite's own versions write a local time differently
+    (asked of 3.43, 3.49, 3.50, 3.53 and 3.55; ROADMAP.md). SQLite 3.55 writes a 29th of
+    February in a year that has none as the 1st of March (the local time of a far year is
+    that of a year near 2000, and 1900 is asked about as 2000), and the year before 1 that
+    strftime's %Y writes has four digits there. What 3.55 answers stays as it is."""
     if not isinstance(answer, str):
         return answer
     day = re.match(r"(-?\d+)-02-29(.*)", answer, re.S)
-    if day and (int(day[1]) % 4 != 0 or int(day[1]) % 400 in (100, 200, 300)) and lite.execute("SELECT date('2023-02-29', 'start of day')").fetchone()[0] == "2023-03-01":
+    if day and (int(day[1]) % 4 != 0 or int(day[1]) % 400 in (100, 200, 300)):
         answer = f"{day[1]}-03-01{day[2]}"
     year = re.match(r"-(\d{1,3})-(.*)", answer, re.S)
-    if year and lite.execute("SELECT strftime('%Y', 1721058)").fetchone()[0] == "-0001":
+    if year:
         answer = f"-{int(year[1]):04d}-{year[2]}"
     return answer
 
@@ -420,8 +421,8 @@ def test_local_time_is_the_machines():
     lite, mine = sqlite3.connect(":memory:"), dbapi2.connect(":memory:")
 
     def same(sql, moment):
-        ours = [tuple(_as_this_sqlite(lite, v) for v in row) for row in mine.execute(sql, (moment,) * 5).fetchall()]
-        assert ours == lite.execute(sql, (moment,) * 5).fetchall(), (moment, sqlite3.sqlite_version)
+        theirs = [tuple(_as_sqlite_does_now(v) for v in row) for row in lite.execute(sql, (moment,) * 5).fetchall()]
+        assert mine.execute(sql, (moment,) * 5).fetchall() == theirs, (moment, sqlite3.sqlite_version)
 
     for moment in ["2024-01-15 10:20:30", "2024-07-15 23:59:59", "2024-03-31 01:30:00", "2024-11-03 01:30:00", "1999-12-31 23:00:00", "2024-03-15 24:00"]:
         same("SELECT datetime(?, 'localtime'), datetime(?, 'utc'), datetime(?, 'utc', 'localtime'), strftime('%s', ?, 'utc'), date(?, '+1 month', 'utc')", moment)
@@ -432,29 +433,17 @@ def test_local_time_is_the_machines():
     mine.close()
 
 
-def test_a_date_as_this_sqlite_writes_it():
-    """The two rewritings above change nothing else: a date as an older SQLite writes it stays
-    as it is, whichever SQLite is at hand, and so does what both write alike."""
-
-    class Lite:
-        """A SQLite that answers the two questions as one before 3.54 does, or as 3.55."""
-
-        def __init__(self, later):
-            self.later = later
-
-        def execute(self, sql):
-            answers = {"SELECT date('2023-02-29', 'start of day')": ("2023-02-29", "2023-03-01"), "SELECT strftime('%Y', 1721058)": ("-001", "-0001")}
-            return type("Rows", (), {"fetchone": lambda rows: (answers[sql][self.later],)})()
-
-    for text in ["1900-02-29 19:00:00", "2100-02-29 22:00:00.000", "-447-11-01 07:52:02.496", "-1-01-01", "2024-02-29 10:00:00", "2000-02-29", "1900-02-28 23:00:00", "-0447-11-01 12:52:02", "-4713-11-24", "0000-02-29", 5, None, 2415080.29]:
-        assert _as_this_sqlite(Lite(0), text) == text, text
-    later = {"1900-02-29 19:00:00": "1900-03-01 19:00:00", "2100-02-29 22:00:00.000": "2100-03-01 22:00:00.000", "0001-02-29": "0001-03-01", "-447-11-01 07:52:02.496": "-0447-11-01 07:52:02.496", "-1-01-01": "-0001-01-01",
-             "2024-02-29 10:00:00": "2024-02-29 10:00:00", "2000-02-29": "2000-02-29", "0000-02-29": "0000-02-29", "1900-02-28 23:00:00": "1900-02-28 23:00:00", "-0447-11-01 12:52:02": "-0447-11-01 12:52:02", "-4713-11-24": "-4713-11-24"}
-    for text, wanted in later.items():
-        assert _as_this_sqlite(Lite(1), text) == wanted, text
+def test_a_date_as_sqlite_writes_it_now():
+    """The two rewritings above change nothing else: what SQLite 3.55 writes stays as it is,
+    and so does what every version writes alike."""
+    for text in ["1900-03-01 19:00:00", "2100-03-01 22:00:00.000", "-0447-11-01 07:52:02.496", "-0001-01-01", "2024-02-29 10:00:00", "2000-02-29", "1900-02-28 23:00:00", "-4713-11-24", "0000-02-29", 5, None, 2415080.29]:
+        assert _as_sqlite_does_now(text) == text, text
+    older = {"1900-02-29 19:00:00": "1900-03-01 19:00:00", "2100-02-29 22:00:00.000": "2100-03-01 22:00:00.000", "0001-02-29": "0001-03-01", "-447-11-01 07:52:02.496": "-0447-11-01 07:52:02.496", "-001-01-01": "-0001-01-01"}
+    for text, wanted in older.items():
+        assert _as_sqlite_does_now(text) == wanted, text
 
 
-_ZONES = "import re\n\n\n" + inspect.getsource(_as_this_sqlite) + r"""
+_ZONES = "import re\n\n\n" + inspect.getsource(_as_sqlite_does_now) + r"""
 import random, sqlite3
 from qsql import dbapi2
 
@@ -475,7 +464,7 @@ differ, by_version = [], 0
 for m in moments:
     for sql in queries:
         a, b = (c.execute("SELECT " + sql, (m,)).fetchone()[0] for c in (lite, mine))
-        if a != b and a == _as_this_sqlite(lite, b):
+        if a != b and _as_sqlite_does_now(a) == b:
             by_version += 1
         elif a != b:
             differ.append((sql, m, a, b))
@@ -500,8 +489,8 @@ def test_local_time_in_other_time_zones():
         for row in differ:
             print(zone, row)
         assert answers > 4000 and count == 0, f"{zone}: {count} of {answers} answers are not those of SQLite {sqlite3.sqlite_version} (statement, moment, SQLite's, Qsql's above)"
-        # (what SQLite's versions write differently is a few answers in a thousand, and none before 3.54)
-        assert by_version < answers / 100 and (by_version == 0 or sqlite3.sqlite_version_info >= (3, 54)), (zone, by_version, sqlite3.sqlite_version)
+        # (what SQLite's versions write differently is a few answers in a thousand, and none since 3.54)
+        assert by_version < answers / 100 and (by_version == 0 or sqlite3.sqlite_version_info < (3, 54)), (zone, by_version, sqlite3.sqlite_version)
         moved.append(ahead)
     # (the zones were in force: a system without their files takes every name for UTC)
     if windows or os.path.exists("/usr/share/zoneinfo/America/New_York"):

@@ -1,26 +1,12 @@
-//! `printf()` / `format()` as SQLite has it: the conversions of C, and `%q`, `%Q`, `%w` for
-//! texts that go into SQL. The digits of a float are found as SQLite finds them
-//! (`sqlite3FpDecode`): at most 16 significant ones (26 with the flag `!`), and zeros after
+//! `printf()` / `format()` as SQLite has it: the conversions of C, `%q`, `%Q`, `%w` for texts
+//! that go into SQL, and `%j`, `%J` for texts that go into JSON. The digits of a float are found as SQLite finds them
+//! (`sqlite3FpDecode`): at most 16 significant ones (20 with the flag `!`), and zeros after
 //! them; `round()` and the text of a REAL use the same digits.
 
 use super::eval::{as_text, err};
+use crate::fp::{from_decimal, to_decimal};
 use crate::error::Result;
 use crate::value::Value;
-
-/// `x[0] + x[1]` times `y + yy`, in two floats (Dekker), as SQLite's `dekkerMul2`.
-fn dekker(x: &mut [f64; 2], y: f64, yy: f64) {
-    let split = |v: f64| f64::from_bits(v.to_bits() & 0xffff_ffff_fc00_0000);
-    let (hx, hy) = (split(x[0]), split(y));
-    let (tx, ty) = (x[0] - hx, y - hy);
-    let p = hx * hy;
-    let q = hx * ty + tx * hy;
-    let c = p + q;
-    let mut cc = p - c + q + tx * ty;
-    cc += x[0] * yy + x[1] * y;
-    x[0] = c + cc;
-    x[1] = c - x[0];
-    x[1] += cc;
-}
 
 /// The decimal digits of a float.
 pub struct Digits {
@@ -34,9 +20,12 @@ pub struct Digits {
 }
 
 /// The digits of `r` rounded to `round` significant digits, or for `round` of 0 and less to
-/// `-round` digits behind the point, and to at most `most` (SQLite's `sqlite3FpDecode`).
-// (the constants are written as SQLite writes them)
-#[allow(clippy::excessive_precision)]
+/// `-round` digits behind the point, and to at most `most` (SQLite's `sqlite3FpDecode`, as it
+/// is since 3.53: 18 digits of the float are found, and what is asked for is rounded from
+/// them, so that a digit may be one more than the float's own digits say). 17 digits are the
+/// ones a float is read back from: where the 18 end in 99 or in 000, and the float is read
+/// back from what stands before them, only that much is given (0.1 and not
+/// 0.10000000000000001).
 pub fn decode(r: f64, mut round: i32, most: i32) -> Digits {
     let negative = r < 0.0;
     let r = r.abs();
@@ -46,37 +35,14 @@ pub fn decode(r: f64, mut round: i32, most: i32) -> Digits {
     if r.is_infinite() || r.is_nan() {
         return Digits { negative, special: if r.is_nan() { 2 } else { 1 }, digits: Vec::new(), point: 0 };
     }
-    // between 1e17 and 1e19, in two floats for the precision
-    let mut rr = [r, 0.0];
-    let mut exp = 0;
-    if rr[0] > 9.223_372_036_854_774_784e18 {
-        while rr[0] > 9.223_372_036_854_774_784e118 {
-            exp += 100;
-            dekker(&mut rr, 1.0e-100, -1.999_189_980_260_288_361_96e-117);
-        }
-        while rr[0] > 9.223_372_036_854_774_784e28 {
-            exp += 10;
-            dekker(&mut rr, 1.0e-10, -3.643_219_731_549_774_157_9e-27);
-        }
-        while rr[0] > 9.223_372_036_854_774_784e18 {
-            exp += 1;
-            dekker(&mut rr, 1.0e-01, -5.551_115_123_125_782_702_1e-18);
-        }
-    } else {
-        while rr[0] < 9.223_372_036_854_774_784e-83 {
-            exp -= 100;
-            dekker(&mut rr, 1.0e+100, -1.590_289_110_975_991_804_6e+83);
-        }
-        while rr[0] < 9.223_372_036_854_774_784e+07 {
-            exp -= 10;
-            dekker(&mut rr, 1.0e+10, 0.0);
-        }
-        while rr[0] < 9.223_372_036_854_774_78e+17 {
-            exp -= 1;
-            dekker(&mut rr, 1.0e+01, 0.0);
-        }
-    }
-    let v = if rr[1] < 0.0 { (rr[0] as u64).wrapping_sub((-rr[1]) as u64) } else { (rr[0] as u64).wrapping_add(rr[1] as u64) };
+    // the float as 64 bits with the highest set, times a power of two
+    let bits = r.to_bits();
+    let (fraction, exponent) = (bits & 0x000f_ffff_ffff_ffff, ((bits >> 52) & 0x7ff) as i32);
+    let (m, e) = match exponent {
+        0 => (fraction << fraction.leading_zeros(), -1074 - fraction.leading_zeros() as i32),
+        _ => (fraction << 11 | 1 << 63, exponent - 1086),
+    };
+    let (v, exp) = to_decimal(m, e, if round <= 0 || round >= 16 { 18 } else { round + 3 });
     let mut digits = v.to_string().into_bytes();
     let mut point = digits.len() as i32 + exp;
     if round <= 0 {
@@ -87,8 +53,24 @@ pub fn decode(r: f64, mut round: i32, most: i32) -> Digits {
             point += 1;
         }
     }
-    if round > 0 && (round < digits.len() as i32 || digits.len() as i32 > most) {
-        let round = round.min(most) as usize;
+    let n = digits.len() as i32;
+    if round > 0 && (round < n || n > most) {
+        let mut round = round.min(most) as usize;
+        if round == 17 {
+            let whole = |z: &[u8]| z.iter().fold(0u64, |v, d| v * 10 + (d - b'0') as u64);
+            let back = |v: u64, kept: usize| r == from_decimal(v, exp + n - kept as i32);
+            if digits[14..16] == *b"99" {
+                let kept = digits[..14].iter().rposition(|d| *d != b'9').map_or(0, |at| at + 1);
+                if back(if kept == 0 { 1 } else { whole(&digits[..kept]) + 1 }, kept) {
+                    round = kept + 1;
+                }
+            } else if point >= n || digits[13..16] == *b"000" {
+                let kept = digits[..13].iter().rposition(|d| *d != b'0').map_or(0, |at| at + 1);
+                if back(whole(&digits[..kept]), kept) {
+                    round = kept + 1;
+                }
+            }
+        }
         let up = digits[round] >= b'5';
         digits.truncate(round);
         if up {
@@ -122,7 +104,7 @@ struct FloatAs {
     precision: Option<usize>,
     /// `#`: `%g` keeps its zeros at the end.
     alternate: bool,
-    /// `!`: 26 digits in place of 16, and a point with a digit after it.
+    /// `!`: 20 digits in place of 16, and a point with a digit after it.
     alt2: bool,
     /// `+` or ` ` before a number that is not negative.
     prefix: Option<char>,
@@ -145,7 +127,7 @@ fn float_as(value: f64, how: FloatAs) -> String {
         }
         _ => precision + 1,
     };
-    let mut d = decode(value, round, if how.alt2 { 26 } else { 16 });
+    let mut d = decode(value, round, if how.alt2 { 20 } else { 16 });
     if d.special == 2 {
         return (if how.zeros.is_some() { "null" } else { "NaN" }).into();
     }
@@ -162,7 +144,9 @@ fn float_as(value: f64, how: FloatAs) -> String {
             };
         }
     }
-    let prefix = if d.negative { Some('-') } else { how.prefix };
+    // (`%#f` of a negative number of which only zeros are written has no sign)
+    let zero = how.alternate && how.prefix.is_none() && kind == 'f' && d.point <= round;
+    let prefix = if d.negative && !zero { Some('-') } else { how.prefix };
     let exp = d.point - 1;
     if kind == 'g' && precision > 0 {
         precision -= 1;
@@ -241,15 +225,17 @@ fn float_as(value: f64, how: FloatAs) -> String {
     out
 }
 
-/// A float in at most 15 significant digits, always with a point (`%!.15g`): the text of a
-/// REAL in SQLite.
+/// The text of a REAL in SQLite, always with a point (`%!.17g`): the fewest digits the float
+/// is read back from where they are 15 or fewer, and 17 otherwise. (SQLite up to 3.49 wrote
+/// 15 digits whatever they read back as.)
 pub fn real_text(f: f64) -> String {
-    float_as(f, FloatAs { conversion: 'g', precision: Some(15), alt2: true, ..FloatAs::default() })
+    float_as(f, FloatAs { conversion: 'g', precision: Some(17), alt2: true, ..FloatAs::default() })
 }
 
-/// `round(x, digits)` as SQLite computes it: the number written with `%!.*f`, read back.
+/// `round(x, digits)` as SQLite computes it: the number written with `%#!.*f`, read back
+/// (so what rounds to zero is 0.0 and never -0.0).
 pub fn round(x: f64, digits: usize) -> f64 {
-    let text = float_as(x, FloatAs { conversion: 'f', precision: Some(digits), alt2: true, ..FloatAs::default() });
+    let text = float_as(x, FloatAs { conversion: 'f', precision: Some(digits), alternate: true, alt2: true, ..FloatAs::default() });
     crate::value::atof(text.as_bytes()).0
 }
 
@@ -264,17 +250,15 @@ fn ordinal(n: u64) -> &'static str {
     }
 }
 
-/// The text `printf()` writes; None where it wrote nothing, not even an empty conversion,
-/// which SQLite gives as NULL. Widths and precisions count bytes, as in SQLite, unless the
-/// flag `!` makes them count characters.
-pub fn printf(format: &str, args: &[Value]) -> Result<Option<String>> {
+/// The text `printf()` writes: a text also where it wrote nothing (SQLite up to 3.53 gave NULL
+/// for a format without anything in it). Widths and precisions count bytes, as in SQLite,
+/// unless the flag `!` makes them count characters.
+pub fn printf(format: &str, args: &[Value]) -> Result<String> {
     let f = format.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(f.len() + 32);
     let mut args = args.iter();
     let next_int = |args: &mut std::slice::Iter<'_, Value>| args.next().map_or(0, Value::int);
     let mut i = 0;
-    // (a conversion that writes nothing still makes the result a text)
-    let mut wrote = false;
     while i < f.len() {
         // (a format ends at a NUL, as a C string does)
         if f[i] == 0 {
@@ -392,10 +376,24 @@ pub fn printf(format: &str, args: &[Value]) -> Result<Option<String>> {
                 };
                 let (mut magnitude, sign) = if signed && v < 0 { (v.unsigned_abs(), Some('-')) } else if signed { (v as u64, prefix) } else { (v as u64, None) };
                 let thousands = thousands && matches!(c, b'd' | b'i' | b'u');
-                let alternate = alternate && magnitude != 0 && matches!(c, b'x' | b'X' | b'o' | b'p');
+                // what `#` puts before the digits of a number that is not 0
+                let before: &[u8] = match c {
+                    _ if !alternate || magnitude == 0 => b"",
+                    b'o' => b"0",
+                    b'x' | b'p' => b"0x",
+                    b'X' => b"0X",
+                    _ => b"",
+                };
+                // the zeros of `0` fill the width, which the sign and what `#` writes are part
+                // of (SQLite up to 3.53 left the latter out, and wrote two characters more);
+                // and the digits of `%r` are counted with the two letters behind them
+                let taken = sign.is_some() as usize + before.len();
                 let mut precision = precision.unwrap_or(0);
-                if zero && precision + (sign.is_some() as usize) < width {
-                    precision = width - sign.is_some() as usize;
+                if zero && precision + taken < width {
+                    precision = width - taken;
+                }
+                if c == b'r' {
+                    precision = precision.saturating_sub(2);
                 }
                 let n = magnitude;
                 let mut digits = Vec::new();
@@ -432,13 +430,7 @@ pub fn printf(format: &str, args: &[Value]) -> Result<Option<String>> {
                 if let Some(s) = sign {
                     body.push(s as u8);
                 }
-                if alternate {
-                    body.extend_from_slice(match c {
-                        b'o' => b"0",
-                        b'x' => b"0x",
-                        _ => b"0X",
-                    });
-                }
+                body.extend_from_slice(before);
                 body.extend_from_slice(&digits);
             }
             b'f' | b'e' | b'E' | b'g' | b'G' => {
@@ -494,6 +486,48 @@ pub fn printf(format: &str, args: &[Value]) -> Result<Option<String>> {
                 }
                 chars_wide = alt2;
             }
+            // a text as it stands inside a JSON string, and with `J` the string itself, or
+            // `null` for NULL; the precision counts what is read, not what is written
+            b'j' | b'J' => {
+                let arg = args.next().filter(|v| !v.is_null()).map(as_text);
+                match &arg {
+                    Some(Some(text)) => {
+                        let bytes = text.as_bytes();
+                        let mut end = 0;
+                        let mut left_over = precision.unwrap_or(usize::MAX);
+                        while end < bytes.len() && bytes[end] != 0 && left_over > 0 {
+                            if alt2 && bytes[end] & 0xc0 == 0xc0 {
+                                while end + 1 < bytes.len() && bytes[end + 1] & 0xc0 == 0x80 {
+                                    end += 1;
+                                }
+                            }
+                            end += 1;
+                            left_over -= 1;
+                        }
+                        if c == b'J' {
+                            body.push(b'"');
+                        }
+                        for &b in &bytes[..end] {
+                            match b {
+                                b'"' | b'\\' => body.extend_from_slice(&[b'\\', b]),
+                                b'\n' => body.extend_from_slice(b"\\n"),
+                                b'\t' => body.extend_from_slice(b"\\t"),
+                                b'\r' => body.extend_from_slice(b"\\r"),
+                                8 => body.extend_from_slice(b"\\b"),
+                                12 => body.extend_from_slice(b"\\f"),
+                                0..=31 => body.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+                                _ => body.push(b),
+                            }
+                        }
+                        if c == b'J' {
+                            body.push(b'"');
+                        }
+                    }
+                    _ if c == b'J' => body.extend_from_slice(b"null"),
+                    _ => {}
+                }
+                chars_wide = alt2;
+            }
             b'c' => {
                 let text = args.next().map(as_text).unwrap_or_default().unwrap_or_default();
                 let one: Vec<u8> = match text.chars().next() {
@@ -513,21 +547,16 @@ pub fn printf(format: &str, args: &[Value]) -> Result<Option<String>> {
                     if width_left > 1 && left {
                         out.extend(std::iter::repeat_n(b' ', width_left - 1));
                     }
-                    wrote = true;
                     continue;
                 }
                 body = one;
                 chars_wide = true;
             }
             b'%' => body.push(b'%'),
-            b'n' => {
-                wrote = true;
-                continue;
-            }
+            b'n' => continue,
             // an unknown conversion ends the text, as in SQLite
             _ => break,
         }
-        wrote = true;
         if chars_wide {
             width += body.iter().filter(|b| (**b & 0xc0) == 0x80).count();
         }
@@ -543,13 +572,10 @@ pub fn printf(format: &str, args: &[Value]) -> Result<Option<String>> {
             return Err(err("string or blob too big"));
         }
     }
-    if out.is_empty() && !wrote {
-        return Ok(None);
-    }
-    Ok(Some(match String::from_utf8(out) {
+    Ok(match String::from_utf8(out) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -558,7 +584,7 @@ mod tests {
 
     #[test]
     fn conversions() {
-        let p = |f: &str, a: &[Value]| printf(f, a).unwrap().unwrap_or_default();
+        let p = |f: &str, a: &[Value]| printf(f, a).unwrap();
         assert_eq!(p("%05d|%.2f|%s|%-4s|", &[Value::Int(42), Value::Float(1.23456), Value::from("x"), Value::from("ab")]), "00042|1.23|x|ab  |");
         assert_eq!(p("%,d %+d % d %x %X %o %%", &[Value::Int(-1234567), Value::Int(5), Value::Int(5), Value::Int(255), Value::Int(255), Value::Int(8)]), "-1,234,567 +5  5 ff FF 10 %");
         assert_eq!(p("%q %Q %Q %5c|", &[Value::from("it's"), Value::from("it's"), Value::Null, Value::from("xyz")]), "it''s 'it''s' NULL     x|");
@@ -567,8 +593,13 @@ mod tests {
         assert_eq!(p("%d %s", &[]), "0 ");
         assert_eq!(p("%06.2f|%.0f|%.9s", &[Value::Float(-1.23456), Value::Float(2.5), Value::from("臺灣颱風")]), "-01.23|3|臺灣颱");
         assert_eq!(p("%.20f|%#g|%!.20f|%.0f", &[Value::Float(0.1), Value::Float(1.0), Value::Float(436.81635), Value::Float(9223372036854775807.0)]), "0.10000000000000000000|1.00000|436.81635|9223372036854776000");
-        assert_eq!(printf("", &[]).unwrap(), None);
-        assert_eq!([real_text(0.1 + 0.2), real_text(1e20), real_text(-1.5e-7), real_text(100.0)], ["0.3", "1.0e+20", "-1.5e-07", "100.0"]);
+        assert_eq!(p("", &[]), "");
+        assert_eq!(p("%#06x|%#05o|%#06p|%06r|%.5r", &[Value::Int(255), Value::Int(8), Value::Int(255), Value::Int(3), Value::Int(3)]), "0x00ff|00010|0x00FF|0003rd|003rd");
+        assert_eq!(p("%j|%J|%J|%.2j|%6J|", &[Value::from("a\"b\n\u{1}"), Value::from("a\\b"), Value::Null, Value::from("\"\"\""), Value::from("é")]), "a\\\"b\\n\\u0001|\"a\\\\b\"|null|\\\"\\\"|  \"é\"|");
+        assert_eq!([real_text(0.1 + 0.2), real_text(1e20), real_text(-1.5e-7), real_text(100.0)], ["0.30000000000000004", "1.0e+20", "-1.5e-07", "100.0"]);
+        assert_eq!([real_text(0.1), real_text(1e17), real_text(1e16), real_text(123456789012345678.0)], ["0.1", "1.0e+17", "10000000000000000.0", "1.2345678901234568e+17"]);
         assert_eq!([round(436.81635, 4), round(1.0005, 3), round(2.675, 2)], [436.8164, 1.0, 2.67]);
+        assert!(round(-0.004, 2).is_sign_positive() && round(-0.005, 2) == -0.01);
+        assert_eq!(p("%#.2f|%#.0f|%#+.2f|%#.2f|%.2f|%#.2e", &[Value::Float(-0.004), Value::Float(-0.4), Value::Float(-0.004), Value::Float(-0.005), Value::Float(-0.004), Value::Float(-0.004)]), "0.00|0.|-0.00|-0.01|-0.00|-4.00e-03");
     }
 }

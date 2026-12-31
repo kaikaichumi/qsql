@@ -68,7 +68,7 @@ con.rollback()
 | adapter 與 converter | `register_adapter`、`register_converter`、`adapt`、`__conform__`、`PARSE_COLNAMES`、Python 3.12 起已不建議使用的日期預設轉換 |
 | 其他 | `complete_statement`、`enable_callback_tracebacks`、`Binary`、`Date`、`Timestamp` 等型別建構函式、`apilevel`、`paramstyle`、`threadsafety` |
 
-`sqlite_version` 是 `"3.45.0"`：Qsql 的 SQL 拿來對照的 SQLite 版本。這裡沒有 SQLite 函式庫；有些套件（例如 SQLAlchemy）看這個數字決定能送哪些 SQL，例如 `RETURNING`。
+`sqlite_version` 是 `"3.55.0"`：SQLite 的版本之間答案不同的地方，Qsql 照這一版回答。這裡沒有 SQLite 函式庫；有些套件（例如 SQLAlchemy）看這個數字決定能送哪些 SQL，例如 `RETURNING`。
 
 ## 交易
 

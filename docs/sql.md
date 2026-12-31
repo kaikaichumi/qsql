@@ -339,7 +339,7 @@ EXPLAIN SELECT count(*) FROM users
 | 文字 | `length`、`octet_length`、`lower`、`upper`、`substr`／`substring`、`trim`、`ltrim`、`rtrim`、`replace`、`instr`、`concat`、`concat_ws`、`printf`／`format`、`quote`、`hex`、`unhex`、`char`、`unicode`、`like(模式, 文字[, 跳脫])`、`glob(模式, 文字)` |
 | 數字 | `abs`、`round`、`ceil`／`ceiling`、`floor`、`trunc`、`sign`、`mod`、`pi`、`sqrt`、`exp`、`ln`、`log`、`log10`、`log2`、`pow`／`power`、`sin`、`cos`、`tan`、`asin`、`acos`、`atan`、`atan2`、`sinh`、`cosh`、`tanh`、`asinh`、`acosh`、`atanh`、`degrees`、`radians`、`random`、`randomblob`、`zeroblob` |
 | 比較與 `NULL` | `coalesce`、`ifnull`、`nullif`、`iif`／`if`、多個參數的 `min`、`max`、`typeof`、`likely`、`unlikely`、`likelihood` |
-| 日期與時間 | `date`、`time`、`datetime`、`julianday`、`unixepoch`、`strftime`、`timediff`、`current_date`、`current_time`、`current_timestamp`。修飾詞與 SQLite 相同（`'+1 day'`、`'start of month'`、`'weekday 0'`、`'unixepoch'`、`'localtime'`、`'utc'`、`'subsec'`……） |
+| 日期與時間 | `date`、`time`、`datetime`、`julianday`、`unixepoch`、`strftime`、`timediff`、`current_date`、`current_time`、`current_timestamp`。修飾詞與 SQLite 相同（`'+1 day'`、`'start of month'`、`'end of month'`、`'weekday 0'`、`'weekday -1'`、`'unixepoch'`、`'localtime'`、`'utc'`、`'subsec'`……） |
 | JSON | `json`、`json_array`、`json_object`、`json_extract`、`->`、`->>`、`json_insert`、`json_replace`、`json_set`、`json_remove`、`json_patch`、`json_array_length`、`json_type`、`json_valid`、`json_quote`、`json_pretty` |
 | 會回傳列的函式（放在 `FROM`） | `json_each`、`json_tree`、`generate_series(起, 迄[, 間隔])`，以及 `pragma_table_info` 等 `pragma_` 開頭的函式 |
 | 彙總 | `count`、`sum`、`total`、`avg`、`min`、`max`、`group_concat`／`string_agg`、`json_group_array`、`json_group_object`。都可以加 `DISTINCT`、括號裡的 `ORDER BY`，以及 `FILTER (WHERE ...)` |
@@ -349,7 +349,7 @@ EXPLAIN SELECT count(*) FROM users
 
 `'localtime'` 與 `'utc'` 依這台機器的時區換算，設了 `TZ` 環境變數就依它（Windows 上寫成 `EST5EDT` 這種形式：三個字母的名稱加上比 UTC 晚幾小時，東八區是 `CST-8`；其他系統寫時區的名稱，例如 `Asia/Taipei`），算法和 SQLite 相同：1970 年以前與 2037 年以後的日期，用 2000 年前後某一年同一天的時差。
 
-SQLite 自己的版本之間答案不同的地方，Qsql 和 3.49 到 3.53 相同。3.54 新增的 `'weekday -1'`、`'end of month'` 等修飾詞與 `printf` 的 `%j` 還不認得（回傳 `NULL`）；3.55 另外改了十幾個邊角寫法的答案（例如 `datetime('2024-03-15 24:00:00')` 不再照原樣寫回、`printf('')` 是空字串），完整的對照表在[工作清單](../ROADMAP.md#和-sqlite-不同的地方)。
+SQLite 自己的版本之間答案不同的地方，Qsql 和 3.55（2026-12-07 發布）相同。手上的 SQLite 比較舊時，會看到不同答案的主要是這幾處：實數轉成文字時寫出能讀回原值的位數（`CAST(0.1 + 0.2 AS TEXT)` 是 `0.30000000000000004`，3.49 以前的 SQLite 是 `0.3`）；3.54 新增的修飾詞 `'weekday -1'`（往回找星期一）、`'end of month'`、`'end of year'`、`'end of day'`，與 `printf` 的 `%j`、`%J`（寫成 JSON 字串）；`datetime('2024-03-15 24:00:00')` 寫成實際的那一天 `2024-03-16 00:00:00`；`printf('')` 是空字串；`'inf'` 這個字在算術與 `CAST(... AS REAL)` 裡是無限大。完整的對照表在[工作清單](../ROADMAP.md#和-sqlite-不同的地方)。
 
 程式自己的函式、彙總函式與排序規則見 [Python 介面](python.md#sql-函式彙總函式與排序規則)。
 
@@ -362,6 +362,15 @@ SELECT printf('%5.2f|%-4s|%05d', 3.14159, 'ab', 42), format('%,d', 1234567), sub
 
 ```output
 (' 3.14|ab  |00042', '1,234,567', '中文', 4, '2024-03-02', '2024 第 53 週', '+0000-01-00 00:00:00.000')
+```
+
+```sql
+SELECT date('2024-03-15', 'end of month'), date('2024-03-15', 'weekday -1'), datetime('2024-03-15 24:00:00'),
+       printf('%j', '他說 "好"'), CAST(0.1 + 0.2 AS TEXT), 'inf' + 0
+```
+
+```output
+('2024-03-31', '2024-03-11', '2024-03-16 00:00:00', '他說 \\"好\\"', '0.30000000000000004', inf)
 ```
 
 ```sql
@@ -733,6 +742,8 @@ users 4 ['id'] ['sqlite_autoindex_users_1', 'users_age', 'users_email_lower']
 | JSON 物件裡重複的名稱 | 全部保留，取值時取第一個 | 只留最後一個 | 和大多數 JSON 程式庫相同 |
 | JSON 裡的數字與跳脫 | 照原樣寫回（`1e3`、`-2.50`、`\u00e9`） | 重寫（`1000.0`、`-2.5`、`é`） | Qsql 解析後再寫出 JSON |
 | JSON5（`{a:1}`、結尾的逗號） | 接受 | 錯誤 | 只接受標準的 JSON |
+| 無限大放進 JSON：`json_array(9e999)` | `[9.0e+999]` | `[null]` | 標準的 JSON 沒有無限大 |
+| `REAL` 欄位裡的 `-0.0` | 3.55 起保留負號 | 存成 `0.0`（沒有宣告型別的欄位原樣保留） | `REAL` 欄位只有一個零，索引與比較不必分兩種 |
 | `json_each`、`json_tree` 的 `id` | 內部的位置 | 另一種編號 | 只保證每個節點不同 |
 | 一段文字裡混用 `?`、`$1`、`:name` | 可以 | 錯誤 | 混用時哪個值給哪個參數很容易弄錯 |
 | 雙引號寫的名稱不是任何欄位：`SELECT "abc"` | 當成文字 `'abc'` | 錯誤：`no such column` | SQLite 自己也建議不要依賴這個行為 |

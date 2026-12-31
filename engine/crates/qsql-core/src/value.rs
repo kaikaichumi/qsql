@@ -394,15 +394,19 @@ impl Type {
     }
 }
 
-/// The number a text is: all of it, but for spaces around it.
+/// The number a text is: all of it, but for spaces around it (what SQLite's
+/// `applyNumericAffinity` takes for one: the word `inf` is an infinity to arithmetic and to
+/// CAST, and a text here).
 pub fn number_in(text: &str) -> Option<Value> {
-    let t = text.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
-    if let Ok(i) = t.parse::<i64>() {
-        return Some(Value::Int(i));
+    match atof(text.as_bytes()) {
+        (_, ..=0) => None,
+        (r, _) if r.is_infinite() && !text.bytes().any(|b| b.is_ascii_digit()) => None,
+        (r, 1) => Some(match atoi(text.as_bytes()) {
+            (i, 0) => Value::Int(i),
+            _ => Value::Float(r),
+        }),
+        (r, _) => Some(Value::Float(r)),
     }
-    // (inf and nan are words, not numbers)
-    let digits = t.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E'));
-    t.parse::<f64>().ok().filter(|_| digits).map(Value::Float)
 }
 
 // ---- texts as numbers, as SQLite reads them ----
@@ -415,6 +419,11 @@ fn space(b: u8) -> bool {
 /// number (0.0 when none is), and whether all of it but for spaces around it is a number (1
 /// for an integer, 2 for one with a point or an exponent), only a start of it is one with a
 /// point or an exponent (-1), or neither (0).
+///
+/// The value is SQLite's (3.53 and later): the float nearest to the first 19 or 20 digits,
+/// and what follows them counts for the size of the number only, so
+/// `3500000000000000.2500001` is 3500000000000000.0. The text `inf` behind a sign, in any
+/// case and with nothing after it, is an infinity (3.55).
 pub fn atof(b: &[u8]) -> (f64, i8) {
     let n = b.len();
     let mut i = 0;
@@ -436,6 +445,9 @@ pub fn atof(b: &[u8]) -> (f64, i8) {
         from..*i
     };
     let whole = digits(&mut i);
+    if whole.is_empty() && b[i..].eq_ignore_ascii_case(b"inf") {
+        return (if negative { f64::NEG_INFINITY } else { f64::INFINITY }, 2);
+    }
     let mut kind = 1;
     let mut fraction = i..i;
     if i < n && b[i] == b'.' {
@@ -472,12 +484,27 @@ pub fn atof(b: &[u8]) -> (f64, i8) {
         0
     };
     if count == 0 {
-        return (if negative { -0.0 } else { 0.0 }, code);
+        return (0.0, code);
     }
-    // the digits again, written so that the parser of floats takes them
-    let text = |r: std::ops::Range<usize>| if r.is_empty() { "0" } else { std::str::from_utf8(&b[r]).unwrap_or("0") };
-    let written = format!("{}{}.{}e{exponent}", if negative { "-" } else { "" }, text(whole), text(fraction));
-    (written.parse().unwrap_or(0.0), code)
+    // the digits as a whole number of 64 bits and a power of ten: once the number is full,
+    // the digits that follow are left out
+    const FULL: u64 = (u64::MAX - 9) / 10;
+    let (mut s, mut d) = (0u64, exponent as i64);
+    for (at, c) in b[whole.clone()].iter().enumerate() {
+        s = s * 10 + (c - b'0') as u64;
+        if s >= FULL && at > 0 {
+            d += (whole.len() - at - 1) as i64;
+            break;
+        }
+    }
+    for c in &b[fraction] {
+        if s < FULL {
+            s = s * 10 + (c - b'0') as u64;
+            d -= 1;
+        }
+    }
+    let r = if s == 0 { 0.0 } else { crate::fp::from_decimal(s, d.clamp(-100_000, 100_000) as i32) };
+    (if negative { -r } else { r }, code)
 }
 
 /// What SQLite's `sqlite3Atoi64` makes of a text: the integer its digits at the start make

@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Values of different types in one expression: comparisons by the affinity of their
 # columns, the order of types, arithmetic on texts and BLOBs, conditions that are texts,
 # CAST, and lookups through keys and indexes by values of another type than the key's.
@@ -2571,12 +2571,12 @@ SELECT * FROM (VALUES (1), (1.0)) UNION SELECT 2 ORDER BY 1;
 
 SELECT * FROM (VALUES (1.0), (1)) UNION SELECT 2;
 ----
-1
+1.0
 2
 
 SELECT * FROM (VALUES (1), (1.0)) INTERSECT SELECT 1;
 ----
-1.0
+1
 
 SELECT * FROM (VALUES (1.0), (1)) EXCEPT SELECT 2 ORDER BY 1;
 ----
@@ -2790,7 +2790,7 @@ SELECT '.' + 0, '.' * 1, '.' - 0.0, '.' / 1, '.' % 7, -'.', '.' & 255, ~'.', typ
 
 SELECT '-' + 0, '-' * 1, '-' - 0.0, '-' / 1, '-' % 7, -'-', '-' & 255, ~'-', typeof('-' + 0);
 ----
-0 0 -0.0 0 0 0 0 -1 "integer"
+0 0 0.0 0 0 0 0 -1 "integer"
 
 SELECT '+5' + 0, '+5' * 1, '+5' - 0.0, '+5' / 1, '+5' % 7, -'+5', '+5' & 255, ~'+5', typeof('+5' + 0);
 ----
@@ -3573,7 +3573,7 @@ SELECT CAST('1e' AS INTEGER), CAST('1e' AS REAL), CAST('1e' AS NUMERIC), typeof(
 
 SELECT CAST('-' AS INTEGER), CAST('-' AS REAL), CAST('-' AS NUMERIC), typeof(CAST('-' AS NUMERIC)), CAST('-' AS TEXT), CAST('-' AS BLOB);
 ----
-0 -0.0 0 "integer" "-" x'2d'
+0 0.0 0 "integer" "-" x'2d'
 
 SELECT CAST('0x10' AS INTEGER), CAST('0x10' AS REAL), CAST('0x10' AS NUMERIC), typeof(CAST('0x10' AS NUMERIC)), CAST('0x10' AS TEXT), CAST('0x10' AS BLOB);
 ----
@@ -3625,11 +3625,11 @@ SELECT CAST(9.2e18 AS INTEGER), CAST(9.2e18 AS REAL), CAST(9.2e18 AS NUMERIC), t
 
 SELECT CAST(-9223372036854775808.0 AS INTEGER), CAST(-9223372036854775808.0 AS REAL), CAST(-9223372036854775808.0 AS NUMERIC), typeof(CAST(-9223372036854775808.0 AS NUMERIC)), CAST(-9223372036854775808.0 AS TEXT), CAST(-9223372036854775808.0 AS BLOB);
 ----
--9223372036854775808 -9.223372036854776e+18 -9.223372036854776e+18 "real" "-9.22337203685478e+18" x'2d392e3232333337323033363835343738652b3138'
+-9223372036854775808 -9.223372036854776e+18 -9.223372036854776e+18 "real" "-9.2233720368547758e+18" x'2d392e32323333373230333638353437373538652b3138'
 
 SELECT CAST(9223372036854775807.0 AS INTEGER), CAST(9223372036854775807.0 AS REAL), CAST(9223372036854775807.0 AS NUMERIC), typeof(CAST(9223372036854775807.0 AS NUMERIC)), CAST(9223372036854775807.0 AS TEXT), CAST(9223372036854775807.0 AS BLOB);
 ----
-9223372036854775807 9.223372036854776e+18 9.223372036854776e+18 "real" "9.22337203685478e+18" x'392e3232333337323033363835343738652b3138'
+9223372036854775807 9.223372036854776e+18 9.223372036854776e+18 "real" "9.2233720368547758e+18" x'392e32323333373230333638353437373538652b3138'
 
 SELECT CAST(5.0 AS INTEGER), CAST(5.0 AS REAL), CAST(5.0 AS NUMERIC), typeof(CAST(5.0 AS NUMERIC)), CAST(5.0 AS TEXT), CAST(5.0 AS BLOB);
 ----
@@ -3810,7 +3810,7 @@ SELECT abs('-5'), abs(x'2d35'), abs('x'), abs(''), abs(TRUE), abs(-9223372036854
 
 SELECT round('1.5'), round('2.567', '1'), round(2.5), round(-2.5), round(0.49999999999999994), round(1.005, 2);
 ----
-2.0 2.6 3.0 -3.0 1.0 1.0
+2.0 2.6 3.0 -3.0 0.0 1.0
 
 SELECT round(2.675, 2), round(5e-324, 2), round(1e17 + 0.5), round(123.456, -1), round(123.456, 40), round('abc', 2);
 ----
@@ -3830,7 +3830,7 @@ SELECT sign('0.0'), sqrt('16'), sqrt('x'), sqrt(-1), ln(0), ln('1');
 
 SELECT log(10, 100), log(1, 100), log(0.5, 4), log('100'), log(100, 'x'), pow('2', '10');
 ----
-2.0 NULL NULL 2.0 NULL 1024.0
+2.0 NULL -2.0 2.0 NULL 1024.0
 
 SELECT pow(x'32', 2), mod('7', '3'), mod(7, 0), exp(1000), atan2('1', 1), length(12.0);
 ----
@@ -4090,7 +4090,7 @@ SELECT v FROM zlog ORDER BY rowid;
 
 INSERT INTO z VALUES (5, '7', 2) ON CONFLICT (a) DO UPDATE SET n = 10 WHERE excluded.b = 7;
 ----
-changes 0
+changes 1
 
 INSERT INTO z VALUES (5, '8', 3) ON CONFLICT (a) DO UPDATE SET n = 20 WHERE b = 5;
 ----
@@ -4118,6 +4118,7 @@ SELECT v FROM zlog ORDER BY rowid;
 "a=5"
 "cond"
 "old<new 1 5"
+"old<new 10 5"
 "old<new 2 6x"
 "old<new 10 3"
 
@@ -4145,11 +4146,11 @@ NULL NULL "" 0 1
 # hour 24, seconds cut and not rounded; words of modifiers are whole, without spaces.
 SELECT datetime('2024-03-15 24:00:00'), date('2024-03-15 24:00:00'), time('24:00'), julianday('2024-03-15 24:00:00'), datetime('2024-03-15 24:00:00', '+0 days');
 ----
-"2024-03-15 24:00:00" "2024-03-15" "24:00:00" 2460385.5 "2024-03-16 00:00:00"
+"2024-03-16 00:00:00" "2024-03-16" "00:00:00" 2460385.5 "2024-03-16 00:00:00"
 
 SELECT strftime('%H %M %S %d %j %s', '2024-03-15 24:00:00'), datetime('2024-03-15T24:00Z'), datetime('2024-03-15 24:00 +00:00'), datetime('2024-03-15 10:00 +01:00'), datetime('2024-03-15 10:00 -02:30');
 ----
-"24 00 00 15 075 1710547200" "2024-03-15 24:00:00" "2024-03-15 24:00:00" "2024-03-15 09:00:00" "2024-03-15 12:30:00"
+"00 00 00 16 076 1710547200" "2024-03-16 00:00:00" "2024-03-16 00:00:00" "2024-03-15 09:00:00" "2024-03-15 12:30:00"
 
 SELECT datetime('2024-03-15 24:00', 'utc') = datetime('2024-03-16 00:00', 'utc'), datetime('2024-03-15 10:20:30.999999'), time('10:20:30.9999'), strftime('%f', '10:20:30.9999'), strftime('%f', '10:20:30.4996');
 ----
@@ -4181,7 +4182,7 @@ SELECT date('2024-03-15', '+1e1 days'), date('2024-03-15', '+1 dayss'), date('20
 
 SELECT datetime('2024-03-15 10:00', '+24:00'), datetime('2024-03-15 10:00', '+25:00'), datetime('2024-03-15 10:00', '+01:30:15.5'), datetime('2024-03-15 10:00', '-00:00:30'), datetime('2024-03-15 10:00', '+12345-00-00');
 ----
-"2024-03-15 10:00:00" NULL "2024-03-15 11:30:15" "2024-03-15 09:59:30" NULL
+"2024-03-16 10:00:00" NULL "2024-03-15 11:30:15" "2024-03-15 09:59:30" NULL
 
 SELECT datetime('2024-03-15', '+0001-12-00'), datetime('2024-03-15', '+0001-00-31'), date('2023-02-30'), date('2023-02-30', 'floor'), date('2023-02-30', '+0 days', 'floor');
 ----
@@ -4189,15 +4190,15 @@ NULL NULL "2023-03-02" "2023-02-28" "2023-03-02"
 
 SELECT date('2023-01-31', '+1 month', 'floor'), date('2023-01-31', '+1 month', '+1 day', 'floor'), date('2023-01-31', '+1 month', 'start of day', 'floor'), date('2023-01-31', '+1 month', 'subsec', 'floor'), date('2023-01-31', '+1 month', 'weekday 1', 'floor');
 ----
-"2023-02-28" "2023-03-04" "2023-02-28" "2023-02-28" "2023-03-03"
+"2023-02-28" "2023-03-04" "2023-02-28" "2023-02-28" "2023-03-06"
 
 SELECT date('2023-01-31', '+1 month', 'start of month', 'floor'), date('2023-01-31', '+1 month', '+01:00', 'floor'), date('2023-01-31', '+1 month', 'floor', 'floor'), date('2023-01-31', '+1 month', 'ceiling', 'floor'), date('2023-01-31', '+0001-01-00', 'floor');
 ----
-"2023-02-26" "2023-02-28" "2023-02-25" "2023-03-03" "2024-02-29"
+"2023-03-01" "2023-03-03" "2023-02-28" "2023-03-03" "2024-02-29"
 
 SELECT date('2023-12-31 23:59:59', '-1 month', '+1 DAY', 'floor'), date('2024-01-31', '+1 year', '+1 month', 'floor'), date('2023-02-30', 'subsec'), date('2023-02-29', 'start of day'), datetime('2024-02-30 10:00');
 ----
-"2023-12-02" "2025-02-28" "2023-02-30" "2023-02-29" "2024-03-01 10:00:00"
+"2023-12-02" "2025-02-28" "2023-03-02" "2023-03-01" "2024-03-01 10:00:00"
 
 SELECT strftime('%d', '2024-02-30'), date('2024-02-30', '+1 month'), date(x'323032342d30312d3031'), date('2024-01-01', x'2b312064617973'), date('2024-01-01', 5);
 ----
@@ -4215,11 +4216,11 @@ SELECT printf('%5s|%-5s|', 'é', '中'), printf('%!5s|%!-5s|', 'é', '中'), pri
 
 SELECT printf(''), printf('%s', ''), printf('%s', NULL), printf('%z');
 ----
-NULL "" "" ""
+"" "" "" ""
 
 SELECT printf('%y'), printf('a%yb'), printf('%n'), printf('%5%|');
 ----
-NULL "a" "" "    %|"
+"" "a" "" "    %|"
 
 SELECT printf('%'), printf('abc%'), printf('%#g|%#.3g|%g|%G', 1.0, 2.5, 100000.0, 1e-10), printf('%.20f', 0.1);
 ----
@@ -4251,7 +4252,7 @@ SELECT printf('%.2f|%.2f|%.2f', 2.675, 1.005, 0.125), printf('%.3g|%.10g', 2.0/3
 
 SELECT typeof(printf('')), typeof(printf('%s', '')), typeof(printf('%y'));
 ----
-"null" "text" "null"
+"text" "text" "text"
 
 
 ## round, substr and replace at their edges
@@ -4265,7 +4266,7 @@ SELECT round(0.5), round(4503599627370497.5), round(1e300, 2), round(-2.675, 2),
 
 SELECT substr('1e3', -9223372036854775807 - 1), substr('abc', -9223372036854775807), substr('abc', 9223372036854775807), substr('abc', 2, 9223372036854775807), substr('abc', 2, -9223372036854775807 - 1), substr('abcdef', -3, -2);
 ----
-"" "" "" "bc" "a" "bc"
+"1e3" "abc" "" "bc" "a" "bc"
 
 SELECT substr('abcdef', 0, -1), substr('abcdef', 4, -9), substr('中文字', 2), substr(NULL, 1), substr('abc', NULL), replace('abc', 'b', NULL);
 ----

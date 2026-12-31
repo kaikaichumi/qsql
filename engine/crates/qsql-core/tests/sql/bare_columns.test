@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # A column that is neither grouped nor inside an aggregate ("bare"): SQLite takes it from the
 # row that holds the only min() or max() of the block, and otherwise from a row of the group.
 

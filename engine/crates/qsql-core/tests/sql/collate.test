@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Collations: BINARY, NOCASE and RTRIM wherever SQLite compares by one: comparisons, BETWEEN,
 # IN, IS, CASE, nullif(), min() and max(), ORDER BY, GROUP BY, DISTINCT, set operations,
 # aggregates, windows, views; the names of collations, and what a column or an index can be

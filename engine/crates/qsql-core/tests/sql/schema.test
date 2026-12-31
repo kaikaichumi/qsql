@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # The schema: CREATE and DROP with IF [NOT] EXISTS, CREATE TABLE AS, temporary tables, ALTER
 # TABLE in all its forms (also renames that reach into views, triggers and indexes), indexes
 # (unique, partial, on expressions), sqlite_master and the PRAGMAs that describe tables.
@@ -240,11 +240,11 @@ ok
 
 CREATE TRIGGER temp.tq_ai AFTER INSERT ON temp.tq BEGIN UPDATE "temp"."tq" SET v = upper(v) WHERE id = NEW.id; END;
 ----
-error: qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers
+ok
 
 CREATE TRIGGER temp.tq_ai AFTER INSERT ON "temp"."tq" BEGIN UPDATE tq SET v = upper(v) WHERE id = NEW.id; END;
 ----
-ok
+error: trigger tq_ai already exists
 
 INSERT INTO temp.tq VALUES (1, 'a'), (2, 'b');
 ----
@@ -276,7 +276,7 @@ SELECT type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY type, name;
 ----
 "index" "tq_v" "tq" "CREATE INDEX tq_v ON tq (v)"
 "table" "tq" "tq" "CREATE TABLE tq (id INTEGER PRIMARY KEY, v TEXT, w INTEGER DEFAULT 3)"
-"trigger" "tq_ai" "tq" "CREATE TRIGGER tq_ai AFTER INSERT ON \"temp\".\"tq\" BEGIN UPDATE tq SET v = upper(v) WHERE id = NEW.id; END"
+"trigger" "tq_ai" "tq" "CREATE TRIGGER tq_ai AFTER INSERT ON temp.tq BEGIN UPDATE \"temp\".\"tq\" SET v = upper(v) WHERE id = NEW.id; END"
 "view" "tqv" "tqv" "CREATE VIEW tqv AS SELECT v FROM temp.tq"
 
 SELECT type, name FROM temp.sqlite_master ORDER BY type, name;

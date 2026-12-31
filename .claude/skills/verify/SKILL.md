@@ -60,15 +60,22 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   over a log link that no commit followed, which no flow at the surface ever met).
 - Queries against SQLite: what a query answers is SQLite's answer, so a change to the SQL
   layer is checked against SQLite itself, not against expectations written by hand.
-  `cargo test -p qsql-core --test sql_golden` (answers written by SQLite 3.49.1 through
+  `cargo test -p qsql-core --test sql_golden` (answers written by SQLite 3.55.0 through
   `harness/scripts/sql_golden.py`; its last line counts what is the same, what differs
   on purpose and what is known), `qsql-at sqlfuzz --keys --joins`, `writefuzz.py`,
-  `funcfuzz.py`. SQLite differs between its own versions (REAL to text, `concat_ws`,
-  `quote()` since 3.53): before calling a difference a defect, ask both; ROADMAP.md
-  lists them. So run the fuzzers with an interpreter whose `sqlite3` is 3.49 (the
-  harness's own environment has 3.53, and `sqlfuzz` then shows some two differences in
-  60 seeds, all of them a REAL written as text; `qsql_at/sqlfuzz.py` loaded by its path
-  runs without the harness's other packages). `sqlfuzz` takes numbers: `--keys 20
+  `funcfuzz.py`. SQLite differs between its own versions, and Qsql answers as 3.55
+  does (since 2026-12-31; ROADMAP.md has the table of what 3.49 and 3.53 answer
+  otherwise: a REAL as a text, dates, `printf`, `round`, `inf`, IN with one value,
+  `x.*` beside RIGHT JOIN USING). So run the fuzzers with an interpreter whose
+  `sqlite3` is 3.55 first, where everything is compared, and before calling a
+  difference a defect, ask the SQLite at hand which version it is. Beside an older
+  one they still run to no unknown difference: `funcfuzz.py` draws what 3.55 changed
+  only beside 3.55 (`NEWER`) and names what an older one answers otherwise of the
+  rest (`OLDER`), `sqlfuzz.py` leaves `x.*` out of RIGHT and FULL joins by name
+  there and compares texts of reals by 15 digits before 3.53 (`qsql_at/sqlfuzz.py`
+  loaded by its path runs without the harness's other packages; the harness's own
+  environment has 3.53). `flows/as_sqlite_355.py EXE DIR` asks the rows of that table
+  at every surface, the server included. `sqlfuzz` takes numbers: `--keys 20
   --joins 20`. `writefuzz.py`: a range of seeds it has not run before is worth more than the
   same one again. 1,200 databases were at no difference, and the next 1,800 showed four
   (`outcome: None | 'no such table: main.t1'`): writes to a table of which a reference
@@ -104,10 +111,11 @@ The installed dist-info should carry `licenses/{LICENSE,NOTICE,THIRD-PARTY.md}` 
   since a first version drove that one for Sydney), and only about moments from 1970 to
   2038-01-18: a moment outside them is asked about as the same day of a year from 1997 to
   2003 and set back by as many years (`date.rs`, `local`), so 1900-02-28 20:00 is written
-  `1900-02-29 04:00:00` eight hours east of UTC, as SQLite up to 3.53 writes it (3.55
-  writes `1900-03-01 04:00:00`, and a year before 1 in `%Y` with four digits: run the
-  script with interpreters of 3.49 and 3.53, under 3.55 it counts those as differences;
-  the tests know the two, `_as_this_sqlite` in `tests/test_dbapi2.py`). The build before
+  `1900-03-01 04:00:00` eight hours east of UTC, as SQLite 3.55 writes it (up to 3.53
+  SQLite wrote `1900-02-29 04:00:00`, and a year before 1 in `%Y` with three digits:
+  beside 3.49 and 3.53 the script rewrites those two before it compares and says how
+  many there were, 96 of 48,127 answers; the tests do the same, `_as_sqlite_does_now`
+  in `tests/test_dbapi2.py`). The build before
   this (834ae64) differs in some 11,000 of them in this machine's own zone (no offset at all
   before the year 1601 on Windows) and in 66,000 to 81,000 under any `TZ` (not read
   there). This machine has no summer time and CI runs in UTC: the children under `TZ` are
@@ -580,6 +588,7 @@ or a `qsql-server.exe`) and work directories that do not exist yet; none knows a
 | `kill_load.py DIR` | a load killed at a dozen moments (`KILL_BUDGET` for the loader) |
 | `processes.py DIR [ROUNDS] [SEED]` | several processes on one file: reads and writes across them, a held transaction, writers killed at random |
 | `upgrade.py FIXTURE DIR` | a file of 0.13.0 under what this version added, then `VACUUM` |
+| `as_sqlite_355.py [EXE DIR]` | what SQLite's versions answer differently (a REAL as a text, dates, `printf`, `inf`, IN, `x.*`, an upsert's `excluded`), asked through `qsql.connect`, `qsql.dbapi2` and the server, and of `sqlite3` where it is 3.55 |
 | `local_time.py [MOMENTS] [SEED]` | `'localtime'` and `'utc'` beside sqlite3, in the machine's time zone and in children under other `TZ` values: run it with each SQLite version |
 | `reads_as_loaded.py DIR [ROUNDS]` | queries on rows that were loaded and not yet checkpointed, and after a checkpoint, beside sqlite3: run it with two builds in turn |
 | `primary_replica.py PRIMARY REPLICA DIR BUDGET BUDGET` | sessions, probes, a Python process that reads and writes beside the server, a replica that follows, `VACUUM`, both killed and started |
@@ -623,11 +632,10 @@ A budget of `-` names none. Run them with `-X utf8`.
     installs there), 3.50.4 under the other Pythons that uv installs, 3.43.2 under the
     Python 3.9 of macOS; the wheel jobs print it before each test run, and so does the
     header of a pytest run (`tests/conftest.py`). 3.55 answers otherwise than 3.49 to
-    3.53 in some twenty corners (a date written back as it was given, `floor`,
-    `printf('')`, `substr`, `round`, `excluded` in an upsert, `-0.0` in a REAL column,
-    `select 1; -- x` as not complete; the table is in ROADMAP.md), and Qsql answers as
-    3.49 to 3.53 do. So a test that compares with `sqlite3` holds for the versions it was
-    run with: 85145e0 passed everything here and failed on Linux in CI, on a 29th of
+    3.53 in some thirty corners (the table is in ROADMAP.md), and Qsql answers as 3.55
+    does. So a test that compares with `sqlite3` has to hold beside every one of them:
+    it compares what all versions answer alike, or asks `sqlite3.sqlite_version_info`
+    first. 85145e0 passed everything here and failed on Linux in CI, on a 29th of
     February that 3.55 writes as the 1st of March. To have 3.55 at hand, take the Python
     3.13.18 of python-build-standalone (its release 20261215; a uv that does not know
     that version yet does not install it, the archive of the release does), make a

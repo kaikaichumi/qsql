@@ -449,6 +449,13 @@ impl Trait {
         Trait { coll: self.coll.map(|(_, c)| (false, c)), ..self }
     }
 
+    /// The same for a column of a query read in FROM: like a table's column it has a
+    /// collation of its own, BINARY where the expression has none, so in `x = y` it is the
+    /// left column's that counts, as in SQLite.
+    fn read(self) -> Trait {
+        Trait { coll: Some((false, self.collation())), ..self }
+    }
+
     /// Whether its values need no conversion of this kind.
     fn holds(self, how: Conv) -> bool {
         self.pure && self.aff == if how == Conv::Number { Aff::Numeric } else { Aff::Text }
@@ -1059,6 +1066,11 @@ pub(super) struct Block {
     scope: Scope,
     /// Per item as written: its name and the scope's columns `*` stands for.
     stars: Vec<(String, Vec<usize>)>,
+    /// The columns of an item (by its place in `stars`) as they were before USING or NATURAL
+    /// took one out of `*` or put the joined one in its place: `item.*` is all of the item's
+    /// own columns with their own values, as in SQLite since 3.55 (before, `left.*` had the
+    /// joined value of a RIGHT or FULL JOIN).
+    own: Vec<(usize, Vec<usize>)>,
     width: usize,
     conj: Vec<Conj>,
     retrieve: Option<PRetrieve>,
@@ -1332,8 +1344,9 @@ impl<'c, 'a> Binder<'c, 'a> {
         table_scope(&mut scope, name, def, 0);
         let own = scope.cols.len();
         table_scope(&mut scope, "excluded", def, row_width(def));
-        // (the new values have no affinity, as in SQLite: nothing is converted beside them)
-        scope.cols[own..].iter_mut().for_each(|c| (c.qualified, c.t.aff, c.t.pure) = (true, Aff::None, false));
+        // (the new values are columns as the table's own are, with their affinity: SQLite up
+        // to 3.53 converted nothing beside them)
+        scope.cols[own..].iter_mut().for_each(|c| c.qualified = true);
         b.scopes.push(scope);
         b
     }
@@ -1528,21 +1541,19 @@ impl<'c, 'a> Binder<'c, 'a> {
                     _ => None,
                 };
                 let mut vals = Vec::with_capacity(list.len());
-                // (each value is compared by the collation a comparison with it has; where they
-                // differ, by that of what is looked for)
-                let mut coll = None;
+                // (the values are compared by the collation of what is looked for alone, a
+                // COLLATE on one of them says nothing; SQLite up to 3.53 took a list of one
+                // value for an `=`)
+                let c = xt.collation();
                 for i in list {
                     let (b, bt) = self.known(i)?;
                     any |= bt.any;
-                    let c = xt.with(bt).collation();
-                    coll = if coll.is_none_or(|k| k == c) { Some(c) } else { Some(xt.collation()) };
                     let b = match how {
                         Some(how) => b.converted(how, bt),
                         None => b,
                     };
                     vals.push(b);
                 }
-                let c = coll.unwrap_or(xt.collation());
                 let vals = vals.into_iter().map(|b| b.collated(c)).collect();
                 let x = if how == Some(Conv::Number) { x.converted(Conv::Number, xt) } else { x };
                 B::InList(Box::new(x.collated(c)), vals, *negated, any)
@@ -1981,15 +1992,19 @@ impl<'c, 'a> Binder<'c, 'a> {
             let (sel, names, traits) = self.select(s, &q.order, q.approx)?;
             // (IN compares by a COLLATE of the query's column as by one written beside it, as in
             // SQLite; read in FROM the column has it as a column's own)
-            let columns = traits.iter().map(|t| t.column()).collect();
+            let columns = traits.iter().map(|t| t.read()).collect();
             return Ok(Plan { id, outer: Vec::new(), steps: false, names, traits, columns, body: PBody::Select(Box::new(sel)), order: Vec::new(), limit, offset });
         }
         if q.approx.is_some() {
             return Err(err("FETCH APPROX needs retrieve(...) in FROM"));
         }
-        let (body, names, traits, arms) = self.body(&q.body)?;
+        let (body, names, mut traits, arms) = self.body(&q.body)?;
         let order = result_order(&q.order, &names, &traits, &|n| self.collation(n))?;
         let columns = table_traits(&arms, &traits);
+        if let Body::Values(_) = &q.body {
+            // (IN compares by a COLLATE in the rows as by one written beside it, as for a SELECT)
+            traits.iter_mut().for_each(|t| t.coll = t.coll.map(|(_, c)| (true, c)));
+        }
         Ok(Plan { id, outer: Vec::new(), steps: false, names, traits, columns, body, order, limit, offset })
     }
 
@@ -2004,22 +2019,32 @@ impl<'c, 'a> Binder<'c, 'a> {
             Body::Values(rows) => {
                 let mut traits = vec![Trait::default(); rows.first().map_or(0, Vec::len)];
                 let mut bound = Vec::with_capacity(rows.len());
+                let mut colls = Vec::with_capacity(rows.len());
                 for r in rows {
                     let mut row = Vec::with_capacity(r.len());
+                    let mut coll = Vec::with_capacity(r.len());
                     for (e, t) in r.iter().zip(&mut traits) {
                         row.push(self.expr(e)?);
                         t.any |= self.last.any;
+                        // (the first row that gives a column a COLLATE gives it to the rows)
+                        coll.push(self.last.column().coll);
+                        t.coll = t.coll.or(self.last.column().coll);
                     }
                     bound.push(row);
+                    colls.push(coll);
                 }
-                // (each row is a query of its own for the affinities, as in SQLite)
-                let arms = bound.iter().map(|row| row.iter().map(|b| (Trait::default(), kinds(b, &Trait::default()))).collect()).collect();
+                // (each row is a query of its own for the affinities and the collation, as in SQLite)
+                let arms = bound.iter().zip(colls).map(|(row, coll)| row.iter().zip(coll).map(|(b, coll)| (Trait { coll, ..Trait::default() }, kinds(b, &Trait::default()))).collect()).collect();
                 let names = (1..=traits.len()).map(|i| format!("column{i}")).collect();
                 Ok((PBody::Values(bound), names, traits, arms))
             }
             Body::Set(op, all, l, r) => {
                 let (lb, ln, lt, mut arms) = self.body(l)?;
-                let (rb, rn, rt, right) = self.body(r)?;
+                let (rb, rn, mut rt, right) = self.body(r)?;
+                if let (Body::Values(_), Some(first)) = (&**r, right.first()) {
+                    // (of a VALUES on the right its first row alone says the collation, as in SQLite)
+                    rt.iter_mut().zip(first).for_each(|(t, c)| t.coll = c.0.coll);
+                }
                 if ln.len() != rn.len() {
                     return Err(err(format!("the two sides of a set operation return {} and {} columns", ln.len(), rn.len())));
                 }
@@ -2334,7 +2359,7 @@ impl<'c, 'a> Binder<'c, 'a> {
     /// Take the tables and conditions of a query into the block that reads it as `name`.
     fn inline(&mut self, q: &Query, name: &str, columns: Option<&Vec<String>>, written: (usize, usize), join: Join, b: &mut Block) -> Result<()> {
         let Body::Select(s) = &q.body else { unreachable!("stands_in") };
-        let (scope, stars) = (std::mem::take(&mut b.scope), std::mem::take(&mut b.stars));
+        let (scope, stars, own) = (std::mem::take(&mut b.scope), std::mem::take(&mut b.stars), std::mem::take(&mut b.own));
         let before = b.sources.len();
         // it sees what it saw where it was written
         let out = self.elsewhere(written, |me| {
@@ -2345,7 +2370,7 @@ impl<'c, 'a> Binder<'c, 'a> {
             me.scopes.pop();
             cols
         });
-        (b.scope, b.stars) = (scope, stars);
+        (b.scope, b.stars, b.own) = (scope, stars, own);
         let mut cols = out?;
         if let Some(columns) = columns {
             let names = renamed(name, cols.iter().map(|c| c.name.clone()).collect(), columns)?;
@@ -2354,6 +2379,8 @@ impl<'c, 'a> Binder<'c, 'a> {
         if join == Join::Left {
             b.sources[before].join = Join::Left;
         }
+        let names = unique(cols.iter().map(|c| c.name.as_str()));
+        cols.iter_mut().zip(names).for_each(|(c, n)| c.name = n);
         let at = b.scope.cols.len();
         b.stars.push((name.to_string(), (at..at + cols.len()).collect()));
         b.scope.cols.extend(cols);
@@ -2376,7 +2403,7 @@ impl<'c, 'a> Binder<'c, 'a> {
         }
         let at = self.scopes.len() - 1;
         let mut cols = Vec::new();
-        let mut add = |column: String, what: B, t: Trait| cols.push(ScopeCol { table: name.to_string(), name: column, what: Some(what), t: t.column(), qualified: false });
+        let mut add = |column: String, what: B, t: Trait| cols.push(ScopeCol { table: name.to_string(), name: column, what: Some(what), t: t.read(), qualified: false });
         for item in &s.items {
             match item {
                 Item::Star(t) => {
@@ -2421,6 +2448,7 @@ impl<'c, 'a> Binder<'c, 'a> {
                 self.refs.extend(idx.into_iter().map(|i| (pos, i)));
             }
             b.scope.cols[r].qualified = true;
+            b.keep_own(b.stars.len() - 1);
             b.stars.last_mut().expect("the item").1.retain(|&i| i != r);
             let (merged, t) = match f.join {
                 Join::Right => (rb, rt),
@@ -2430,8 +2458,11 @@ impl<'c, 'a> Binder<'c, 'a> {
             b.scope.cols[l].qualified = true;
             let new = b.scope.cols.len();
             b.scope.cols.push(ScopeCol { table: String::new(), name: b.scope.cols[l].name.clone(), what: Some(merged), t, qualified: false });
-            for (_, star) in &mut b.stars {
-                star.iter_mut().filter(|i| **i == l).for_each(|i| *i = new);
+            for k in 0..b.stars.len() {
+                if b.stars[k].1.contains(&l) {
+                    b.keep_own(k);
+                    b.stars[k].1.iter_mut().filter(|i| **i == l).for_each(|i| *i = new);
+                }
             }
         }
         Ok(out)
@@ -2630,6 +2661,8 @@ impl<'c, 'a> Binder<'c, 'a> {
         let mut names = Vec::new();
         let mut traits = Vec::new();
         let mut item_asts: Vec<Option<&Expr>> = Vec::new();
+        // the items ORDER BY knows by their name: one given a name with AS, and a column of `*`
+        let mut named: Vec<bool> = Vec::new();
         for item in &s.items {
             match item {
                 Item::Star(t) => {
@@ -2638,6 +2671,7 @@ impl<'c, 'a> Binder<'c, 'a> {
                         traits.push(self.last);
                         names.push(self.scopes[depth].cols[i].name.clone());
                         item_asts.push(None);
+                        named.push(true);
                     }
                 }
                 Item::Expr(e, alias, text) => {
@@ -2647,10 +2681,14 @@ impl<'c, 'a> Binder<'c, 'a> {
                     let column = if alias.is_none() && matches!(e, Expr::Col(..)) { self.last_name.take() } else { None };
                     names.push(column.unwrap_or_else(|| text.clone()));
                     item_asts.push(Some(e));
+                    named.push(alias.is_some());
                 }
             }
         }
 
+        // (a name alone in ORDER BY is the first item so named, as in SQLite: `SELECT * FROM a, b
+        // ORDER BY id` orders by the first `id` and is not ambiguous)
+        let by_name = |name: &str| (0..names.len()).find(|&i| named[i] && same_name(&names[i], name));
         let mut porder = Vec::new();
         for o in order {
             // (the collation is the order's, not a part of the item)
@@ -2665,7 +2703,7 @@ impl<'c, 'a> Binder<'c, 'a> {
                     }
                     Some(*n as usize - 1)
                 }
-                Expr::Col(None, name) if s.items.iter().any(|i| matches!(i, Item::Expr(_, Some(a), _) if same_name(a, name))) => names.iter().position(|n| same_name(n, name)),
+                Expr::Col(None, name) if by_name(name).is_some() => by_name(name),
                 e => item_asts.iter().position(|a| *a == Some(e)),
             };
             let (key, t) = match out {
@@ -2740,8 +2778,8 @@ enum Named {
 impl Block {
     fn item(&mut self, name: String, kind: PKind, join: Join, names: &[String], traits: &[Trait]) {
         let at = self.scope.cols.len();
-        for (i, (c, t)) in names.iter().zip(traits).enumerate() {
-            self.scope.cols.push(ScopeCol { table: name.clone(), name: c.clone(), what: Some(B::Col(0, self.width + i)), t: *t, qualified: false });
+        for (i, (c, t)) in unique(names.iter().map(String::as_str)).into_iter().zip(traits).enumerate() {
+            self.scope.cols.push(ScopeCol { table: name.clone(), name: c, what: Some(B::Col(0, self.width + i)), t: *t, qualified: false });
         }
         self.stars.push((name.clone(), (at..at + names.len()).collect()));
         self.source(name, kind, join, names.len());
@@ -2760,11 +2798,23 @@ impl Block {
         self.width += width;
     }
 
+    /// Remember the columns of the item at `k` of `stars` before USING changes what `*` shows of it.
+    fn keep_own(&mut self, k: usize) {
+        if !self.own.iter().any(|(i, _)| *i == k) {
+            self.own.push((k, self.stars[k].1.clone()));
+        }
+    }
+
     /// The scope's columns `*` or `table.*` stands for.
     fn star(&self, table: Option<&str>) -> Result<Vec<usize>> {
-        let items = self.stars.iter().filter(|(n, _)| table.is_none_or(|t| same_name(n, t)));
-        let mut any = false;
-        let out = items.inspect(|_| any = true).flat_map(|(_, cols)| cols.iter().copied()).collect();
+        let (mut any, mut out) = (false, Vec::new());
+        for (k, (n, cols)) in self.stars.iter().enumerate() {
+            if table.is_none_or(|t| same_name(n, t)) {
+                any = true;
+                let own = self.own.iter().find(|(i, _)| *i == k && table.is_some());
+                out.extend(own.map_or(cols, |(_, c)| c).iter().copied());
+            }
+        }
         if !any {
             return Err(err(match table {
                 Some(t) => format!("{t}.*: no such table in FROM"),
@@ -2861,8 +2911,10 @@ fn kinds(b: &B, t: &Trait) -> u8 {
 /// query whose column has one, and none where another query may give a value of another kind
 /// (SQLite's `sqlite3SubqueryColumnTypes`).
 fn table_traits(arms: &[Arm], traits: &[Trait]) -> Vec<Trait> {
+    // (the collation is the first query's column's, whatever the queries after it say)
+    let first = |i: usize, t: &Trait| Trait { coll: arms.first().and_then(|a| a.get(i)).map_or(t.coll, |c| c.0.coll), ..*t }.read();
     if arms.len() <= 1 {
-        return traits.to_vec();
+        return traits.iter().enumerate().map(|(i, t)| first(i, t)).collect();
     }
     traits
         .iter()
@@ -2875,7 +2927,7 @@ fn table_traits(arms: &[Arm], traits: &[Trait]) -> Vec<Trait> {
                 aff = Aff::Blob;
             }
             let pure = arms.iter().all(|a| a.get(i).is_some_and(|c| c.0.pure && c.0.aff == aff));
-            Trait { aff, pure, ..*t }
+            Trait { aff, pure, ..first(i, t) }
         })
         .collect()
 }
@@ -2914,6 +2966,30 @@ fn unknown_column(table: Option<&str>, name: &str) -> crate::error::Error {
 }
 
 /// The column names `name (a, b)` gives to a query.
+/// The names of a query's columns as something read in FROM has them: a name that is there
+/// already gets `:1`, `:2`, ... behind it, so that the first column of that name keeps it and
+/// each column has a name of its own (SQLite's `sqlite3ColumnsFromExprList`).
+pub(super) fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for name in names {
+        let (mut name, mut count) = (name.to_string(), 0);
+        while !name.is_empty() && seen.contains(&name.to_lowercase()) {
+            let b = name.as_bytes();
+            let mut j = b.len() - 1;
+            while j > 0 && b[j].is_ascii_digit() {
+                j -= 1;
+            }
+            let stem = if b[j] == b':' { j } else { b.len() };
+            count += 1;
+            name = format!("{}:{count}", &name[..stem]);
+        }
+        seen.insert(name.to_lowercase());
+        out.push(name);
+    }
+    out
+}
+
 fn renamed(name: &str, names: Vec<String>, columns: &[String]) -> Result<Vec<String>> {
     if names.len() != columns.len() {
         return Err(err(format!("{name} names {} column(s), its query returns {}", columns.len(), names.len())));
@@ -3612,7 +3688,7 @@ impl<'a> Ctx<'a> {
             let (mut rows, passed) = match &p.body {
                 PBody::Select(s) => self.run_select(s, env, fetch, offset)?,
                 other => {
-                    let mut rows = self.run_body(other, env, !p.order.is_empty())?;
+                    let mut rows = self.run_body(other, env)?;
                     if !p.order.is_empty() {
                         rows.sort_by(|a, b| {
                             p.order.iter().fold(std::cmp::Ordering::Equal, |acc, o| {
@@ -3677,7 +3753,7 @@ impl<'a> Ctx<'a> {
             let before = self.steps_of.borrow_mut().insert(r.id, Rc::new(rows));
             let mut next = Vec::new();
             for b in &r.step {
-                next.extend(self.run_body(b, env, false)?);
+                next.extend(self.run_body(b, env)?);
             }
             let mut steps = self.steps_of.borrow_mut();
             match before {
@@ -3688,7 +3764,7 @@ impl<'a> Ctx<'a> {
         };
         let mut first = Vec::new();
         for b in &r.first {
-            first.extend(self.run_body(b, env, false)?);
+            first.extend(self.run_body(b, env)?);
         }
         let mut rows = new(first)?;
         if p.order.is_empty() {
@@ -3720,42 +3796,56 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The rows of a query without its ORDER BY; `ordered` says that it has one.
-    fn run_body(&self, body: &PBody, env: &Env, ordered: bool) -> Result<Vec<Row>> {
+    /// The rows of a query without its ORDER BY.
+    fn run_body(&self, body: &PBody, env: &Env) -> Result<Vec<Row>> {
+        self.run_part(body, env, None)
+    }
+
+    /// The rows of a query, or of the left side of a set operation, whose collations `whole`
+    /// then are: SQLite compares the rows of all the set operations in a row with those of
+    /// the last one, so `SELECT 'a' UNION SELECT 'A' UNION SELECT 'b' COLLATE NOCASE` has
+    /// one row for 'a' and 'A'.
+    fn run_part(&self, body: &PBody, env: &Env, whole: Option<&[Collation]>) -> Result<Vec<Row>> {
         match body {
             PBody::Select(s) => Ok(self.run_select(s, env, None, 0)?.0),
             PBody::Values(rows) => rows.iter().map(|r| r.iter().map(|b| self.eval(b, env)).collect()).collect(),
             PBody::Recursive(_) => Err(err("a recursive query inside a set operation")),
             PBody::Set(op, all, l, r, fold) => {
-                let left = self.run_body(l, env, ordered)?;
-                let right = self.run_body(r, env, ordered)?;
+                let fold = whole.unwrap_or(fold);
+                let left = self.run_part(l, env, Some(fold))?;
+                let right = self.run_body(r, env)?;
                 if *op == SetOp::Union && *all {
                     return Ok(left.into_iter().chain(right).collect());
                 }
                 // Of rows that are equal (1 and 1.0, or texts that differ in case only under
-                // NOCASE) the one SQLite gives stays: without an ORDER BY the last one, with one
-                // the first, and of the two sides of a UNION the right one's.
-                let mut at: HashMap<Vec<HKey>, usize> = HashMap::new();
+                // NOCASE) the one SQLite gives stays: the first one of a side, and of the two
+                // sides of a UNION the right one's. (SQLite up to 3.49 gave the last one of a
+                // side where the query had no ORDER BY.) The rows keep the order they came in.
+                use std::collections::hash_map::Entry;
+                let mut at: HashMap<Vec<HKey>, (usize, bool)> = HashMap::new();
                 let mut out = Vec::new();
-                let mut keep = |row: Row, last: bool| match at.entry(row_key(&row, fold)) {
-                    std::collections::hash_map::Entry::Occupied(e) => {
-                        if last {
-                            out[*e.get()] = row;
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(out.len());
+                let mut keep = |row: Row, right: bool| match at.entry(row_key(&row, fold)) {
+                    Entry::Vacant(e) => {
+                        e.insert((out.len(), right));
                         out.push(row);
+                    }
+                    Entry::Occupied(mut e) => {
+                        if right && !e.get().1 {
+                            *e.get_mut() = (e.get().0, true);
+                            out[e.get().0] = row;
+                        }
                     }
                 };
                 match op {
-                    SetOp::Union if ordered => right.into_iter().chain(left).for_each(|row| keep(row, false)),
-                    SetOp::Union => left.into_iter().chain(right).for_each(|row| keep(row, true)),
+                    SetOp::Union => {
+                        left.into_iter().for_each(|row| keep(row, false));
+                        right.into_iter().for_each(|row| keep(row, true));
+                    }
                     SetOp::Except | SetOp::Intersect => {
                         let other: HashSet<Vec<HKey>> = right.iter().map(|r| row_key(r, fold)).collect();
                         for row in left {
                             if other.contains(&row_key(&row, fold)) == (*op == SetOp::Intersect) {
-                                keep(row, !ordered);
+                                keep(row, false);
                             }
                         }
                     }

@@ -315,6 +315,8 @@ const WORDED_OTHERWISE: &[&str] = &[
     "generated columns cannot be part of the PRIMARY KEY",
     "RAISE() may only be used within a trigger-program",
     // values
+    // (Qsql says how many a function takes: `coalesce() takes at least 2 arguments, got 1`)
+    "wrong number of arguments to function ",
     "datatype mismatch",
     "integer overflow",
     "malformed JSON",

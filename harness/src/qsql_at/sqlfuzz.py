@@ -664,7 +664,11 @@ class Gen:
         for n in names:
             scope.append(Col(n, kinds[n]))
         where = f" WHERE {self.bool_(scope, 1)}" if self.r.random() < 0.5 else ""
-        items = self.r.choice(["*", "x.*, y.id", ", ".join(names) + ", x.id, y.s"])
+        items = self.r.choice(["*", "x.*, y.id", ", ".join(names) + ", x.id, y.s", "y.*, x.id"])
+        if items.startswith("x.*") and kind in ("RIGHT JOIN", "FULL JOIN") and sqlite3.sqlite_version_info < (3, 55):
+            # (`x.*` has x's own value of a joined column, NULL where x has no row: so SQLite
+            # since 3.55 and Qsql; before, SQLite gave the joined value there)
+            items = "y.*, x.id"
         return f"SELECT {items} FROM {link}{where}", False
 
     def q_recursive(self) -> tuple[str, bool]:
@@ -841,9 +845,18 @@ def sort_key(row):
     return tuple((0, 0, 0) if v is None else (1, v, isinstance(v, float)) if isinstance(v, (int, float)) else (2, v, 0) if isinstance(v, str) else (3, v, 0) for v in row)
 
 
+# A REAL as a text has the digits it is read back from in Qsql and in SQLite since 3.53
+# ('-1.8446744073709552e+19'), and 15 at most in SQLite before ('-1.84467440737096e+19'):
+# beside such a one, texts are the same when they are with their reals cut to 15 digits.
+SHORT_REALS = sqlite3.sqlite_version_info < (3, 53)
+REAL_TEXT = re.compile(r"-?\d+\.\d+(?:e[-+]?\d+)?")
+
+
 def same_value(a, b) -> bool:
     if a is None or b is None:
         return a is None and b is None
+    if SHORT_REALS and isinstance(a, str) and isinstance(b, str) and a != b:
+        return REAL_TEXT.sub(lambda m: "%.15g" % float(m[0]), a) == REAL_TEXT.sub(lambda m: "%.15g" % float(m[0]), b)
     if isinstance(a, (str, bytes)) or isinstance(b, (str, bytes)):
         return a == b
     # an integer and a real are different answers even when they are equal numbers

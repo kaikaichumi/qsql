@@ -1,4 +1,4 @@
-# The answers below are SQLite 3.49.1's, written by harness/scripts/sql_golden.py.
+# The answers below are SQLite 3.55.0's, written by harness/scripts/sql_golden.py.
 # Expressions: literals, operators and their precedence, NULL in logic, comparisons between
 # types and the affinity of columns, IS, BETWEEN, IN, CASE, CAST, LIKE, GLOB and COLLATE.
 
@@ -1120,3 +1120,49 @@ SELECT typeof(CAST('12' AS DATE)), typeof(CAST('1.5' AS FOO)), typeof(CAST(4 AS 
 SELECT CAST('8' AS), typeof(CAST('8' AS));
 ----
 8 "integer"
+
+## a REAL as a text has the digits it is read back from, and a text is read as SQLite reads it
+SELECT CAST(0.1 AS TEXT), CAST(0.1 + 0.2 AS TEXT), CAST(1.0 / 3 AS TEXT), CAST(2.0 / 3 AS TEXT), CAST(4.35 AS TEXT), CAST(1e15 AS TEXT), CAST(1e16 AS TEXT), CAST(1e17 AS TEXT), CAST(1e-5 AS TEXT), CAST(123456789012345678.0 AS TEXT);
+----
+"0.1" "0.30000000000000004" "0.33333333333333332" "0.66666666666666663" "4.35" "1000000000000000.0" "10000000000000000.0" "1.0e+17" "1.0e-05" "1.2345678901234568e+17"
+
+SELECT 9007199254740993.0 || '', 0.49999999999999994 || '', 5e-324 || '', 1.7976931348623157e308 || '', -1e100 || '', 1e22 || '', 1e23 || '', 3.14159 || '', 100.0 || '', -0.0 || '';
+----
+"9007199254740992.0" "0.49999999999999994" "4.9406564584124654e-324" "1.7976931348623157e+308" "-1.0e+100" "1.0e+22" "1.0e+23" "3.14159" "100.0" "0.0"
+
+SELECT quote(0.1), quote(1.0 / 3), quote(1e17), quote(-2.5e-10), printf('%s|%.3f|%g|%!.17g|%!.20g', 1.0 / 3, 1.0 / 3, 1.0 / 3, 1.0 / 3, 1.0 / 3), json_array(0.1, 1.0 / 3, 1e17);
+----
+"0.1" "0.33333333333333332" "1.0e+17" "-2.5e-10" "0.33333333333333332|0.333|0.333333|0.33333333333333332|0.333333333333333315" "[0.1,0.33333333333333332,1.0e+17]"
+
+SELECT CAST(CAST(0.1 + 0.2 AS TEXT) AS REAL) = 0.1 + 0.2, CAST(CAST(1.0 / 3 AS TEXT) AS REAL) = 1.0 / 3, CAST(CAST(5e-324 AS TEXT) AS REAL) = 5e-324, CAST(CAST(1.7976931348623157e308 AS TEXT) AS REAL) = 1.7976931348623157e308;
+----
+1 1 1 1
+
+SELECT CAST('3500000000000000.2500001' AS REAL) || '', CAST('0.3333333333333333333333333333' AS REAL) || '', CAST('123456789012345678901234567890' AS REAL) || '', CAST('9007199254740993' AS REAL) || '', CAST('1.7976931348623159e308' AS REAL) || '', CAST('4.9e-324' AS REAL) || '', CAST('2.4e-324' AS REAL) || '', CAST('1e-400' AS REAL) || '';
+----
+"3500000000000000.0" "0.33333333333333332" "1.2345678901234568e+29" "9007199254740992.0" "Inf" "4.9406564584124654e-324" "0.0" "0.0"
+
+SELECT '3500000000000000.2500001' + 0, '0.1' + '0.2', '1e400' + 0, '-1e400' + 0, typeof('12345678901234567890' + 0), '12345678901234567890' + 0, '9223372036854775807' + 0, '9223372036854775808' + 0;
+----
+3500000000000000.0 0.30000000000000004 inf -inf "real" 1.2345678901234567e+19 9223372036854775807 9.223372036854776e+18
+
+SELECT 1.e5, 5.e-3, 1., typeof(1.), 2.e0 + .5e1, -3.e2, 1.e+2;
+----
+100000.0 0.005 1.0 "real" 7.0 -300.0 100.0
+
+## the word inf is a number to arithmetic and to CAST, and a text to a comparison
+SELECT 'inf' + 0, '-inf' + 0, 'Inf' * 2, ' +INF' + 0, CAST('inf' AS REAL), CAST('-Inf' AS REAL), typeof('inf' + 0), 1 / CAST('inf' AS REAL);
+----
+inf -inf inf inf inf -inf "real" 0.0
+
+SELECT 'infinity' + 0, 'in' + 0, 'inf ' + 0, 'infx' + 0, 'nan' + 0, CAST('infinity' AS REAL), CAST('inf' AS INTEGER), CAST('inf' AS NUMERIC), typeof(CAST('inf' AS NUMERIC));
+----
+0 0 0 0 0 0.0 0 inf "real"
+
+SELECT 'inf' = CAST('inf' AS REAL), 'inf' > 1e308, 'inf' < 'j', CAST('inf' AS REAL) > 1e308, CAST('inf' AS REAL) = 9e999, -CAST('inf' AS REAL) = -9e999, 'inf' - 'inf', abs('-inf'), round('inf'), typeof('inf' - 'inf');
+----
+0 1 1 1 1 1 NULL inf inf "null"
+
+SELECT round(-0.004, 2), round(-0.4), round(-0.0), round(-0.5), round(-0.004, 2) || '', round(-0.4) || '', round(0.49999999999999994), round(2.5), round(-2.5), round(1e16 + 2, 1), round(0.285, 2), round(1.005, 2);
+----
+0.0 0.0 0.0 -1.0 "0.0" "0.0" 0.0 3.0 -3.0 1.0000000000000002e+16 0.28 1.0
