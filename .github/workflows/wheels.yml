@@ -152,6 +152,17 @@ jobs:
       - name: build
         working-directory: engine
         run: cargo build --release -p qsql-c -p qsql-node -p qsql-server
+      # A program linked with the static library needs system libraries beside it: which, the
+      # compiler says, and its versions say otherwise. What it says of this build is what the
+      # tests link with and what the package holds (lib/static-libs.txt).
+      - name: the system libraries a static link needs
+        working-directory: engine
+        shell: bash
+        run: |
+          libs=$(cargo rustc --release -p qsql-c --lib --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/^.*native-static-libs: //p' | tail -1)
+          echo "$libs"
+          test -n "$libs"
+          echo "QSQL_C_STATIC_LIBS=$libs" >> "$GITHUB_ENV"
       # the interface's own test program and every example of docs/c.md, compiled by this
       # system's C compiler against the shared library and against the static one
       - name: test the C interface
@@ -176,6 +187,7 @@ jobs:
             macOS) cp $rel/libqsql.dylib $rel/libqsql.a out/$c/lib/ ;;
             *) cp $rel/libqsql.so $rel/libqsql.a out/$c/lib/ ;;
           esac
+          echo "$QSQL_C_STATIC_LIBS" > out/$c/lib/static-libs.txt
           cp LICENSE NOTICE engine/THIRD-PARTY.md out/$c/
           s=qsql-server-${{ matrix.name }}
           mkdir -p out/$s
@@ -185,6 +197,7 @@ jobs:
           tar czf $c.tar.gz $c
           tar czf $s.tar.gz $s
           ls -la . $c/lib $s
+          cat $c/lib/static-libs.txt
       - uses: actions/upload-artifact@v4
         with:
           name: c-${{ matrix.name }}

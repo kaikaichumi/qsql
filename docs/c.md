@@ -39,7 +39,7 @@ cl /utf-8 /I engine\crates\qsql-c\include app.c engine\target\release\qsql.dll.l
 # 執行時 qsql.dll 要在 app.exe 旁邊或 PATH 上
 
 # 靜態連結：定義 QSQL_STATIC，再加上 Rust 標準函式庫需要的系統函式庫
-cl /utf-8 /DQSQL_STATIC /I engine\crates\qsql-c\include app.c engine\target\release\qsql.lib kernel32.lib bcrypt.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib
+cl /utf-8 /DQSQL_STATIC /I engine\crates\qsql-c\include app.c engine\target\release\qsql.lib kernel32.lib bcrypt.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
 ```
 
 Linux 與 macOS：
@@ -48,7 +48,7 @@ Linux 與 macOS：
 cc -I engine/crates/qsql-c/include app.c -L engine/target/release -lqsql -lpthread -Wl,-rpath,engine/target/release
 ```
 
-靜態連結需要的系統函式庫因平台而異，`cargo rustc --release -p qsql-c --lib --crate-type staticlib -- --print native-static-libs` 會列出來。目前只在 Windows（Visual Studio 2022）上編譯並測試過；Linux 與 macOS 的指令還沒有實際跑過。
+靜態連結時，除了函式庫本身還要加上幾個系統函式庫。要加哪些由 Rust 編譯器決定，不同平台、不同版本的編譯器都不一樣：release 的壓縮檔裡，`lib/static-libs.txt` 列的就是那一份靜態函式庫需要的（發布前的測試就是照這份清單連結的）；自己建置時，`cargo rustc --release -p qsql-c --lib --crate-type staticlib -- --print native-static-libs` 會列出來。上面 Windows 那一行是 Rust 1.93 到 1.101 的清單。
 
 ## 第一個程式
 
