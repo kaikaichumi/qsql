@@ -13,30 +13,52 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Where cargo put the library: beside this test program, where `cargo test` writes it each
-/// time (the copy in the directory above is renewed by `cargo build` only).
+/// Where cargo put the library that this `cargo test` built. Cargo has laid its files out
+/// in two ways: the library beside the test programs (`target/release/deps`), or every
+/// target in a directory of its own (`target/release/build/qsql-c/HASH/out`, the test
+/// program in one and the library in another). Either way `target/release` has a copy that
+/// `cargo build` alone renews. So the directories above this program and the `out` of their
+/// neighbours are looked through, and of the copies found the newest is the one just built.
 fn library_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let deps = exe.parent().unwrap().to_path_buf();
     let name = if cfg!(windows) { "qsql.dll.lib" } else if cfg!(target_os = "macos") { "libqsql.dylib" } else { "libqsql.so" };
-    for d in [&deps, &deps.parent().unwrap().to_path_buf()] {
-        if d.join(name).exists() {
-            return d.clone();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in exe.ancestors().skip(1).take(5) {
+        if dir.join(name).exists() {
+            found.push(dir.to_path_buf());
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let out = entry.path().join("out");
+            if out.join(name).exists() {
+                found.push(out);
+            }
         }
     }
-    panic!("no {name} beside {}: build the library first (cargo build -p qsql-c)", deps.display());
+    let written = |dir: &PathBuf| dir.join(name).metadata().and_then(|m| m.modified()).ok();
+    found.into_iter().max_by_key(written).unwrap_or_else(|| panic!("no {name} near {}: build the library first (cargo build -p qsql-c)", exe.display()))
 }
 
-/// The system libraries the static library needs (what `cargo rustc -p qsql-c --lib
-/// --crate-type staticlib -- --print native-static-libs` prints; only Windows' list has been
-/// tried).
-const STATIC_LIBS: &[&str] = if cfg!(windows) {
-    &["kernel32.lib", "bcrypt.lib", "advapi32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib"]
-} else if cfg!(target_os = "macos") {
-    &["-framework", "Security", "-framework", "CoreFoundation", "-liconv", "-lpthread", "-ldl", "-lm", "-lc"]
-} else {
-    &["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"]
-};
+/// The system libraries the static library needs. They are the compiler's to say, and
+/// differ between its versions (`cargo rustc -p qsql-c --lib --crate-type staticlib --
+/// --print native-static-libs` prints them): where QSQL_C_STATIC_LIBS holds what it said of
+/// this build, that is what the programs are linked with, so that the list a release hands
+/// out beside the library is the one that was tried (CI does). Otherwise a list that has
+/// held for the compilers tried so far.
+fn static_libs() -> Vec<String> {
+    if let Ok(said) = std::env::var("QSQL_C_STATIC_LIBS") {
+        if !said.trim().is_empty() {
+            return said.split_whitespace().map(str::to_string).collect();
+        }
+    }
+    let known: &[&str] = if cfg!(windows) {
+        &["kernel32.lib", "bcrypt.lib", "advapi32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "synchronization.lib"]
+    } else if cfg!(target_os = "macos") {
+        &["-framework", "Security", "-framework", "CoreFoundation", "-liconv", "-lpthread", "-ldl", "-lm", "-lc"]
+    } else {
+        &["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"]
+    };
+    known.iter().map(|l| l.to_string()).collect()
+}
 
 /// Compile one C file into an executable in `out`, linked against the shared library or the
 /// static one.
@@ -65,14 +87,14 @@ fn compile_with(source: &Path, out: &Path, statically: bool) -> PathBuf {
         // the sources hold UTF-8 text that must reach the program as it is
         cmd.args(["-utf-8", "-W3"]).arg(source).arg(format!("-Fe{}", exe.display())).arg("-link");
         if statically {
-            cmd.arg(lib.join("qsql.lib")).args(STATIC_LIBS);
+            cmd.arg(lib.join("qsql.lib")).args(static_libs());
         } else {
             cmd.arg(lib.join("qsql.dll.lib"));
         }
     } else {
         cmd.args(["-std=c11", "-Wall"]).arg(source).arg("-o").arg(&exe);
         if statically {
-            cmd.arg(lib.join("libqsql.a")).args(STATIC_LIBS);
+            cmd.arg(lib.join("libqsql.a")).args(static_libs());
         } else {
             cmd.arg("-L").arg(&lib).arg("-lqsql").arg("-lpthread").arg(format!("-Wl,-rpath,{}", lib.display()));
         }

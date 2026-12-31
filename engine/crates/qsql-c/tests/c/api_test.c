@@ -7,6 +7,10 @@
  *
  * Run by tests/c_programs.rs, which compiles it against include/qsql.h and the library.
  */
+#ifndef _WIN32
+/* (nanosleep and the threads are POSIX's, which a compiler told -std=c11 hides until asked) */
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

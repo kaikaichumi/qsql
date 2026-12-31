@@ -12,9 +12,25 @@ console.log(version);
 0.14.0
 ```
 
-## 建置
+## 安裝
 
-套件還沒有發行到 npm，要從原始碼建置原生模組，只需要 Rust（不需要 node-gyp、Python 或 C 編譯器，也不會下載任何東西）：
+每個版本的 [GitHub release](https://github.com/kaikaichumi/qsql/releases) 都附一個 `qsql-版本.tgz`，裡面已經有各平台編好的原生模組，安裝時不需要 Rust、node-gyp 或 C 編譯器：
+
+```bash
+npm install https://github.com/kaikaichumi/qsql/releases/download/v0.14.0/qsql-0.14.0.tgz
+```
+
+| 平台 | 需要 |
+|---|---|
+| Linux x86_64、arm64 | glibc 2.28 以上（Ubuntu 20.04、Debian 10、RHEL 8 起；Alpine 的 musl 不行，要從原始碼建置） |
+| Windows x64 | |
+| macOS，Apple 晶片與 Intel | macOS 11 以上 |
+
+需要 Node 18 以上。每次發布前，這個檔案會在上面五種機器上實際安裝，並用裝好的模組執行套件的全部測試（Node 22；Linux x86_64 另外加上 Node 18）。套件沒有放在 npm 的登錄庫，所以要寫網址，不能只寫名稱。
+
+### 從原始碼建置
+
+其他平台，或想用還沒發布的版本，可以自己建置原生模組，只需要 Rust（不需要 node-gyp、Python 或 C 編譯器，也不會下載任何東西）：
 
 ```powershell
 cd bindings/node
@@ -22,7 +38,7 @@ npm run build          # cargo build --release -p qsql-node，產生 build/qsql.
 npm test               # node --test
 ```
 
-在自己的專案裡用：`npm install 路徑/bindings/node`，或直接 `require('路徑/bindings/node')`。原生模組要放在別處時，用環境變數 `QSQL_NODE_ADDON` 指定檔案。需要 Node 18 以上；測試過的是 Windows 上的 Node 22。
+在自己的專案裡用：`npm install 路徑/bindings/node`，或直接 `require('路徑/bindings/node')`。原生模組要放在別處時，用環境變數 `QSQL_NODE_ADDON` 指定檔案。
 
 ## 開啟
 
